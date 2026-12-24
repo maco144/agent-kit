@@ -7,7 +7,7 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 RUN useradd --create-home --uid 10001 app
 
-COPY pyproject.toml alembic.ini ./
+COPY pyproject.toml alembic.ini LICENSE ./
 COPY app ./app
 COPY migrations ./migrations
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
