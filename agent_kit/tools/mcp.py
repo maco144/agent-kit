@@ -219,7 +219,7 @@ class MCPToolset:
                 parameters=mcp_tool.input_schema or {"type": "object", "properties": {}},
                 idempotent=bool(annotations and annotations.idempotent_hint),
             )
-            self._tools.append(Tool(self._caller(name), schema))
+            self._tools.append(Tool(self._caller(name), schema, source_name=f"{server.name}__{mcp_tool.name}"))
 
     # ------------------------------------------------------------------
     # Tools

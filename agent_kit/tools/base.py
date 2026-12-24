@@ -69,11 +69,15 @@ class Tool:
     A callable agent tool with a typed JSON Schema description.
 
     Use the @tool decorator to create tools — don't instantiate directly.
+
+    ``source_name`` is the name a tool had before it was rewritten for the model (MCP tools:
+    ``<server>__<tool>``). Only restrictions match it; allowlists use ``schema.name``.
     """
 
-    def __init__(self, fn: Callable[..., Any], schema: ToolSchema) -> None:
+    def __init__(self, fn: Callable[..., Any], schema: ToolSchema, source_name: str | None = None) -> None:
         self._fn = fn
         self.schema = schema
+        self.source_name = source_name
         self.__name__ = schema.name
         self.__doc__ = schema.description
 

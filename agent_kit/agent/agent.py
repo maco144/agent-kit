@@ -371,19 +371,19 @@ class Agent:
         """Once per agent, at its first run (tools added after construction count): warn on unknown names."""
         if not self._policies_checked:
             self._policies_checked = True
-            warn_unknown_policy_names(self._config.hooks, self._reachable_tool_names())
+            warn_unknown_policy_names(self._config.hooks, self._reachable_tools())
 
-    def _reachable_tool_names(self, seen: set[int] | None = None) -> list[str]:
+    def _reachable_tools(self, seen: set[int] | None = None) -> list[Tool]:
         """This agent's tools and, through agent tools, its children's — parent policies apply to both."""
         seen = seen if seen is not None else set()
         seen.add(id(self))
-        names: list[str] = []
+        tools: list[Tool] = []
         for t in self._registry.all():
-            names.append(t.schema.name)
+            tools.append(t)
             child = getattr(t, "agent", None)
             if isinstance(child, Agent) and id(child) not in seen:
-                names.extend(child._reachable_tool_names(seen))
-        return names
+                tools.extend(child._reachable_tools(seen))
+        return tools
 
     def _make_loop(self, **overrides: Any) -> AgentLoop:
         kwargs: dict[str, Any] = dict(

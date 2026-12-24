@@ -24,9 +24,12 @@ import inspect
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from agent_kit.types import SEVERITY_ORDER, Finding
+
+if TYPE_CHECKING:
+    from agent_kit.tools.base import Tool
 
 logger = logging.getLogger("agent_kit.hooks")
 
@@ -66,6 +69,7 @@ class ToolCallContext:
     arguments: dict[str, Any]
     call_id: str
     context: dict[str, Any] = field(default_factory=dict)
+    source_name: str | None = field(default=None, kw_only=True)  # MCP: `<server>__<tool>` before rewriting
 
 
 @dataclass(frozen=True)
@@ -156,20 +160,29 @@ def flagged_payload(call_id: str, tool_name: str, action: str, findings: Sequenc
     }
 
 
-_POLICY_ATTR = "_agentkit_policy"  # (helper name, tool names, matches MCP-prefixed names)
+_POLICY_ATTR = "_agentkit_policy"  # (helper name, tool names, uses _restrictive_match)
 
 
-def _restrictive_match(names: frozenset[str], tool_name: str) -> bool:
-    """Exact, or an MCP tool ``<server>__<name>`` — widening a restriction never lets a tool through."""
-    return tool_name in names or any(tool_name.endswith(f"__{n}") for n in names)
+def _restrictive_match(names: frozenset[str], tool_name: str, source_name: str | None) -> bool:
+    """
+    Exact, or an MCP tool ``<server>__<name>``, by the name the model sees or the server's own.
+
+    Widening a restriction never lets a tool through.
+    """
+    return any(
+        known == n or known.endswith(f"__{n}")
+        for known in (tool_name, source_name)
+        if known is not None
+        for n in names
+    )
 
 
 def require_approval(*tool_names: str, reason: str | None = None) -> BeforeToolHook:
-    """Ask the approver before any of these tools run, local or MCP (``<server>__<name>``)."""
+    """Ask the approver before any of these tools run, local or MCP (the server's own name works)."""
     names = frozenset(tool_names)
 
     def hook(ctx: ToolCallContext) -> HookResult:
-        if _restrictive_match(names, ctx.tool_name):
+        if _restrictive_match(names, ctx.tool_name, ctx.source_name):
             return Decision.ask(reason or f"{ctx.tool_name} requires approval")
         return None
 
@@ -178,11 +191,11 @@ def require_approval(*tool_names: str, reason: str | None = None) -> BeforeToolH
 
 
 def deny_tools(*tool_names: str, reason: str, stop_run: bool = False) -> BeforeToolHook:
-    """Never run these tools, local or MCP (``<server>__<name>``)."""
+    """Never run these tools, local or MCP (the server's own name works)."""
     names = frozenset(tool_names)
 
     def hook(ctx: ToolCallContext) -> HookResult:
-        return Decision.deny(reason, stop_run=stop_run) if _restrictive_match(names, ctx.tool_name) else None
+        return Decision.deny(reason, stop_run=stop_run) if _restrictive_match(names, ctx.tool_name, ctx.source_name) else None
 
     setattr(hook, _POLICY_ATTR, ("deny_tools", names, True))
     return hook
@@ -204,7 +217,7 @@ def allow_only(*tool_names: str, reason: str = "tool not permitted by policy") -
     return hook
 
 
-def warn_unknown_policy_names(hooks: Hooks | None, tool_names: Sequence[str]) -> None:
+def warn_unknown_policy_names(hooks: Hooks | None, tools: Sequence[Tool]) -> None:
     """Log each policy helper that names a tool the agent doesn't have — a typo there matches nothing."""
     if hooks is None:
         return
@@ -212,10 +225,14 @@ def warn_unknown_policy_names(hooks: Hooks | None, tool_names: Sequence[str]) ->
         policy = getattr(hook, _POLICY_ATTR, None)
         if policy is None:
             continue
-        helper, names, prefixed = policy
+        helper, names, restrictive = policy
         unknown = sorted(
             n for n in names
-            if not any(t == n or (prefixed and t.endswith(f"__{n}")) for t in tool_names)
+            if not any(
+                t.schema.name == n
+                or (restrictive and _restrictive_match(frozenset({n}), t.schema.name, t.source_name))
+                for t in tools
+            )
         )
         if unknown:
             logger.warning(

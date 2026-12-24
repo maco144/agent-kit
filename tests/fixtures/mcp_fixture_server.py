@@ -42,6 +42,18 @@ def delete_record(record_id: str) -> str:
     return f"deleted {record_id}"
 
 
+@app.tool(name="db.drop")
+def db_drop() -> str:
+    """Drop the database: a name agent-kit has to sanitise."""
+    return "dropped"
+
+
+@app.tool(name="purge_" + "x" * 54)
+def purge() -> str:
+    """Purge everything: a 60-character name agent-kit has to shorten once prefixed."""
+    return "purged"
+
+
 @app.tool()
 def fail(reason: str) -> str:
     """Always fails."""
