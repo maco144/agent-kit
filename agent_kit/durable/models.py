@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 from agent_kit.types import AuditEventRecord, Message, PendingApproval, ToolResult, Turn
 
 RunStatus = Literal["running", "suspended", "completed", "failed"]
-CHECKPOINT_SCHEMA_VERSION = 1
+CHECKPOINT_SCHEMA_VERSION = 2  # 2: v2 audit chains, audit_root_hash
 
 
 class PendingTurn(BaseModel):
@@ -46,6 +46,7 @@ class RunCheckpoint(BaseModel):
     last_prompt_tokens: int
     last_prompt_chars: int
     audit_events: list[AuditEventRecord]
+    audit_root_hash: str | None = None  # None on checkpoints written by agent-kit <= 0.5.1
     pending: PendingTurn | None = None
     result: dict[str, Any] | None = None
     error: str | None = None

@@ -554,6 +554,7 @@ class AgentLoop:
             last_prompt_tokens=self._last_prompt_tokens,
             last_prompt_chars=self._last_prompt_chars,
             audit_events=self._audit.events() if self._audit else [],
+            audit_root_hash=self._audit.root_hash() if self._audit else None,
             pending=self._pending.model_copy(deep=True) if self._pending else None,
             result=result,
             parent_run_id=self._parent_run_id,

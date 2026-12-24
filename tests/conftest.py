@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from typing import Any, AsyncIterator
 
 import pytest
@@ -113,11 +114,10 @@ class CloudCapture:
     def assert_chain_intact(self, run_id: str) -> None:
         """Re-derive every link exactly as server/app/audit_chain.py does."""
         payload = self.flush_payload(run_id)
-        root = "0" * 64
+        root = hashlib.sha256(b"agentkit-audit-chain/2").hexdigest()
         for e in payload["events"]:
-            expected = hashlib.sha256(
-                (root + e["event_type"] + e["payload_hash"] + e["timestamp"]).encode()
-            ).hexdigest()
+            fields = [root, e["event_id"], e["event_type"], e["actor"], e["payload_hash"], e["timestamp"]]
+            expected = hashlib.sha256(json.dumps(fields).encode()).hexdigest()
             assert e["prev_root"] == root
             assert e["leaf_hash"] == expected
             root = e["leaf_hash"]

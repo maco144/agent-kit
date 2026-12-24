@@ -123,6 +123,7 @@ List audit runs for the org.
       "completed_at": "2026-03-12T14:00:45",
       "integrity": "verified",
       "chain_origin": "client",
+      "chain_version": 2,
       "final_root_hash": "abc123..."
     }
   ],
@@ -132,6 +133,8 @@ List audit runs for the org.
 ```
 
 `chain_origin` is `client` when the audit chain was built by the agent-kit SDK (tamper-evident from the agent) and `ingest` when it was built from OTLP spans at `POST /v1/traces` (tamper-evident from ingest onward).
+
+`chain_version` is the hash format. `2` covers every event field. `1` (SDK 0.5.1 or earlier) is weaker: it does not cover `actor` (the tool name) or `event_id`. `null` until the run's events arrive.
 
 ---
 
@@ -156,7 +159,7 @@ Get a single audit run with its full event chain.
       "event_type": "run_start",
       "actor": "billing-agent",
       "payload_hash": "sha256...",
-      "prev_root": "0000...0000",
+      "prev_root": "d6d8...ed1c",
       "leaf_hash": "sha256...",
       "timestamp": "2026-03-12T14:00:00",
       "verified": true
@@ -169,7 +172,7 @@ Get a single audit run with its full event chain.
 
 ### GET /v1/audit/runs/{run_id}/verify
 
-Re-verify the Merkle chain integrity for a run.
+Re-verify the Merkle chain integrity for a run: every link, the event count, and the final root hash. A run without events does not verify.
 
 **Response** `200 OK` (verified)
 
@@ -177,6 +180,7 @@ Re-verify the Merkle chain integrity for a run.
 {
   "run_id": "uuid",
   "verified": true,
+  "chain_version": 2,
   "event_count": 12,
   "final_root_hash": "abc123...",
   "verified_at": "2026-03-12T15:00:00"
@@ -189,6 +193,7 @@ Re-verify the Merkle chain integrity for a run.
 {
   "run_id": "uuid",
   "verified": false,
+  "reason": "the event does not match its hash",
   "broken_at_seq": 4,
   "broken_at_event_id": "uuid",
   "expected_leaf_hash": "abc...",
@@ -211,14 +216,14 @@ Export a run's full audit chain as a file, for archival or third-party verificat
 
 `jsonl` emits one JSON object per line and is byte-compatible with the SDK's
 `AuditChain.export_jsonl()`, so a hosted export and a local export of the same run
-verify identically. `csv` is a flat tabular format that adds the `seq` and `verified`
+verify identically: `AuditChain.from_jsonl(text, expected_root=<the run's final_root_hash>)`. `csv` is a flat tabular format that adds the `seq` and `verified`
 columns.
 
 **Response** `200 OK` — `application/x-ndjson` or `text/csv`, sent as an attachment
 (`Content-Disposition: attachment; filename="audit_{run_id}.jsonl"`).
 
 ```
-{"event_id":"uuid","event_type":"run_start","actor":"billing-agent","payload_hash":"sha256...","prev_root":"0000...0000","leaf_hash":"sha256...","timestamp":"2026-03-12T14:00:00"}
+{"event_id":"uuid","event_type":"run_start","actor":"billing-agent","payload_hash":"sha256...","prev_root":"d6d8...ed1c","leaf_hash":"sha256...","timestamp":"2026-03-12T14:00:00"}
 {"event_id":"uuid","event_type":"tool_call","actor":"billing-agent","payload_hash":"sha256...","prev_root":"sha256...","leaf_hash":"sha256...","timestamp":"2026-03-12T14:00:03"}
 ```
 
@@ -686,9 +691,9 @@ A signed evidence bundle (`application/zip`) of audit runs started in `[from, to
 
 | File | Contents |
 |---|---|
-| `manifest.json` | Format `agentkit-evidence-bundle/1`, org, scope, retention policy and active legal holds at export time, counts, SHA-256 of every other file, signing `kid` |
+| `manifest.json` | Format `agentkit-evidence-bundle/1`, or `/2` when the bundle holds v2 audit chains (needs an SDK newer than 0.5.1 to verify), org, scope, retention policy and active legal holds at export time, counts, SHA-256 of every other file, signing `kid` |
 | `manifest.sig` | `{"kid", "alg": "Ed25519", "signature"}` over the exact `manifest.json` bytes |
-| `runs.jsonl` | Run metadata: `chain_origin`, `final_root_hash`, `event_count`, `integrity`, timestamps |
+| `runs.jsonl` | Run metadata: `chain_origin`, `chain_version`, `final_root_hash`, `event_count`, `integrity`, timestamps |
 | `events.jsonl` | Every chain link (`prev_root`, `payload_hash`, `leaf_hash`, `timestamp`, `seq`) — hashes only |
 | `verification.json` | Each chain re-verified at export time |
 | `deletions.jsonl` | Signed deletion receipts for runs purged in the period |

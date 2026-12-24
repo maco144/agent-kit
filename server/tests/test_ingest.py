@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import json
 import uuid
@@ -9,10 +10,12 @@ from datetime import datetime
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from app.main import app
-from app.models import AuditEvent, AuditRun, CloudEventLog
+from app.models import AlertRule, AuditEvent, AuditRun, CloudEventLog, Organization
+from app.routers.ingest import _process_event
+from tests.conftest import _TestSession
 
 
 # ---------------------------------------------------------------------------
@@ -48,22 +51,26 @@ def make_audit_flush_event(run_id: str, chain_events: list[dict]) -> dict:
     }
 
 
-def build_audit_chain(n: int = 3) -> list[dict]:
-    """Build a valid Merkle chain of n events."""
+def build_audit_chain(n: int = 3, version: int = 2) -> list[dict]:
+    """Build a valid chain of n events as the SDK does (version 1: agent-kit <= 0.5.1)."""
     import hashlib as _hl
     events = []
-    root = "0" * 64
+    root = "0" * 64 if version == 1 else _hl.sha256(b"agentkit-audit-chain/2").hexdigest()
 
     for i in range(n):
+        event_id = str(uuid.uuid4())
         event_type = "agent_start" if i == 0 else "tool_call" if i < n - 1 else "agent_complete"
         actor = "test-agent"
         payload_hash = _hl.sha256(f"payload_{i}".encode()).hexdigest()
         ts = datetime.utcnow().replace(microsecond=i * 1000)
-        raw = root + event_type + payload_hash + ts.isoformat()
+        if version == 1:
+            raw = root + event_type + payload_hash + ts.isoformat()
+        else:
+            raw = json.dumps([root, event_id, event_type, actor, payload_hash, ts.isoformat()])
         leaf_hash = _hl.sha256(raw.encode()).hexdigest()
 
         events.append({
-            "event_id": str(uuid.uuid4()),
+            "event_id": event_id,
             "event_type": event_type,
             "actor": actor,
             "payload_hash": payload_hash,
@@ -337,3 +344,129 @@ async def test_one_bad_event_does_not_sink_the_batch(client, db):
     assert resp.json()["accepted"] == 2
     stored = (await db.execute(select(AuditRun.run_id))).scalars().all()
     assert {good_before, good_after} <= set(stored)
+
+
+# ---------------------------------------------------------------------------
+# Verification on ingest
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+async def flush(client, db, org_and_key, monkeypatch):
+    """Send audit flushes, wait for the background check, return (integrity, verify response) of the last run."""
+    monkeypatch.setattr("app.database.SessionLocal", _TestSession)
+    org, _ = org_and_key
+    db.add(AlertRule(org_id=org.id, name="integrity", type="audit_integrity_failure", config={}))
+    await db.commit()
+
+    async def send(*events: dict) -> tuple[str, dict]:
+        resp = await client.post("/v1/events", content=ndjson_body(list(events)), headers={"Content-Encoding": "gzip"})
+        assert resp.json()["accepted"] == len(events)
+        checks = [t for t in asyncio.all_tasks() if "_verify_run_background" in repr(t.get_coro())]
+        await asyncio.gather(*checks)
+        run_id = events[-1]["run_id"]
+        run = (await client.get(f"/v1/audit/runs/{run_id}")).json()
+        return run["integrity"], (await client.get(f"/v1/audit/runs/{run_id}/verify")).json()
+
+    return send
+
+
+async def alerts(client) -> int:
+    return len((await client.get("/v1/alerts/firing?state=firing")).json()["firings"])
+
+
+@pytest.mark.parametrize("version", [1, 2])
+async def test_three_runs_verify_without_an_alert(client, flush, version):
+    for _ in range(3):
+        run_id = str(uuid.uuid4())
+        integrity, check = await flush(
+            make_run_start_event(run_id), make_audit_flush_event(run_id, build_audit_chain(3, version))
+        )
+        assert integrity == "verified"
+        assert (check["verified"], check["chain_version"]) == (True, version)
+    runs = (await client.get("/v1/audit/runs")).json()["runs"]
+    assert [r["chain_version"] for r in runs] == [version] * 3
+    assert await alerts(client) == 0
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("kept", [slice(0, 2), slice(1, 5), slice(0, 0)])
+async def test_flush_with_missing_events_fails(client, flush, kept, version):
+    event = make_audit_flush_event(str(uuid.uuid4()), build_audit_chain(5, version))
+    event["payload"]["events"] = event["payload"]["events"][kept]  # still claims 5 and the full root
+
+    integrity, check = await flush(event)
+
+    assert (integrity, check["verified"]) == ("failed", False)
+    assert check["reason"]
+    assert await alerts(client) == 1
+
+
+async def test_short_flush_with_a_matching_root_fails_on_the_count(flush):
+    chain = build_audit_chain(5)
+    event = make_audit_flush_event(str(uuid.uuid4()), chain[:2])
+    event["payload"]["event_count"] = 5
+    integrity, check = await flush(event)
+    assert (integrity, check["reason"]) == ("failed", "the run recorded 5 events, found 2")
+
+
+async def test_empty_log_fails(flush):
+    integrity, check = await flush(make_audit_flush_event(str(uuid.uuid4()), []))
+    assert (integrity, check["reason"]) == ("failed", "the run has no audit events")
+
+
+@pytest.mark.parametrize("field", [
+    "event_id", "event_type", "actor", "payload_hash", "prev_root", "leaf_hash", "timestamp",
+])
+async def test_changing_any_field_fails(flush, field):
+    chain = build_audit_chain(3)
+    chain[1][field] = "2026-01-01T00:00:00" if field == "timestamp" else str(uuid.uuid4())
+    integrity, check = await flush(make_audit_flush_event(str(uuid.uuid4()), chain))
+    assert (integrity, check["verified"], check["broken_at_seq"]) == ("failed", False, 1)
+
+
+async def test_events_deleted_after_ingest_fail(client, db, flush):
+    run_id = str(uuid.uuid4())
+    integrity, _ = await flush(make_audit_flush_event(run_id, build_audit_chain(3)))
+    assert integrity == "verified"
+    await db.execute(delete(AuditEvent).where(AuditEvent.run_id == run_id, AuditEvent.seq == 2))
+    await db.commit()
+    assert (await client.get(f"/v1/audit/runs/{run_id}/verify")).json()["verified"] is False
+
+
+async def test_a_later_flush_cannot_lower_the_claim(client, flush):
+    chain = build_audit_chain(5)
+    short = make_audit_flush_event(str(uuid.uuid4()), chain)
+    short["payload"]["events"] = chain[:2]
+    assert (await flush(short))[0] == "failed"
+
+    cover_up = make_audit_flush_event(short["run_id"], chain[:2])  # self-consistent, but claims only 2 events
+    resp = await client.post("/v1/events", content=ndjson_body([cover_up]), headers={"Content-Encoding": "gzip"})
+    assert resp.json()["accepted"] == 0
+    assert (await client.get(f"/v1/audit/runs/{short['run_id']}/verify")).json()["verified"] is False
+
+    complete = make_audit_flush_event(short["run_id"], chain)
+    assert (await flush(complete))[0] == "verified"
+
+
+async def test_another_org_cannot_touch_a_run(client, db, flush):
+    run_id = str(uuid.uuid4())
+    chain = build_audit_chain(3)
+    await flush(make_audit_flush_event(run_id, chain))
+    other = Organization(name="Other Org")
+    db.add(other)
+    await db.commit()
+
+    for payload in ([], chain):
+        with pytest.raises(ValueError, match="another organization"):
+            await _process_event(make_audit_flush_event(run_id, payload), other.id, db)
+    await db.rollback()
+    assert (await client.get(f"/v1/audit/runs/{run_id}/verify")).json()["verified"] is True
+
+
+async def test_a_run_without_an_audit_log_is_pending_and_says_so(client):
+    run_id = str(uuid.uuid4())
+    await client.post("/v1/events", content=ndjson_body([make_run_start_event(run_id)]), headers={"Content-Encoding": "gzip"})
+    assert (await client.get(f"/v1/audit/runs/{run_id}")).json()["integrity"] == "pending"
+    check = (await client.get(f"/v1/audit/runs/{run_id}/verify")).json()
+    assert (check["verified"], check["reason"], check["broken_at_seq"]) == (False, "no audit log has arrived for this run", None)
