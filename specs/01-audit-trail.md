@@ -48,7 +48,7 @@ AuditRun
   org_id          uuid, FK → Organization
   project         text, not null
   agent_name      text, not null
-  run_id          uuid, not null, unique  -- from CloudReporter.on_run_start
+  run_id          uuid, not null, unique per org  -- from CloudReporter.on_run_start
   genesis_root    text(64)               -- names the chain format, see §4.2
   final_root_hash text(64)               -- hash of last event in chain
   event_count     int, not null

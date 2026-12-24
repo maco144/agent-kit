@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.models import AgentMetricSnapshot
 from app.otlp.decode import PROTOBUF
-from tests.conftest import create_org_and_key
+from tests.conftest import new_org
 from tests.otlp_helpers import SpanSpec, new_trace_id, protobuf_body, recent_ns
 from tests.test_metrics import _headers, make_run_complete, make_run_start, make_turn_complete, ndjson_body
 
@@ -94,7 +94,7 @@ async def _recorded(server_url: str, postgres_url: str, path: str, headers: dict
     engine = create_async_engine(postgres_url)
     try:
         async with AsyncSession(engine, expire_on_commit=False) as db:
-            org, key = await create_org_and_key(db)
+            org, key = await new_org(db)
         async with httpx.AsyncClient(
             base_url=server_url, headers={**headers, "Authorization": f"Bearer {key}"},
             timeout=60, limits=httpx.Limits(max_connections=None),

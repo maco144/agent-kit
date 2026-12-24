@@ -16,6 +16,8 @@ Authorization: Bearer akt_live_your_key_here
 
 Missing or invalid keys return `401 Unauthorized`.
 
+Keys are **ingest** keys unless created with `agentkit-server create-key <org-id> --scope admin`. Changing the plan, audit retention or legal holds needs an **admin** key; an ingest key gets `403`. Give agents ingest keys only.
+
 ---
 
 ## Ingest
@@ -700,7 +702,7 @@ A signed evidence bundle (`application/zip`) of audit runs started in `[from, to
 
 `400` if `from >= to` or the scope holds more than 10,000 runs (narrow the range). Verify with `agent-kit verify` (`pip install agent-kit-ai[compliance]`).
 
-### GET /v1/compliance/retention · PUT /v1/compliance/retention
+### GET /v1/compliance/retention · PUT /v1/compliance/retention (admin key)
 
 ```json
 {"tier": "enterprise", "audit_retention_days": 2555, "source": "override", "configurable": true}
@@ -712,13 +714,15 @@ A signed evidence bundle (`application/zip`) of audit runs started in `[from, to
 | Pro | 90 days |
 | Enterprise | 365 days by default; `PUT {"audit_retention_days": 1..2555}` (or `null` to reset) |
 
-`PUT` returns `403` below enterprise and `400` out of range. Retention applies to audit runs and events only; purging requires the worker (`python -m app.worker`, or `ENABLE_ALERT_WORKER=1` on the API in local development).
+`PUT` returns `403` without an [admin key](#authentication) or below enterprise, and `400` out of range. Retention counts from when a run completed or was received, whichever is later. It applies to audit runs and events only; purging requires the worker (`python -m app.worker`, or `ENABLE_ALERT_WORKER=1` on the API in local development).
 
 ### Legal holds
 
 - `GET /v1/compliance/holds` — `{"holds": [{"id", "project", "run_id", "reason", "created_at", "released_at"}]}`
 - `POST /v1/compliance/holds` — `{"project": "claims", "reason": "case #4471"}` or `{"run_id": "…", "reason": "…"}`; exactly one scope (`400` otherwise, `404` for an unknown run)
 - `POST /v1/compliance/holds/{id}/release`
+
+Both `POST` routes need an [admin key](#authentication) (`403` otherwise).
 
 Active holds block retention purges of matching runs.
 
@@ -826,7 +830,7 @@ Rich operational snapshot for support sidebar widgets. Aggregates fleet state ac
 
 ### PATCH /v1/support/tier
 
-Update the org's support tier and optional plan metadata.
+Update the org's support tier and optional plan metadata. Needs an [admin key](#authentication) (`403` otherwise).
 
 ```json
 {

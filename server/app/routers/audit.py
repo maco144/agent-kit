@@ -16,6 +16,7 @@ from app.audit_chain import load_events, verify_chain
 from app.auth import get_current_org
 from app.database import get_db
 from app.models import AuditEvent, AuditRun, Organization
+from app.runs import find_run
 from app.schemas import (
     AuditEventList,
     AuditEventSchema,
@@ -99,7 +100,7 @@ async def get_run(
     db: AsyncSession = Depends(get_db),
 ) -> AuditRunDetail:
     run = await _get_run_or_404(run_id, org.id, db)
-    events = await load_events(run_id, db)
+    events = await load_events(run, db)
     # Build from AuditRunSummary first to avoid triggering lazy-load of run.events
     summary = AuditRunSummary.model_validate(run)
     return AuditRunDetail(
@@ -121,7 +122,7 @@ async def verify_run(
 ) -> VerifySuccess | VerifyFailure:
     """Re-derive all hashes on demand. Does not mutate stored integrity status."""
     run = await _get_run_or_404(run_id, org.id, db)
-    events = await load_events(run_id, db)
+    events = await load_events(run, db)
     now = datetime.utcnow()
 
     check = verify_chain(run, events)
@@ -166,9 +167,8 @@ async def export_run(
     - jsonl: one JSON object per line, compatible with AuditChain.export_jsonl()
     - csv: flat tabular format
     """
-    await _get_run_or_404(run_id, org.id, db)
-
-    events = await load_events(run_id, db)
+    run = await _get_run_or_404(run_id, org.id, db)
+    events = await load_events(run, db)
 
     if format == "jsonl":
         lines = [
@@ -245,7 +245,7 @@ async def list_events(
         q = q.where(AuditEvent.timestamp <= to)
     if project:
         # Join to AuditRun for project filter
-        q = q.join(AuditRun, AuditRun.run_id == AuditEvent.run_id).where(
+        q = q.join(AuditEvent.run).where(
             AuditRun.project == project
         )
     if cursor:
@@ -281,10 +281,7 @@ async def list_events(
 
 
 async def _get_run_or_404(run_id: str, org_id: str, db: AsyncSession) -> AuditRun:
-    result = await db.execute(
-        select(AuditRun).where(AuditRun.run_id == run_id, AuditRun.org_id == org_id)
-    )
-    run = result.scalar_one_or_none()
+    run = await find_run(org_id, run_id, db)
     if run is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

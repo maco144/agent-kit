@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth import get_current_org
+from app.auth import get_admin_org, get_current_org
 from app.database import get_db
 from app.models import (
     ActiveRunCache,
@@ -127,21 +127,17 @@ async def get_support_context(
 
 
 # ---------------------------------------------------------------------------
-# Tier management (internal — no separate admin auth in v1)
+# Tier management
 # ---------------------------------------------------------------------------
 
 
 @router.patch("/tier", response_model=dict)
 async def update_tier(
     body: UpdateTierRequest,
-    org: Organization = Depends(get_current_org),
+    org: Organization = Depends(get_admin_org),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """
-    Update the org's support tier and plan metadata.
-    In v1 this is authenticated by the org's own API key.
-    Production should gate this behind an internal admin token.
-    """
+    """Update the org's support tier and plan metadata. Needs an admin key."""
     if body.tier not in _VALID_TIERS:
         raise HTTPException(
             status_code=400,

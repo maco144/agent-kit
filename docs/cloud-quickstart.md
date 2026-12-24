@@ -151,12 +151,13 @@ agent-kit verify evidence.zip --keys-url $AGENTKIT_BASE_URL/.well-known/agentkit
 The bundle holds every audit chain link for the period, a re-verification report, retention policy and legal holds in force, and signed receipts for anything purged. `agent-kit verify` checks the signature, every file hash, every chain, and every receipt, and exits non-zero on any failure. It supports record-keeping obligations such as EU AI Act Article 12 and SOC 2 evidence requests; it is not a certification.
 
 ```bash
+# These need an admin key: agentkit-server create-key <org-id> --scope admin
 # Enterprise: keep audit data for 7 years
-curl -X PUT -H "Authorization: Bearer $AGENTKIT_API_KEY" -H "Content-Type: application/json" \
+curl -X PUT -H "Authorization: Bearer $AGENTKIT_ADMIN_KEY" -H "Content-Type: application/json" \
   $AGENTKIT_BASE_URL/v1/compliance/retention -d '{"audit_retention_days": 2555}'
 
 # Freeze a project's audit trail during an investigation
-curl -X POST -H "Authorization: Bearer $AGENTKIT_API_KEY" -H "Content-Type: application/json" \
+curl -X POST -H "Authorization: Bearer $AGENTKIT_ADMIN_KEY" -H "Content-Type: application/json" \
   $AGENTKIT_BASE_URL/v1/compliance/holds -d '{"project": "claims", "reason": "case #4471"}'
 ```
 

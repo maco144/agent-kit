@@ -74,6 +74,16 @@ async def test_list_orgs_and_keys_show_rows_without_secrets(capsys, db):
     assert "never" in keys_out  # last used
 
 
+async def test_keys_are_ingest_keys_unless_created_as_admin(capsys, db):
+    await cli.create_org("Scoped Org")
+    org_id = printed(capsys).split()[-1]
+    for args in (["--name", "agents"], ["--name", "ops", "--scope", "admin"]):
+        assert await cli._dispatch(cli._parser().parse_args(["create-key", org_id, *args])) == 0
+
+    stored = (await db.execute(select(ApiKey.name, ApiKey.scope).where(ApiKey.org_id == org_id))).all()
+    assert sorted(stored) == [("agents", "ingest"), ("ops", "admin")]
+
+
 async def test_revoke_key_stops_authentication(capsys, db):
     await cli.create_org("Revoked Org", "free")
     org_id = printed(capsys).split()[-1]
