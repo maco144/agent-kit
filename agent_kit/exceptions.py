@@ -117,13 +117,13 @@ class BudgetExceededError(AgentKitError):
         spent_usd: float,
         budget_name: str | None = None,
         resets_at: datetime | None = None,
-        waited_s: float | None = None,
+        blocked: str | None = None,
     ) -> None:
-        if waited_s is not None:
+        if blocked is not None:
             message = (
                 f"{'Run cap' if scope == 'run' else f'Budget {budget_name!r}'} has no room for another call: "
                 f"${spent_usd:.4f} of ${limit_usd:.4f} is spent, calls still running may use the rest, "
-                f"and none finished within {waited_s:g}s."
+                f"and {blocked}."
             )
         elif scope == "run":
             message = f"Run cost ${spent_usd:.4f} reached the per-run cap of ${limit_usd:.4f}."

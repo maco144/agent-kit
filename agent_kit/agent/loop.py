@@ -8,7 +8,9 @@ import logging
 import math
 import time
 import uuid
+from collections.abc import Callable
 from datetime import datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
 from agent_kit.agent.delegation import AgentTool, Delegation, DelegationContext, child_run_id, uncollected_spend
@@ -40,7 +42,7 @@ from agent_kit.observability.tracer import AgentTracer
 from agent_kit.output import OutputParseError, OutputSpec
 from agent_kit.providers.base import BaseProvider
 from agent_kit.reliability.circuit_breaker import CircuitBreaker
-from agent_kit.reliability.retry import with_retry
+from agent_kit.reliability.retry import max_duration_s, with_retry
 from agent_kit.spend import Admission, SpendLimit, admit
 from agent_kit.tools.registry import ToolRegistry
 from agent_kit.types import (
@@ -283,12 +285,15 @@ class AgentLoop:
                 self._spend.spent_usd = restore.run_cost_usd
                 self._last_prompt_tokens = restore.last_prompt_tokens
                 self._last_prompt_chars = restore.last_prompt_chars
-                resumed_pending = restore.pending
+                resumed_pending = restore.pending.model_copy(deep=True) if restore.pending else None
                 self._checkpointer.current = restore
                 # Claim the run: a concurrent resume of the same checkpoint loses here
                 await self._checkpointer.save(restore.model_copy(update={"status": "running", "error": None}))
                 if resumed_pending is not None:
                     await self._collect_interrupted_spend(resumed_pending)
+                    if self._reporter and not resumed_pending.reported:
+                        await self._reporter.on_turn_complete(run_id, resumed_pending.turn, len(self._turns))
+                        resumed_pending.reported = True
                 self._audit_event("run_resumed", run_id, {"turn": turn_count, "from_status": restore.status})
 
             final_output = ""
@@ -429,7 +434,7 @@ class AgentLoop:
                                     output_kwargs = {"output_schema": spec}
                                 continue
 
-                        self._pending = PendingTurn(turn=turn)
+                        self._pending = PendingTurn(turn=turn, reported=True)
                         answers = {}
                         await self._checkpoint("running", turn_count, invalid_answers, native)  # A
 
@@ -452,16 +457,15 @@ class AgentLoop:
                         raise self._pending_stop
 
             except (Exception, asyncio.CancelledError) as exc:
-                billed: Turn | None = None
                 if self._call is not None and isinstance(exc, ResponseTruncatedError) and exc.cost is not None:
-                    billed = Turn(cost=exc.cost)  # cut off, but paid for
-                    await self._record_call(billed)
-                    self._turns.append(billed)
+                    cut_off = Turn(cost=exc.cost)  # paid for all the same
+                    await self._record_call(cut_off)
+                    self._turns.append(cut_off)
                 self._answer_unfinished_calls()
                 if self._reporter:
                     await self._reporter.on_run_error(run_id, exc, turn_count)
                 if self._checkpointer is not None and not isinstance(exc, RunConflictError):
-                    await self._checkpointer.fail(f"{type(exc).__name__}: {exc}", billed)
+                    await self._checkpointer.fail(f"{type(exc).__name__}: {exc}", self._turns)
                 raise
             finally:
                 if self._call is not None:  # the call ended without a cost, or its stream was abandoned
@@ -767,7 +771,7 @@ class AgentLoop:
                 self._audit_event("context_edited", self._provider.name(), payload)
 
     def _capped(self) -> bool:
-        return self._budget_guard is not None or any(s.limit_usd is not None for s in self._spend.chain())
+        return self._budget_guard is not None or self._spend.capped
 
     async def _limits(self) -> list[SpendLimit]:
         """Every ceiling this run's calls count against: its cap, the calling runs' caps, fleet budgets."""
@@ -793,14 +797,13 @@ class AgentLoop:
     async def _record_call(self, turn: Turn) -> None:
         """Count a finished model call everywhere its cost belongs: run, calling runs, fleet budgets, Cloud."""
         self._tracer.record_cost(tokens=turn.cost.total_tokens, model=turn.cost.model, usd=turn.cost.cost_usd)
-        reporter = self._reporter
         assert self._call is not None
-        self._call.settle(
-            turn.cost.cost_usd, None if reporter is None else lambda: reporter.is_unshipped(turn.id)
-        )
+        unreported: Callable[[], bool] | None = None
+        if self._reporter is not None:  # before the tools run, so a run that fails in them has reported this cost
+            event_id = await self._reporter.on_turn_complete(self._run_id, turn, len(self._turns))
+            unreported = partial(self._reporter.is_unshipped, event_id)
+        self._call.settle(turn.cost.cost_usd, unreported)
         self._call = None
-        if reporter is not None:  # before the tools run, so a run that fails in them has reported this cost
-            await reporter.on_turn_complete(self._run_id, turn, len(self._turns))
 
     async def _admit_call(
         self, system: str, tools: list[ToolSchema], messages: list[Message], spec: OutputSpec[Any] | None
@@ -808,7 +811,11 @@ class AgentLoop:
         """Hold room for a model call under every cost ceiling; stop the run when one is exhausted."""
         try:
             return await admit(
-                self._limits, self._max_call_cost(system, tools, messages, spec), self._llm_timeout_s
+                self._limits,
+                self._max_call_cost(system, tools, messages, spec),
+                None
+                if self._llm_timeout_s is None
+                else max_duration_s(self._retry_policy, self._llm_timeout_s),
             )
         except BudgetExceededError as exc:
             if self._audit:

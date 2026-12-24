@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import threading
+import time
 from types import SimpleNamespace as NS
 from typing import Any
 
@@ -17,12 +19,19 @@ from agent_kit.cloud.budgets import BudgetGuard
 from agent_kit.cloud.models import CloudEvent
 from agent_kit.cloud.reporter import CloudReporter
 from agent_kit.durable import SQLiteRunStore
-from agent_kit.exceptions import BudgetExceededError, ResponseTruncatedError
+from agent_kit.exceptions import (
+    BudgetExceededError,
+    MaxTurnsExceededError,
+    OutputValidationError,
+    ResponseTruncatedError,
+    UnpricedModelError,
+)
 from agent_kit.hooks import Hooks, require_approval
 from agent_kit.memory.budget import max_prompt_tokens
 from agent_kit.providers.anthropic import AnthropicProvider
 from agent_kit.providers.base import ProviderConfig
-from agent_kit.types import CostSummary, Message, RetryPolicyConfig, ToolCall, Turn
+from agent_kit.spend import SpendLimit, admit
+from agent_kit.types import BackoffConfig, CostSummary, Message, RetryPolicyConfig, ToolCall, Turn
 
 CALL = 0.30
 NO_RETRY = RetryPolicyConfig(max_attempts=1)
@@ -114,6 +123,20 @@ async def test_parallel_grandchildren_share_the_top_cap():
 
     assert info.value.limit_usd == 6.0
     assert 6.0 <= meter.spent < 6.0 + CALL
+
+
+@pytest.mark.parametrize("cap", [5.0, None])
+async def test_an_unpriced_child_stops_a_capped_run(cap):
+    class Unpriced(Looping):
+        async def complete(self, messages: list[Message], **kw: Any) -> Turn:
+            return Turn(message_out=Message(role="assistant", content="hi"), cost=CostSummary(model="new", priced=False))
+
+    worker = Agent(Unpriced(Meter())).as_tool("worker", "Work.")
+    meter = Meter()
+    lead = Agent(Looping(meter, "worker"), tools=[worker], config=AgentConfig(max_run_cost_usd=cap, max_turns=3))
+    with pytest.raises(UnpricedModelError if cap else MaxTurnsExceededError):
+        await lead.run("go")
+    assert meter.spent == pytest.approx(CALL if cap else CALL * 3)
 
 
 async def test_a_childs_own_cap_stops_only_that_child():
@@ -264,22 +287,82 @@ async def test_a_failed_call_gives_its_hold_back():
     await cloud.reporter.close()
 
 
-async def test_an_open_stream_blocks_others_only_until_the_timeout_and_frees_on_close():
+async def test_an_open_stream_blocks_others_and_frees_on_close():
     cloud = Cloud(limit=1.0)
     guard = cloud.guard()
-    config = AgentConfig(cloud=cloud.reporter, enforce_budgets=True, llm_timeout_s=0.05)
+    config = AgentConfig(cloud=cloud.reporter, enforce_budgets=True, llm_timeout_s=0.05, retry_policy=NO_RETRY)
     stream = Agent(Looping(Meter()), tools=[noop], config=config).stream("go")
     assert await anext(stream) == "thinking"
 
-    with pytest.raises(BudgetExceededError, match="none finished within 0.05s") as info:
+    # The same task can't finish the stream while it waits: refused at once
+    with pytest.raises(BudgetExceededError, match="a stream this task has not finished") as info:
         await Agent(Looping(Meter()), tools=[noop], config=config).run("go")
     assert info.value.spent_usd == 0.0
+    # Another task gives the stream's reader the time a call can take
+    with pytest.raises(BudgetExceededError, match="none finished within 0.05s"):
+        await asyncio.create_task(Agent(Looping(Meter()), tools=[noop], config=config).run("go"))
 
     await stream.aclose()  # type: ignore[attr-defined]
     await settle()  # the event loop closes the generators underneath
     (limit,) = await guard.limits("support", "prod")
     assert limit.in_flight == []
     await cloud.reporter.close()
+
+
+async def test_waiting_calls_outlast_the_running_calls_retries():
+    class Stalls(Looping):
+        async def complete(self, messages: list[Message], **kw: Any) -> Turn:
+            if self.calls < 2:
+                self.calls += 1
+                await asyncio.sleep(10)
+            return Turn(message_out=Message(role="assistant", content="done"), cost=CostSummary(cost_usd=CALL))
+
+    cloud = Cloud(limit=100.0)
+    cloud.guard()
+    retry = RetryPolicyConfig(max_attempts=3, backoff=BackoffConfig(initial_delay_s=0.01, jitter=False))
+
+    def run(provider: Any, **config: Any) -> Any:
+        return Agent(provider, config=AgentConfig(cloud=cloud.reporter, enforce_budgets=True, **config)).run("go")
+
+    slow = asyncio.create_task(run(Stalls(Meter()), llm_timeout_s=0.1, retry_policy=retry))
+    await asyncio.sleep(0.01)
+    ready = Stalls(Meter())
+    ready.calls = 2
+    quick = await run(ready, llm_timeout_s=0.02, retry_policy=NO_RETRY)
+    assert (quick.output, (await slow).output) == ("done", "done")
+    await cloud.reporter.close()
+
+
+def test_a_ceiling_holds_across_threads():
+    limit, lock, spent = SpendLimit(3.0), threading.Lock(), [0.0]
+    errors: list[BaseException] = []
+
+    async def limits() -> list[SpendLimit]:
+        return [limit]
+
+    async def spend() -> None:
+        while True:
+            call = await admit(limits, None, 5.0)
+            await asyncio.sleep(0.001)
+            with lock:
+                spent[0] += CALL
+            call.settle(CALL)
+
+    def worker() -> None:
+        try:
+            asyncio.run(spend())
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(6)]
+    started = time.monotonic()
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert [type(e) for e in errors] == [BudgetExceededError] * 6
+    assert 3.0 <= spent[0] + 1e-9 < 3.0 + CALL + 1e-9
+    assert time.monotonic() - started < 4  # woken by the other thread, not by the timeout
 
 
 # --- Cut-off calls ----------------------------------------------------------------------------------
@@ -342,6 +425,30 @@ async def test_a_cut_off_call_reaches_the_run_the_store_and_the_fleet_budget(mod
     await cloud.reporter.close()
     assert cloud.received == pytest.approx(CUT_OFF_COST)
     assert cloud.events[-1]["event_type"] == "run_error"  # after the turn, so the server's snapshot has the cost
+
+
+async def test_a_cut_off_call_is_never_retried():
+    policy = RetryPolicyConfig(max_attempts=3, retryable_on=["Exception"])
+    agent = Agent(cut_off_provider(), config=AgentConfig(retry_policy=policy))
+    calls = []
+    complete = agent._provider.complete
+    agent._provider.complete = lambda *a, **kw: calls.append(1) or complete(*a, **kw)  # type: ignore
+    with pytest.raises(ResponseTruncatedError):
+        await agent.run("question")
+    assert len(calls) == 1
+
+
+async def test_a_failed_runs_checkpoint_counts_rejected_answers(tmp_path):
+    class Wrong(Looping):
+        async def complete(self, messages: list[Message], **kw: Any) -> Turn:
+            return Turn(message_out=Message(role="assistant", content="not a number"), cost=CostSummary(cost_usd=CALL))
+
+    store = SQLiteRunStore(tmp_path / "runs.db")
+    agent = Agent(Wrong(Meter()), config=AgentConfig(run_store=store, output_retries=1))
+    with pytest.raises(OutputValidationError):
+        await agent.run("how many?", output_type=int, run_id="r1")
+    stored = await store.load("r1")
+    assert stored is not None and stored.run_cost_usd == pytest.approx(CALL * 2)
 
 
 async def test_cut_off_children_count_toward_the_parent_cap():
@@ -423,10 +530,34 @@ async def test_a_resumed_run_counts_what_interrupted_children_spent(tmp_path):
     assert meter.spent == pytest.approx(CALL * 3)
 
     meter.spent += 10  # let `fragile` succeed
-    with pytest.raises(BudgetExceededError) as info:
-        await lead(CALL * 3).resume("lead-1")
-    assert info.value.spent_usd == pytest.approx(CALL * 3)
+    for _ in range(2):  # a failed resume keeps the count for the next one
+        with pytest.raises(BudgetExceededError) as info:
+            await lead(CALL * 3).resume("lead-1")
+        assert info.value.spent_usd == pytest.approx(CALL * 3)
     assert meter.spent == pytest.approx(10 + CALL * 3)  # the cap was already reached: no further call
+
+
+@pytest.mark.parametrize("from_old_version", [False, True])
+async def test_a_suspended_turn_is_reported_once(from_old_version, tmp_path):
+    cloud, store = Cloud(limit=100.0), SQLiteRunStore(tmp_path / "runs.db")
+
+    def agent() -> Agent:
+        return Agent(Looping(Meter()), tools=[noop], config=AgentConfig(
+            cloud=cloud.reporter, run_store=store, approver=SUSPEND, max_turns=1,
+            hooks=Hooks(before_tool=[require_approval("noop")])))
+
+    first = await agent().run("go", run_id="r1")
+    await cloud.reporter.flush()
+    if from_old_version:  # 0.5.1 reported a turn after its tools, so not yet
+        cloud.events.clear()
+        stored = await store.load("r1")
+        assert stored is not None and stored.pending is not None
+        stored.pending.reported = False
+        await store.save(stored, stored.version)
+    with pytest.raises(MaxTurnsExceededError):
+        await agent().resume("r1", approvals={a.call_id: True for a in first.pending_approvals})
+    await cloud.reporter.close()
+    assert sum(e["event_type"] == "turn_complete" for e in cloud.events) == 1
 
 
 async def test_suspended_children_are_not_counted_twice_on_resume(tmp_path):

@@ -29,8 +29,8 @@ budget and resolves the alert. A per-run cap stops a run before the call that wo
    processes until it is reported and the status refreshed. The adapters check without reserving, so their
    parallel calls can each pass; Claude Agent SDK stops at the next tool/subagent boundary.
 6. **Reserve, then settle** (`agent_kit/spend.py`). A call starts only while spend plus the maximum cost of
-   every running call is under each ceiling; otherwise it waits for one to settle, at most `llm_timeout_s`
-   without any settling. The provider's optional `max_call_cost()` gives the maximum; when it is unknown,
+   every running call is under each ceiling; otherwise it waits for one to settle, at most as long as the
+   running calls' retries allow. The provider's optional `max_call_cost()` gives the maximum; when it is unknown,
    nothing else starts until the call settles.
 
 ## Server

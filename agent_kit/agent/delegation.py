@@ -18,7 +18,13 @@ import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
-from agent_kit.exceptions import BudgetExceededError, CheckpointError, RunConflictError, RunStoppedByHookError
+from agent_kit.exceptions import (
+    BudgetExceededError,
+    CheckpointError,
+    RunConflictError,
+    RunStoppedByHookError,
+    UnpricedModelError,
+)
 from agent_kit.hooks import Hooks
 from agent_kit.output import OutputSpec
 from agent_kit.tools.base import Tool
@@ -149,6 +155,10 @@ class AgentTool(Tool):
         except BudgetExceededError as exc:
             if exc.scope != "run" or (ctx.spend is not None and any(s.exhausted for s in ctx.spend.chain())):
                 raise
+            return self._failed(ctx, t0, run_id, loop, exc)
+        except UnpricedModelError as exc:
+            if ctx.budget_guard is not None or (ctx.spend is not None and ctx.spend.capped):
+                raise  # as a tool error, the caller would keep delegating at an unknown cost
             return self._failed(ctx, t0, run_id, loop, exc)
         except Exception as exc:
             return self._failed(ctx, t0, run_id, loop, exc)

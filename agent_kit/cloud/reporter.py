@@ -149,9 +149,9 @@ class CloudReporter:
 
     async def on_turn_complete(
         self, run_id: str, turn: Turn, turn_index: int
-    ) -> None:
-        await self._enqueue(CloudEvent(
-            event_id=turn.id,
+    ) -> str:
+        """Queue a turn; returns its event id, for ``is_unshipped()``."""
+        event = CloudEvent(
             event_type=EventType.TURN_COMPLETE,
             run_id=run_id,
             agent_name=self._agent_name,
@@ -164,7 +164,9 @@ class CloudReporter:
                 "duration_ms": turn.duration_ms,
                 "tool_names": [tc.tool_name for tc in turn.tool_calls],
             },
-        ))
+        )
+        await self._enqueue(event)
+        return event.event_id
 
     async def on_run_complete(self, run_id: str, result: AgentResult[Any]) -> None:
         payload: dict[str, Any] = {

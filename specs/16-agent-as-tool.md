@@ -255,6 +255,7 @@ Child runs report as ordinary runs under their reporter's `agent_name` / `projec
 |---|---|
 | `BudgetExceededError` with `scope="run"` while every cap above the child has room, and any exception not listed below (e.g. `MaxTurnsExceededError`, `ProviderError`, `CircuitOpenError`, `OutputValidationError`) | Tool error `delegated agent failed: <ExceptionType>: <message>`; child checkpoint marked `failed` (existing behaviour) |
 | `BudgetExceededError` with `scope="run"` where a cap above the child is reached, or any fleet `scope` | Re-raised |
+| `UnpricedModelError` where a ceiling above the child applies | Re-raised — its spend can't be counted |
 | `RunStoppedByHookError` | Re-raised — `stop_run` stops the run tree |
 | `RunConflictError`, `CheckpointError` | Re-raised (parent checkpoint not marked failed for `RunConflictError`, as today) |
 

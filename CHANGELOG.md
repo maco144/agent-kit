@@ -11,6 +11,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 - **Cost ceilings hold with parallel sub-agents and parallel runs.** Each parallel child got the whole remaining `max_run_cost_usd`, and fleet budgets were checked without reserving anything, so a $1.00 cap with 8 children could spend several times that. Every call now reserves the most it can cost and waits when the calls already running may use up what is left. A run with its sub-agents passes its cap by at most one model call, and so do parallel runs sharing one `CloudReporter` for a fleet budget. README and `docs/cloud-quickstart.md` state what this does not cover.
 - **A response cut off at the output limit counts.** `ResponseTruncatedError` was raised before the call's cost was read, so it was billed but never seen. The error now carries `cost`, which reaches the run, its checkpoint, the calling run's cap, the fleet budget, and Cloud.
 - **Fleet budgets no longer forget unreported spend.** A status refresh dropped local spend the server had not received yet. It is now kept until its event is shipped, and agents under the same budget share one count.
+- **A sub-agent on an unpriced model stops a capped run.** The lead saw `UnpricedModelError` as a tool error and could keep delegating at an unknown cost.
+- **A failed run's checkpoint keeps the cost of rejected and cut-off answers,** so resuming it can't pass the cap by that much. `ResponseTruncatedError` is never retried, whatever `retryable_on` says: each attempt would be billed.
 - **A run that ends during its tools reports its last turn.** Its cost never reached Cloud.
 
 ## [0.5.1] — 2026-09-21
