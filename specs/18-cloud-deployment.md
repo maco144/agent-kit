@@ -32,7 +32,7 @@ pass every 60 seconds; and `docs/self-hosting.md` describes only files that exis
 
 | File | Responsibility |
 |---|---|
-| `server/Dockerfile` | `python:3.12-slim`; installs the server package; non-root `app` user; entrypoint script |
+| `server/Dockerfile` | `python:3.12-slim`; installs the pinned `requirements.txt` with hashes, then the server package; non-root `app` user; entrypoint script |
 | `server/docker-entrypoint.sh` | `alembic upgrade head`, then `exec` the given command (api or worker) |
 | `server/docker-compose.yml` | `db` (postgres:16-alpine, named volume, healthcheck), `api` (published `127.0.0.1:${API_PORT}:8000`), `worker` (same image, `python -m app.worker`) |
 | `server/.env.example` | `POSTGRES_PASSWORD`, `DATABASE_URL`, `API_PORT`, `AGENTKIT_SIGNING_KEY`, SMTP settings |
