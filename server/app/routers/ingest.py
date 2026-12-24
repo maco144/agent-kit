@@ -140,7 +140,7 @@ async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> None:
     elif event_type == "run_complete":
         await _handle_run_complete(raw, org_id, occurred_at, db)
     elif event_type == "turn_complete":
-        await _handle_turn_complete(raw, org_id, db)
+        await _handle_turn_complete(raw, org_id, occurred_at, db)
     elif event_type == "run_error":
         await _handle_run_error(raw, org_id, occurred_at, db)
     elif event_type == "circuit_state_change":
@@ -149,11 +149,30 @@ async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> None:
         await _handle_tool_output_flagged(raw, org_id, db)
 
 
+async def _ensure_active_run(raw: dict, org_id: str, started_at: datetime, db: AsyncSession) -> ActiveRunCache:
+    """The run's in-progress row, created from the event when there is none."""
+    run_id = raw.get("run_id", "")
+    cache = await find_active_run(org_id, run_id, db)
+    if cache is None:
+        payload = raw.get("payload", {})
+        cache = ActiveRunCache(
+            run_id=run_id,
+            org_id=org_id,
+            project=raw.get("project", "default"),
+            agent_name=raw.get("agent_name", ""),
+            model=payload.get("model") or "",
+            started_at=started_at,
+            prompt_hash=payload.get("prompt_hash") or "",
+        )
+        db.add(cache)
+        await db.flush()  # sets the counters to 0
+    return cache
+
+
 async def _handle_run_start(raw: dict, org_id: str, db: AsyncSession) -> None:
     run_id = raw.get("run_id", "")
     project = raw.get("project", "default")
     agent_name = raw.get("agent_name", "")
-    payload = raw.get("payload", {})
     occurred_at_str = raw.get("occurred_at")
     started_at = (
         datetime.fromisoformat(occurred_at_str.replace("Z", "+00:00"))
@@ -175,16 +194,7 @@ async def _handle_run_start(raw: dict, org_id: str, db: AsyncSession) -> None:
         ))
 
     # Populate ActiveRunCache for fleet dashboard
-    if await find_active_run(org_id, run_id, db) is None:
-        db.add(ActiveRunCache(
-            run_id=run_id,
-            org_id=org_id,
-            project=project,
-            agent_name=agent_name,
-            model=payload.get("model") or "",
-            started_at=started_at,
-            prompt_hash=payload.get("prompt_hash") or "",
-        ))
+    await _ensure_active_run(raw, org_id, started_at, db)
 
 
 async def _handle_tool_output_flagged(raw: dict, org_id: str, db: AsyncSession) -> None:
@@ -218,15 +228,15 @@ async def _handle_run_complete(
     await _upsert_metric_snapshot(run_id, org_id, occurred_at, total_turns, success=True, db=db)
 
 
-async def _handle_turn_complete(raw: dict, org_id: str, db: AsyncSession) -> None:
-    run_id = raw.get("run_id", "")
+async def _handle_turn_complete(raw: dict, org_id: str, occurred_at: datetime, db: AsyncSession) -> None:
     payload = raw.get("payload", {})
-    cache = await find_active_run(org_id, run_id, db)
-    if cache is not None:
-        cache.turns_so_far += 1
-        cache.input_tokens += int(payload.get("input_tokens") or 0)
-        cache.output_tokens += int(payload.get("output_tokens") or 0)
-        cache.cost_so_far_usd += float(payload.get("cost_usd") or 0.0)
+    # A run resumed after run_error sends no new run_start. Its new row starts at 0: the earlier
+    # cost is already in a metric snapshot, and the next snapshot adds only the new turns.
+    cache = await _ensure_active_run(raw, org_id, occurred_at, db)
+    cache.turns_so_far += 1
+    cache.input_tokens += int(payload.get("input_tokens") or 0)
+    cache.output_tokens += int(payload.get("output_tokens") or 0)
+    cache.cost_so_far_usd += float(payload.get("cost_usd") or 0.0)
 
 
 async def _handle_run_error(

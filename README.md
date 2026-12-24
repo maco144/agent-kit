@@ -808,9 +808,6 @@ may use up what is left, it waits for one of them to finish. What this does not 
 - **Claude Agent SDK and OpenAI Agents SDK adapters** check before a call but reserve nothing, so calls running
   in parallel can each pass the ceiling.
 
-- **A run resumed after it failed** counts toward its own cap, but the server no longer adds its new turns to
-  fleet budgets.
-
 Calls run one at a time under a ceiling when their maximum cost is unknown: with `compaction` or
 `provider_options` set, or a custom provider without `max_call_cost()`.
 

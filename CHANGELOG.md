@@ -33,6 +33,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 - **A sub-agent on an unpriced model stops a capped run.** The lead saw `UnpricedModelError` as a tool error and could keep delegating at an unknown cost.
 - **A failed run's checkpoint keeps the cost of rejected and cut-off answers,** so resuming it can't pass the cap by that much. `ResponseTruncatedError` is never retried, whatever `retryable_on` says: each attempt would be billed.
 - **A run that ends during its tools reports its last turn.** Its cost never reached Cloud.
+- **Server: a run resumed after it failed counts toward fleet budgets.** Its new turns were ignored, so its later spend never reached budgets or cost metrics.
 
 ## [0.5.1] — 2026-09-21
 
