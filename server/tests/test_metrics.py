@@ -115,6 +115,20 @@ def make_circuit_state_change(run_id: str, prev: str, new: str, agent: str = "te
 # ---------------------------------------------------------------------------
 
 
+async def test_redelivered_batches_count_once(client, db, org_and_key):
+    """The SDK resends a batch when the response is lost, even mid-run."""
+    run_id = str(uuid.uuid4())
+    agent = "resent-agent"
+    first = [make_run_start(run_id, agent=agent), make_turn_complete(run_id, agent=agent, cost_usd=1.0)]
+    for events in (first, [make_run_complete(run_id, agent=agent)]):
+        for _ in range(2):
+            resp = await client.post("/v1/events", content=ndjson_body(events), headers=_headers())
+            assert resp.json()["accepted"] == len(events)
+
+    snaps = await db.execute(select(AgentMetricSnapshot).where(AgentMetricSnapshot.org_id == org_and_key[0].id))
+    assert [(s.runs_total, s.cost_usd) for s in snaps.scalars()] == [(1, 1.0)]
+
+
 @pytest.mark.asyncio
 async def test_run_start_creates_active_run_cache(client, db):
     run_id = str(uuid.uuid4())

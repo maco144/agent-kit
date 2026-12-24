@@ -5,6 +5,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 
 ## [Unreleased]
 
+### Fixed
+- **Server: every run is counted under concurrent ingest.** The per-minute metric row was read, added to in Python, and written back, so on Postgres parallel requests overwrote each other: 60 concurrent $1 runs were recorded as 8 runs and $8, and budgets and cost alerts undercounted. Rows are now updated by one atomic upsert, and each finished run is committed on its own, so requests finishing the same agents in different orders no longer deadlock (OTLP trace exports included).
+- **Server: a resent batch is counted once.** Events the server had already logged were added to run cost and run counts again when the SDK retried a batch.
+
 ## [0.5.1] — 2026-09-21
 
 ### Fixed
