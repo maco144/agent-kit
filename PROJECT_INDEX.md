@@ -10,6 +10,7 @@ agent-kit/
 │   ├── __init__.py             # Agent, AgentConfig, SUSPEND, Compaction, ClearToolResults, Tool, tool, AgentResult, Message, Turn, ToolResult
 │   ├── types.py                # All shared Pydantic models — import graph root, NO internal imports
 │   ├── exceptions.py           # AgentKitError hierarchy (see ⚠️ below)
+│   ├── spend.py                # SpendLimit, Admission, admit(): cost ceilings that hold across parallel calls
 │   ├── hooks.py                # Hooks, Decision, contexts, ApprovalRequest, SUSPEND, require_approval/deny_tools/allow_only
 │   ├── output.py               # OutputSpec — strict provider schemas + parsing for typed results
 │   ├── compliance.py           # verify_bundle, load_public_keys (offline evidence verification)
@@ -87,7 +88,7 @@ agent-kit/
 | Audit chain | `audit/chain.py` | `result.audit_root_hash`, `AuditChain.verify()` | 01 | `safe_agent.py` |
 | Cloud reporting | `cloud/reporter.py` | `AgentConfig(cloud=CloudReporter(...))` | 01–04 | `cloud_monitored.py` |
 | Harness adapters | `integrations/` | `ClaudeAgentObserver`, `AgentKitTraceProcessor` | 07 | `*_monitored.py` |
-| Cost circuit breaker | `cloud/budgets.py` | `max_run_cost_usd`, `enforce_budgets` | 09 | — |
+| Cost circuit breaker | `spend.py`, `cloud/budgets.py` | `max_run_cost_usd`, `enforce_budgets` | 09 | — |
 | Evidence verify | `compliance.py`, `cli.py` | `agent-kit verify bundle.zip` | 10 | — |
 | Hooks + approvals | `hooks.py`, `agent/loop.py` | `Hooks(before_tool, after_tool, before_llm)` | 11 | `approval_gate.py` |
 | MCP client | `tools/mcp.py` | `async with MCPToolset(stdio(...), http(...))` | 12 | `mcp_tools.py` |

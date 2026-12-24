@@ -7,12 +7,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 
 **Upgrading:** upgrade the server before the SDK. A server at 0.5.1 or earlier cannot verify v2 chains and marks them failed. No database migration is needed. `agent.audit` now holds only the latest run: export it after each run if you keep local logs of a reused `Agent`. Finish runs that a reused `Agent` suspended on 0.5.1 before upgrading; their checkpoint still holds earlier runs' events, so the server marks them failed.
 
+`before_llm` hooks now run before the cost check instead of after it. `turn_complete` reaches Cloud right after the model call instead of after its tools. Custom providers run one call at a time under a cost ceiling unless they define `max_call_cost(model, prompt_tokens, max_tokens)`.
+
 ### Fixed
 - **The audit chain covers every field (format v2).** Leaf hashes left out `actor` (the tool name) and `event_id`, so changing them went unnoticed. v2 hashes every field. v1 chains still verify and can be continued, labelled weaker: `AuditChain.version`, `chain_version` in the API and `runs.jsonl`, and a note from `agent-kit verify`.
 - **Dropped events are noticed.** A chain with its last events removed, or an emptied one, verified. `AuditChain.verify()` now checks the chain's own root, and `verify(expected_root=...)`, `restore(events, expected_root)` and the new `AuditChain.from_jsonl(text, expected_root)` check a root hash you kept. Run checkpoints store the root. The server compares each run with the event count and root hash its flush claimed, which a later flush cannot replace, and the verify endpoint gives a `reason`. Runs without events no longer verify.
 - **A reused `Agent` keeps verifying.** Every run sent all earlier runs' events again, so agent-kit Cloud marked the second run as failed and fired an alert. Each run now has its own chain; `agent.audit` is the latest run's.
 - **Server: every run is counted under concurrent ingest.** The per-minute metric row was read, added to in Python, and written back, so on Postgres parallel requests overwrote each other: 60 concurrent $1 runs were recorded as 8 runs and $8, and budgets and cost alerts undercounted. Rows are now updated by one atomic upsert, and each finished run is committed on its own, so requests finishing the same agents in different orders no longer deadlock (OTLP trace exports included).
 - **Server: a resent batch is counted once.** Events the server had already logged were added to run cost and run counts again when the SDK retried a batch.
+- **Cost ceilings hold with parallel sub-agents and parallel runs.** Each parallel child got the whole remaining `max_run_cost_usd`, and fleet budgets were checked without reserving anything, so a $1.00 cap with 8 children could spend several times that. Every call now reserves the most it can cost and waits when the calls already running may use up what is left. A run with its sub-agents passes its cap by at most one model call, and so do parallel runs sharing one `CloudReporter` for a fleet budget. README and `docs/cloud-quickstart.md` state what this does not cover.
+- **A response cut off at the output limit counts.** `ResponseTruncatedError` was raised before the call's cost was read, so it was billed but never seen. The error now carries `cost`, which reaches the run, its checkpoint, the calling run's cap, the fleet budget, and Cloud.
+- **Fleet budgets no longer forget unreported spend.** A status refresh dropped local spend the server had not received yet. It is now kept until its event is shipped, and agents under the same budget share one count.
+- **A sub-agent on an unpriced model stops a capped run.** The lead saw `UnpricedModelError` as a tool error and could keep delegating at an unknown cost.
+- **A failed run's checkpoint keeps the cost of rejected and cut-off answers,** so resuming it can't pass the cap by that much. `ResponseTruncatedError` is never retried, whatever `retryable_on` says: each attempt would be billed.
+- **A run that ends during its tools reports its last turn.** Its cost never reached Cloud.
 
 ## [0.5.1] — 2026-09-21
 

@@ -17,6 +17,7 @@ from agent_kit.durable import SQLiteRunStore
 from agent_kit.exceptions import BudgetExceededError, RunConflictError, RunStoppedByHookError
 from agent_kit.hooks import Decision, Hooks, deny_tools, require_approval
 from agent_kit.providers.base import ProviderConfig
+from agent_kit.spend import SpendLimit
 from agent_kit.types import AgentResult, CostSummary, Message, RetryPolicyConfig, ToolCall, Turn
 
 
@@ -104,7 +105,7 @@ def refunds_agent(provider: Scripted, **config: Any) -> Agent:
 def make_ctx(**update: Any) -> DelegationContext:
     values: dict[str, Any] = dict(
         parent_run_id="parent-1", call_id="refunds-0", depth=1, max_depth=5, context={}, hooks=None,
-        approver=None, approval_timeout_s=300.0, run_store=None, remaining_cost_usd=None, budget_guard=None,
+        approver=None, approval_timeout_s=300.0, run_store=None, spend=None, budget_guard=None,
         reporter=None, approvals={},
     )
     values.update(update)
@@ -211,9 +212,9 @@ async def test_budget_errors_depend_on_whose_cap_binds():
     assert own.result.error is not None and own.result.error.startswith("delegated agent failed: BudgetExceededError")
 
     with pytest.raises(BudgetExceededError):
-        await capped_child(None).delegate("go", make_ctx(remaining_cost_usd=0.004))
+        await capped_child(None).delegate("go", make_ctx(spend=SpendLimit(0.004)))
     with pytest.raises(BudgetExceededError):
-        await capped_child(0.5).delegate("go", make_ctx(remaining_cost_usd=0.004))
+        await capped_child(0.5).delegate("go", make_ctx(spend=SpendLimit(0.004)))
 
 
 async def test_suspend_resume_and_replay_through_delegate(db):

@@ -37,6 +37,9 @@ class BaseProvider(Protocol):
 
     Providers that accept ``RequestOptions`` (thinking, effort, caching, context management, passthrough)
     set ``supports_request_options = True``; ``options=None`` must add nothing to the request.
+
+    Providers may define ``max_call_cost(model, prompt_tokens, max_tokens) -> float | None``, the most one call
+    can cost in USD. Without it (or on None), calls under a cost cap run one at a time.
     """
 
     config: ProviderConfig

@@ -606,12 +606,13 @@ so the same agent tool can run several times in one turn. Delegation cannot esca
 
 | The child keeps | The child inherits from the calling run |
 |---|---|
-| provider, model, tools, `allowed_tools`, system prompt, turn limit, retry, circuit breaker, context settings | hooks (run **after** the child's own — any deny wins), approver, run store, and whatever is left of `max_run_cost_usd` |
+| provider, model, tools, `allowed_tools`, system prompt, turn limit, retry, circuit breaker, context settings | hooks (run **after** the child's own — any deny wins), approver, run store, and `max_run_cost_usd`, shared with its siblings |
 
 - **Approvals bubble up.** When `issue_refund` asks for approval inside `refunds`, the lead run suspends and
   `result.pending_approvals` lists it as `"<refunds call>/<issue_refund call>"`.
   `lead.resume(run_id, approvals={that_id: True})` resumes the child and then the lead.
-- **One budget.** Child spend counts toward the lead's `max_run_cost_usd` before its next model call and is
+- **One budget.** Every child call counts toward the lead's `max_run_cost_usd` as it happens, so children running
+  in parallel pass the cap [by at most one model call](#stop-runaway-spend) between them. Child spend is
   included in `total_cost_usd`.
 - **Linked audit.** The lead's `tool_call` event records the child's `delegated_run_id` and final
   `delegated_root_hash`, so tampering with a child chain shows from the parent. Child runs report to
@@ -794,6 +795,24 @@ agent = Agent(
 Budgets (`$200/day for support-bot`) live in agent-kit Cloud at `/v1/budgets`; when one trips, the next
 model call raises `BudgetExceededError` and a `budget_exceeded` alert fires. See
 [`docs/cloud-quickstart.md`](docs/cloud-quickstart.md#stop-runaway-spend).
+
+**The exact limit: at most one model call past the ceiling**, however many calls run at once — for a run with
+all its sub-agents, and for a fleet budget across all runs sharing one `CloudReporter`. Each call reserves the
+most it can cost (its prompt size and `max_tokens_per_turn`) before it starts; when the calls already running
+may use up what is left, it waits for one of them to finish. What this does not cover:
+
+- **Other processes and other reporters** share a fleet budget only through the server: each can pass it by one
+  call, plus what the others spend until their reports arrive and the status is next fetched (every 30 seconds).
+- **Calls that end without a usage report** — a timeout, a dropped connection, a cancelled run — are not counted.
+  A response cut off at the output limit is.
+- **Claude Agent SDK and OpenAI Agents SDK adapters** check before a call but reserve nothing, so calls running
+  in parallel can each pass the ceiling.
+
+- **A run resumed after it failed** counts toward its own cap, but the server no longer adds its new turns to
+  fleet budgets.
+
+Calls run one at a time under a ceiling when their maximum cost is unknown: with `compaction` or
+`provider_options` set, or a custom provider without `max_call_cost()`.
 
 Caps fail closed: a model agent-kit has no price for raises `UnpricedModelError` rather than counting as
 $0.00. Price it once at startup — `agent_kit.providers.set_price("ft:gpt-4.1:acme", 3.00, 12.00)` (USD per

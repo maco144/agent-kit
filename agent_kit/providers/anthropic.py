@@ -79,11 +79,11 @@ def _estimate_cost(
     ) / 1_000_000
 
 
-def _check_complete(response: Any, max_tokens: int) -> None:
+def _check_complete(response: Any, max_tokens: int, cost: CostSummary) -> None:
     """Refuse a cut-off response rather than run a tool on partial input or return half an answer."""
     if getattr(response, "stop_reason", None) in _TRUNCATED_STOP_REASONS:
         had_tool_calls = any(getattr(b, "type", None) == "tool_use" for b in response.content)
-        raise ResponseTruncatedError("anthropic", max_tokens, had_tool_calls)
+        raise ResponseTruncatedError("anthropic", max_tokens, had_tool_calls, cost)
 
 
 def _get(obj: Any, name: str) -> Any:
@@ -338,6 +338,13 @@ class AnthropicProvider:
     def name(self) -> str:
         return "anthropic"
 
+    def max_call_cost(self, model: str | None, prompt_tokens: int, max_tokens: int) -> float | None:
+        """The most one call can cost: the whole prompt written to the cache and the output limit used up."""
+        resolved_model = model or self.config.default_model
+        if lookup_rates(_COST_TABLE, resolved_model) is None:
+            return None
+        return _estimate_cost(resolved_model, 0, max_tokens, cache_write_tokens=prompt_tokens)
+
     def _request(
         self,
         messages: list[Message],
@@ -390,10 +397,11 @@ class AnthropicProvider:
         except anthropic.APIError as exc:
             raise ProviderError(f"Anthropic API error: {exc}") from exc
 
-        _check_complete(response, max_tokens)
-        return _turn_from_response(
+        turn = _turn_from_response(
             response, messages, resolved_model, int((time.monotonic() - t0) * 1000)
         )
+        _check_complete(response, max_tokens, turn.cost)
+        return turn
 
     async def stream(
         self,
@@ -425,7 +433,8 @@ class AnthropicProvider:
 
         if getattr(final, "stop_reason", None) is None:  # the connection closed before message_stop
             raise ProviderError("Anthropic stream ended before the message finished")
-        _check_complete(final, max_tokens)
-        yield _turn_from_response(
+        turn = _turn_from_response(
             final, messages, resolved_model, int((time.monotonic() - t0) * 1000)
         )
+        _check_complete(final, max_tokens, turn.cost)
+        yield turn

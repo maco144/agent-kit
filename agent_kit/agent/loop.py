@@ -8,15 +8,18 @@ import logging
 import math
 import time
 import uuid
+from collections.abc import Callable
 from datetime import datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
-from agent_kit.agent.delegation import AgentTool, Delegation, DelegationContext, child_run_id
+from agent_kit.agent.delegation import AgentTool, Delegation, DelegationContext, child_run_id, uncollected_spend
 from agent_kit.audit.chain import AuditChain
 from agent_kit.durable import Checkpointer, PendingTurn, RunCheckpoint, RunStatus, RunStore
 from agent_kit.exceptions import (
     BudgetExceededError,
     ProviderError,
+    ResponseTruncatedError,
     MaxTurnsExceededError,
     OutputValidationError,
     RunConflictError,
@@ -33,13 +36,14 @@ from agent_kit.hooks import (
     flagged_payload,
     run_hook,
 )
-from agent_kit.memory.budget import DEFAULT_TOKENS_PER_CHAR, plan_trim, prompt_chars
+from agent_kit.memory.budget import DEFAULT_TOKENS_PER_CHAR, max_prompt_tokens, plan_trim, prompt_chars
 from agent_kit.memory.in_memory import InMemoryStore
 from agent_kit.observability.tracer import AgentTracer
 from agent_kit.output import OutputParseError, OutputSpec
 from agent_kit.providers.base import BaseProvider
 from agent_kit.reliability.circuit_breaker import CircuitBreaker
-from agent_kit.reliability.retry import with_retry
+from agent_kit.reliability.retry import max_duration_s, with_retry
+from agent_kit.spend import Admission, SpendLimit, admit
 from agent_kit.tools.registry import ToolRegistry
 from agent_kit.types import (
     AgentResult,
@@ -100,6 +104,7 @@ class AgentLoop:
         circuit_breaker_config: CircuitBreakerConfig,
         reporter: CloudReporter | None = None,
         max_run_cost_usd: float | None = None,
+        parent_spend: SpendLimit | None = None,
         budget_guard: BudgetGuard | None = None,
         hooks: Hooks | None = None,
         approver: Approver | Suspend | None = None,
@@ -129,9 +134,9 @@ class AgentLoop:
             circuit_breaker_config,
         )
         self._reporter = reporter
-        self._max_run_cost_usd = max_run_cost_usd
+        self._spend = SpendLimit(max_run_cost_usd, parent_spend)  # this run's cost, delegated runs included
+        self._call: Admission | None = None  # the running model call's hold on the cost ceilings
         self._budget_guard = budget_guard
-        self._run_cost_usd = 0.0
         self._hooks = hooks
         self._approver = approver
         self._approval_timeout_s = approval_timeout_s
@@ -277,13 +282,18 @@ class AgentLoop:
                 assert self._checkpointer is not None
                 turn_count = restore.turn_count
                 self._turns = list(restore.turns)
-                self._run_cost_usd = restore.run_cost_usd
+                self._spend.spent_usd = restore.run_cost_usd
                 self._last_prompt_tokens = restore.last_prompt_tokens
                 self._last_prompt_chars = restore.last_prompt_chars
-                resumed_pending = restore.pending
+                resumed_pending = restore.pending.model_copy(deep=True) if restore.pending else None
                 self._checkpointer.current = restore
                 # Claim the run: a concurrent resume of the same checkpoint loses here
                 await self._checkpointer.save(restore.model_copy(update={"status": "running", "error": None}))
+                if resumed_pending is not None:
+                    await self._collect_interrupted_spend(resumed_pending)
+                    if self._reporter and not resumed_pending.reported:
+                        await self._reporter.on_turn_complete(run_id, resumed_pending.turn, len(self._turns))
+                        resumed_pending.reported = True
                 self._audit_event("run_resumed", run_id, {"turn": turn_count, "from_status": restore.status})
 
             final_output = ""
@@ -299,12 +309,12 @@ class AgentLoop:
                         if turn_count >= self._max_turns:
                             raise MaxTurnsExceededError(self._max_turns)
                         turn_count += 1
-                        await self._enforce_budgets()
                         tool_schemas = self._registry.schemas()
                         self._trim_context(turn_count, system, tool_schemas)
                         messages = self._memory.history(include_system=False)
                         self._last_prompt_chars = prompt_chars(system, tool_schemas, messages)
                         await self._gate_llm(turn_count, len(messages))
+                        self._call = await self._admit_call(system, tool_schemas, messages, spec if native else None)
 
                         # --- LLM call with circuit breaker + retry ---
                         with self._tracer.span(
@@ -381,22 +391,10 @@ class AgentLoop:
                         )
                         self._audit_context_events(turn_count, turn)
 
-                        # Track cost
-                        self._tracer.record_cost(
-                            tokens=turn.cost.total_tokens,
-                            model=turn.cost.model,
-                            usd=turn.cost.cost_usd,
-                        )
-                        self._run_cost_usd += turn.cost.cost_usd
-                        if not turn.cost.priced and (
-                            self._max_run_cost_usd is not None or self._budget_guard is not None
-                        ):
+                        await self._record_call(turn)
+                        if not turn.cost.priced and self._capped():
                             # $0.00 here means "unknown": counting it would let the cap pass forever
                             raise UnpricedModelError(turn.cost.model)
-                        if self._budget_guard is not None and self._reporter is not None:
-                            self._budget_guard.record_spend(
-                                self._reporter.agent_name, self._reporter.project, turn.cost.cost_usd
-                            )
 
                         # Add assistant message to memory
                         if turn.message_out:
@@ -406,8 +404,6 @@ class AgentLoop:
                         if not turn.tool_calls:
                             final_output = turn.message_out.content if turn.message_out else ""
                             self._turns.append(turn)
-                            if self._reporter:
-                                await self._reporter.on_turn_complete(run_id, turn, len(self._turns) - 1)
                             if spec is None:
                                 break
                             try:
@@ -438,7 +434,7 @@ class AgentLoop:
                                     output_kwargs = {"output_schema": spec}
                                 continue
 
-                        self._pending = PendingTurn(turn=turn)
+                        self._pending = PendingTurn(turn=turn, reported=True)
                         answers = {}
                         await self._checkpoint("running", turn_count, invalid_answers, native)  # A
 
@@ -456,19 +452,24 @@ class AgentLoop:
                     self._record_tool_results(self._pending)
                     self._pending = None
                     self._turns.append(turn)
-                    if self._reporter:
-                        await self._reporter.on_turn_complete(run_id, turn, len(self._turns) - 1)
                     await self._checkpoint("running", turn_count, invalid_answers, native)  # C
                     if self._pending_stop is not None:
                         raise self._pending_stop
 
             except (Exception, asyncio.CancelledError) as exc:
+                if self._call is not None and isinstance(exc, ResponseTruncatedError) and exc.cost is not None:
+                    cut_off = Turn(cost=exc.cost)  # paid for all the same
+                    await self._record_call(cut_off)
+                    self._turns.append(cut_off)
                 self._answer_unfinished_calls()
                 if self._reporter:
                     await self._reporter.on_run_error(run_id, exc, turn_count)
                 if self._checkpointer is not None and not isinstance(exc, RunConflictError):
-                    await self._checkpointer.fail(f"{type(exc).__name__}: {exc}")
+                    await self._checkpointer.fail(f"{type(exc).__name__}: {exc}", self._turns)
                 raise
+            finally:
+                if self._call is not None:  # the call ended without a cost, or its stream was abandoned
+                    self._call.release()
 
             # Audit: agent complete
             if self._audit and not suspended:
@@ -548,7 +549,7 @@ class AgentLoop:
             messages=self._memory.history(),
             turns=list(self._turns),
             turn_count=turn_count,
-            run_cost_usd=self._run_cost_usd,
+            run_cost_usd=self._spend.spent_usd,
             invalid_answers=invalid_answers,
             native_output=native,
             last_prompt_tokens=self._last_prompt_tokens,
@@ -718,7 +719,7 @@ class AgentLoop:
 
     def spend(self) -> tuple[float, int]:
         """This run's cost and tokens so far, delegated runs included — also for a run that raised."""
-        return self._run_cost_usd, self._totals()[1]
+        return self._spend.spent_usd, self._totals()[1]
 
     def _trim_context(self, turn: int, system: str, tools: list[ToolSchema]) -> None:
         """Cut history once to half the token budget when the next request would exceed it."""
@@ -770,15 +771,53 @@ class AgentLoop:
                         payload[key] = event[key]
                 self._audit_event("context_edited", self._provider.name(), payload)
 
-    async def _enforce_budgets(self) -> None:
-        """Stop before a model call when the run cap or a fleet budget is exhausted."""
+    def _capped(self) -> bool:
+        return self._budget_guard is not None or self._spend.capped
+
+    async def _limits(self) -> list[SpendLimit]:
+        """Every ceiling this run's calls count against: its cap, the calling runs' caps, fleet budgets."""
+        limits = self._spend.chain()
+        if self._budget_guard is not None and self._reporter is not None:
+            limits += await self._budget_guard.limits(self._reporter.agent_name, self._reporter.project)
+        return limits
+
+    def _max_call_cost(
+        self, system: str, tools: list[ToolSchema], messages: list[Message], spec: OutputSpec[Any] | None
+    ) -> float | None:
+        """The most the next call can cost, or None when that is unknown."""
+        if not self._capped():
+            return 0.0
+        price = getattr(self._provider, "max_call_cost", None)
+        # Compaction bills an extra call; passthrough options can change the output limit or add tools
+        if price is None or self._request_options.compaction or self._request_options.provider_options:
+            return None
+        prompt_tokens = max_prompt_tokens(system, tools, messages, spec.json_schema if spec else None)
+        bound: float | None = price(self._model, prompt_tokens, self._max_tokens_per_turn)
+        return bound
+
+    async def _record_call(self, turn: Turn) -> None:
+        """Count a finished model call everywhere its cost belongs: run, calling runs, fleet budgets, Cloud."""
+        self._tracer.record_cost(tokens=turn.cost.total_tokens, model=turn.cost.model, usd=turn.cost.cost_usd)
+        assert self._call is not None
+        unreported: Callable[[], bool] | None = None
+        if self._reporter is not None:  # before the tools run, so a run that fails in them has reported this cost
+            event_id = await self._reporter.on_turn_complete(self._run_id, turn, len(self._turns))
+            unreported = partial(self._reporter.is_unshipped, event_id)
+        self._call.settle(turn.cost.cost_usd, unreported)
+        self._call = None
+
+    async def _admit_call(
+        self, system: str, tools: list[ToolSchema], messages: list[Message], spec: OutputSpec[Any] | None
+    ) -> Admission:
+        """Hold room for a model call under every cost ceiling; stop the run when one is exhausted."""
         try:
-            if self._max_run_cost_usd is not None and self._run_cost_usd >= self._max_run_cost_usd:
-                raise BudgetExceededError(
-                    scope="run", limit_usd=self._max_run_cost_usd, spent_usd=self._run_cost_usd
-                )
-            if self._budget_guard is not None and self._reporter is not None:
-                await self._budget_guard.check(self._reporter.agent_name, self._reporter.project)
+            return await admit(
+                self._limits,
+                self._max_call_cost(system, tools, messages, spec),
+                None
+                if self._llm_timeout_s is None
+                else max_duration_s(self._retry_policy, self._llm_timeout_s),
+            )
         except BudgetExceededError as exc:
             if self._audit:
                 self._audit.append(
@@ -887,9 +926,6 @@ class AgentLoop:
         self, tool: AgentTool, tc: ToolCall, turn: int, approvals: dict[str, bool]
     ) -> ToolResult | None:
         """Run a delegated child run. None when it suspended — its approvals are parked under this call."""
-        remaining = (
-            None if self._max_run_cost_usd is None else max(0.0, self._max_run_cost_usd - self._run_cost_usd)
-        )
         ctx = DelegationContext(
             parent_run_id=self._run_id,
             call_id=tc.call_id,
@@ -900,7 +936,7 @@ class AgentLoop:
             approver=self._approver,
             approval_timeout_s=self._approval_timeout_s,
             run_store=self._checkpointer.store if self._checkpointer is not None else None,
-            remaining_cost_usd=remaining,
+            spend=self._spend,
             budget_guard=self._budget_guard,
             reporter=self._reporter,
             approvals=approvals,
@@ -914,15 +950,22 @@ class AgentLoop:
         return delegation.result
 
     def _add_delegated_spend(self, call_id: str, delegation: Delegation) -> None:
-        """Add the child's spend not yet counted in this run; remember the child's root hash."""
+        """Remember the child's spend (already counted, call by call, in this run's) and root hash."""
         if delegation.run_id is None or self._pending is None:
             return
         pending = self._pending
-        self._run_cost_usd += delegation.cost_usd - pending.delegated_cost_usd.get(call_id, 0.0)
         pending.delegated_cost_usd[call_id] = delegation.cost_usd
         pending.delegated_tokens[call_id] = delegation.tokens
         if delegation.root_hash is not None:
             pending.delegated_root_hash[call_id] = delegation.root_hash
+
+    async def _collect_interrupted_spend(self, pending: PendingTurn) -> None:
+        """Count what unfinished child runs had already spent, before any of them calls a model again."""
+        assert self._checkpointer is not None
+        for call_id, usd in (await uncollected_spend(self._checkpointer.store, self._run_id, pending)).items():
+            if usd:
+                self._spend.spent_usd += usd  # not the calling run's: it collects through this run's checkpoint
+                pending.delegated_cost_usd[call_id] = pending.delegated_cost_usd.get(call_id, 0.0) + usd
 
     async def _gate_tool(self, tc: ToolCall, turn: int) -> str | None:
         """Run before_tool hooks. Returns a denial reason, or None to execute."""
@@ -1041,7 +1084,7 @@ class AgentLoop:
             turn=turn,
             model=self._model or self._provider.config.default_model,
             message_count=message_count,
-            run_cost_usd=self._run_cost_usd,
+            run_cost_usd=self._spend.spent_usd,
             context=self._context,
         )
         for hook in self._hooks.before_llm:

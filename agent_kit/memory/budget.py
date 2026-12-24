@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from typing import Any
 
 from agent_kit.types import Message, ToolSchema
 
@@ -22,6 +23,25 @@ def message_chars(m: Message) -> int:
 def prompt_chars(system: str, tools: list[ToolSchema], messages: list[Message]) -> int:
     tool_chars = sum(len(t.name) + len(t.description) + len(json.dumps(t.parameters)) for t in tools)
     return len(system) + tool_chars + sum(message_chars(m) for m in messages)
+
+
+# Tokens the provider adds around the request: its tool-use and output-format instructions
+_REQUEST_OVERHEAD_TOKENS = 2_000
+
+
+def max_prompt_tokens(system: str, tools: list[ToolSchema], messages: list[Message], schema: Any = None) -> int:
+    """An upper bound on the request's prompt tokens: a token is at least one byte of its text."""
+
+    def size(value: Any) -> int:
+        return len(json.dumps(value, default=str, ensure_ascii=False).encode("utf-8", "surrogatepass"))
+
+    total = _REQUEST_OVERHEAD_TOKENS + size(system) + size(schema)
+    total += sum(size([t.name, t.description, t.parameters]) for t in tools)
+    for m in messages:
+        calls = [[tc.call_id, tc.tool_name, tc.arguments] for tc in m.tool_calls]
+        # A provider sends the native blocks or the plain message, never both
+        total += max(size([m.role, m.content, m.tool_call_id, calls]), size(m.native_content))
+    return total
 
 
 def plan_trim(
