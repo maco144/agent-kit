@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.audit_chain import chain_version, verify_run
 from app.auth import get_current_org
 from app.budgets import evaluate_after_ingest
-from app.database import get_db
+from app.database import Base, get_db
 from app.models import (
     ActiveRunCache,
     AgentMetricSnapshot,
@@ -154,19 +154,44 @@ async def _ensure_active_run(raw: dict, org_id: str, started_at: datetime, db: A
     run_id = raw.get("run_id", "")
     cache = await find_active_run(org_id, run_id, db)
     if cache is None:
-        payload = raw.get("payload", {})
-        cache = ActiveRunCache(
+        start = raw.get("payload", {})
+        if raw.get("event_type") != "run_start":  # only run_start names the model
+            start = next(iter(await _earlier_payloads(raw, org_id, "run_start", db)), {})
+        # A parallel request may create the row first: then use that one
+        await db.execute(_insert(ActiveRunCache, db).values(
             run_id=run_id,
             org_id=org_id,
             project=raw.get("project", "default"),
             agent_name=raw.get("agent_name", ""),
-            model=payload.get("model") or "",
+            model=start.get("model") or "",
             started_at=started_at,
-            prompt_hash=payload.get("prompt_hash") or "",
-        )
-        db.add(cache)
-        await db.flush()  # sets the counters to 0
+            prompt_hash=start.get("prompt_hash") or "",
+        ).on_conflict_do_nothing())
+        cache = await find_active_run(org_id, run_id, db)
+        assert cache is not None
     return cache
+
+
+def _insert(model: type[Base], db: AsyncSession) -> postgresql.Insert | sqlite.Insert:
+    """An INSERT that supports ON CONFLICT on the database in use."""
+    return (postgresql.insert if db.get_bind().dialect.name == "postgresql" else sqlite.insert)(model)
+
+
+async def _earlier_payloads(raw: dict, org_id: str, event_type: str, db: AsyncSession) -> list[dict]:
+    """Payloads of the run's other logged events of one type."""
+    rows = await db.execute(select(CloudEventLog.payload).where(
+        CloudEventLog.org_id == org_id,
+        CloudEventLog.run_id == raw.get("run_id", ""),
+        CloudEventLog.event_type == event_type,
+        CloudEventLog.event_id != raw.get("event_id", ""),
+    ))
+    return list(rows.scalars())
+
+
+async def _new_turns(raw: dict, org_id: str, reported: int, db: AsyncSession) -> int:
+    """The SDK reports the whole run's turns; those up to an earlier run_error are already counted."""
+    errors = await _earlier_payloads(raw, org_id, "run_error", db)
+    return max(0, reported - max((p.get("turn_count") or 0 for p in errors), default=0))
 
 
 async def _handle_run_start(raw: dict, org_id: str, db: AsyncSession) -> None:
@@ -224,7 +249,7 @@ async def _handle_run_complete(
         run.completed_at = occurred_at
 
     payload = raw.get("payload", {})
-    total_turns = payload.get("total_turns", 0) or 0
+    total_turns = await _new_turns(raw, org_id, payload.get("total_turns", 0) or 0, db)
     await _upsert_metric_snapshot(run_id, org_id, occurred_at, total_turns, success=True, db=db)
 
 
@@ -244,7 +269,7 @@ async def _handle_run_error(
 ) -> None:
     run_id = raw.get("run_id", "")
     payload = raw.get("payload", {})
-    total_turns = payload.get("turn_count", 0) or 0
+    total_turns = await _new_turns(raw, org_id, payload.get("turn_count", 0) or 0, db)
     await _upsert_metric_snapshot(run_id, org_id, occurred_at, total_turns, success=False, db=db)
 
 
@@ -331,8 +356,7 @@ async def _upsert_metric_snapshot(
         "total_turns": total_turns,
         "total_duration_ms": duration_ms,
     }
-    insert = postgresql.insert if db.get_bind().dialect.name == "postgresql" else sqlite.insert
-    stmt = insert(AgentMetricSnapshot).values(**key, **added)
+    stmt = _insert(AgentMetricSnapshot, db).values(**key, **added)
     await db.execute(stmt.on_conflict_do_update(
         index_elements=list(key),
         set_={name: getattr(AgentMetricSnapshot, name) + stmt.excluded[name] for name in added},
