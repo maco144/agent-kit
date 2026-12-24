@@ -96,12 +96,12 @@ async def test_keys_endpoint_needs_no_auth(db):
 
 
 def audit_run(org_id: str, project: str = "prod", completed_days_ago: float | None = 10, created_days_ago: float = 10,
-              now: datetime | None = None, events: int = 2) -> tuple[AuditRun, list[AuditEvent]]:
-    from app.audit_chain import GENESIS_ROOT, append_event
+              now: datetime | None = None, events: int = 2, version: int = 2) -> tuple[AuditRun, list[AuditEvent]]:
+    from app.audit_chain import GENESIS_ROOTS, append_event
 
     now = now or datetime.utcnow()
     run = AuditRun(org_id=org_id, project=project, agent_name="support", run_id=str(uuid.uuid4()),
-                   final_root_hash=GENESIS_ROOT, event_count=0, integrity="verified",
+                   genesis_root=GENESIS_ROOTS[version], final_root_hash=GENESIS_ROOTS[version], event_count=0, integrity="verified",
                    started_at=now - timedelta(days=created_days_ago),
                    completed_at=now - timedelta(days=completed_days_ago) if completed_days_ago is not None else None,
                    created_at=now - timedelta(days=created_days_ago))
@@ -249,7 +249,7 @@ async def test_export_bundle_is_signed_and_self_consistent(client, db, org_and_k
     sig = json.loads(files["manifest.sig"])
     keys = {k["kid"]: k for k in (await client.get("/.well-known/agentkit-signing-keys")).json()["keys"]}
     verify_sig(keys[sig["kid"]]["public_key"], sig["signature"], files["manifest.json"])
-    assert (manifest["format"], sig["alg"], manifest["signing"]["kid"]) == ("agentkit-evidence-bundle/1", "Ed25519", sig["kid"])
+    assert (manifest["format"], sig["alg"], manifest["signing"]["kid"]) == ("agentkit-evidence-bundle/2", "Ed25519", sig["kid"])
     for name, digest in manifest["files"].items():
         assert hashlib.sha256(files[name]).hexdigest() == digest
 
@@ -279,6 +279,21 @@ async def test_export_reports_a_tampered_stored_chain(client, db, org_and_key):
     verification = json.loads(open_bundle(resp.content)["verification.json"])
     assert verification["failed"] == 1
     assert verification["runs"][0] == {"run_id": run.run_id, "verified": False, "broken_seq": 1}
+
+
+async def test_export_labels_v1_chains_and_reports_a_dropped_tail(client, db, org_and_key):
+    org, _ = org_and_key
+    now = datetime.utcnow()
+    intact = audit_run(org.id, completed_days_ago=1, created_days_ago=1.5, now=now, version=1)
+    cut_run, cut_events = audit_run(org.id, completed_days_ago=1, created_days_ago=1, now=now, version=1)
+    await add_runs(db, intact, (cut_run, cut_events[:-1]))
+
+    resp = await client.get("/v1/compliance/export", params={"from": (now - timedelta(days=2)).isoformat(), "to": now.isoformat()})
+
+    files = open_bundle(resp.content)
+    assert json.loads(files["manifest.json"])["format"] == "agentkit-evidence-bundle/1"  # readable by older verifiers
+    assert [r["chain_version"] for r in jsonl(files["runs.jsonl"])] == [1, 1]
+    assert [r["verified"] for r in json.loads(files["verification.json"])["runs"]] == [True, False]
 
 
 async def test_export_includes_deletion_receipts_in_range(client, db, org_and_key):

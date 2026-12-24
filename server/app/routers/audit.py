@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.audit_chain import verify_chain
+from app.audit_chain import load_events, verify_chain
 from app.auth import get_current_org
 from app.database import get_db
 from app.models import AuditEvent, AuditRun, Organization
@@ -99,10 +99,7 @@ async def get_run(
     db: AsyncSession = Depends(get_db),
 ) -> AuditRunDetail:
     run = await _get_run_or_404(run_id, org.id, db)
-    events_result = await db.execute(
-        select(AuditEvent).where(AuditEvent.run_id == run_id).order_by(AuditEvent.seq)
-    )
-    events = list(events_result.scalars().all())
+    events = await load_events(run_id, db)
     # Build from AuditRunSummary first to avoid triggering lazy-load of run.events
     summary = AuditRunSummary.model_validate(run)
     return AuditRunDetail(
@@ -123,32 +120,30 @@ async def verify_run(
     db: AsyncSession = Depends(get_db),
 ) -> VerifySuccess | VerifyFailure:
     """Re-derive all hashes on demand. Does not mutate stored integrity status."""
-    await _get_run_or_404(run_id, org.id, db)
-
-    events_result = await db.execute(
-        select(AuditEvent).where(AuditEvent.run_id == run_id).order_by(AuditEvent.seq)
-    )
-    events = list(events_result.scalars().all())
+    run = await _get_run_or_404(run_id, org.id, db)
+    events = await load_events(run_id, db)
     now = datetime.utcnow()
 
-    ok, broken_seq, expected, stored = verify_chain(events)
-    if ok:
+    check = verify_chain(run, events)
+    if check.ok:
         return VerifySuccess(
             run_id=run_id,
             verified=True,
+            chain_version=run.chain_version,
             event_count=len(events),
-            final_root_hash=events[-1].leaf_hash if events else "0" * 64,
+            final_root_hash=run.final_root_hash,
             verified_at=now,
         )
     return VerifyFailure(
         run_id=run_id,
         verified=False,
-        broken_at_seq=broken_seq or 0,
+        reason=check.reason or "",
+        broken_at_seq=check.broken_seq,
         broken_at_event_id=next(
-            (e.event_id for e in events if e.seq == broken_seq), ""
+            (e.event_id for e in events if e.seq == check.broken_seq), ""
         ),
-        expected_leaf_hash=expected or "",
-        stored_leaf_hash=stored or "",
+        expected_leaf_hash=check.expected or "",
+        stored_leaf_hash=check.stored or "",
         verified_at=now,
     )
 
@@ -173,10 +168,7 @@ async def export_run(
     """
     await _get_run_or_404(run_id, org.id, db)
 
-    events_result = await db.execute(
-        select(AuditEvent).where(AuditEvent.run_id == run_id).order_by(AuditEvent.seq)
-    )
-    events = list(events_result.scalars().all())
+    events = await load_events(run_id, db)
 
     if format == "jsonl":
         lines = [

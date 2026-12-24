@@ -22,9 +22,9 @@ from typing import Any
 
 import httpx
 
-from agent_kit.audit.chain import _GENESIS_ROOT, _compute_leaf_hash
+from agent_kit.audit.chain import chain_version, compute_leaf_hash
 
-FORMAT = "agentkit-evidence-bundle/1"
+FORMATS = ("agentkit-evidence-bundle/1", "agentkit-evidence-bundle/2")  # 2: the bundle holds v2 audit chains
 DATA_FILES = ("runs.jsonl", "events.jsonl", "verification.json", "deletions.jsonl")
 RECEIPT_FIELDS = (
     "run_id", "org_id", "project", "agent_name", "final_root_hash", "event_count",
@@ -40,6 +40,7 @@ class BundleReport:
     files_valid: bool = False
     runs_total: int = 0
     runs_verified: int = 0
+    runs_weak: int = 0  # verified, but as v1 chains: their hashes leave out actor and event_id
     deletions_total: int = 0
     deletions_verified: int = 0
     errors: list[str] = field(default_factory=list)
@@ -106,7 +107,7 @@ def verify_bundle(path: str | Path, public_keys: dict[str, bytes]) -> BundleRepo
         report.errors.append("manifest signature is invalid")
 
     manifest = json.loads(manifest_bytes)
-    if manifest.get("format") != FORMAT:
+    if manifest.get("format") not in FORMATS:
         report.errors.append(f"unsupported bundle format {manifest.get('format')!r}")
 
     report.files_valid = True
@@ -124,9 +125,11 @@ def verify_bundle(path: str | Path, public_keys: dict[str, bytes]) -> BundleRepo
         events_by_run.setdefault(str(event["run_id"]), []).append(event)
     report.runs_total = len(runs)
     for run in runs:
-        problem = _chain_problem(run, sorted(events_by_run.get(str(run["run_id"]), []), key=lambda e: e["seq"]))
+        events = sorted(events_by_run.get(str(run["run_id"]), []), key=lambda e: e["seq"])
+        problem = _chain_problem(run, events)
         if problem is None:
             report.runs_verified += 1
+            report.runs_weak += chain_version(events[0]["prev_root"]) == 1
         else:
             report.errors.append(f"run {run['run_id']}: chain {problem}")
 
@@ -149,12 +152,20 @@ def verify_bundle(path: str | Path, public_keys: dict[str, bytes]) -> BundleRepo
 
 
 def _chain_problem(run: dict[str, Any], events: list[dict[str, Any]]) -> str | None:
-    root = _GENESIS_ROOT
-    for event in events:
+    if not events:
+        return "has no events"
+    root = events[0]["prev_root"]
+    version = chain_version(root)
+    if version is None or run.get("chain_version", version) != version:
+        return "does not start at the genesis root of its format"
+    for seq, event in enumerate(events):
+        if event["seq"] != seq:
+            return f"broken at seq {seq}: found seq {event['seq']}"
         if event["prev_root"] != root:
             return f"broken at seq {event['seq']}: prev_root mismatch"
-        expected = _compute_leaf_hash(
-            root, event["event_type"], event["payload_hash"], datetime.fromisoformat(event["timestamp"])
+        expected = compute_leaf_hash(
+            version, root, event["event_id"], event["event_type"], event["actor"], event["payload_hash"],
+            datetime.fromisoformat(event["timestamp"]),
         )
         if expected != event["leaf_hash"]:
             return f"broken at seq {event['seq']}: leaf hash mismatch"

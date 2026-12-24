@@ -101,6 +101,13 @@ class AuditRun(Base):
     )  # client (built by the SDK) | ingest (built from OTLP spans)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now, nullable=False)
 
+    @property
+    def chain_version(self) -> int | None:
+        """Audit chain format: 2, or 1 (weaker: actor and event_id not covered). None before any event."""
+        from app.audit_chain import chain_version
+
+        return chain_version(self.genesis_root) if self.event_count else None
+
     organization: Mapped[Organization] = relationship("Organization", back_populates="audit_runs")
     events: Mapped[list[AuditEvent]] = relationship(
         "AuditEvent", back_populates="run", order_by="AuditEvent.seq"

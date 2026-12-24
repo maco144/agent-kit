@@ -368,9 +368,11 @@ agent = Agent(provider, config=AgentConfig(tracer=tracer))
 
 ## Audit chain
 
-Every agent run produces a tamper-evident Merkle audit chain:
+Every agent run produces a tamper-evident Merkle audit chain of its own; `agent.audit` is the latest run's:
 
 ```python
+from agent_kit.audit import AuditChain
+
 agent = Agent(provider, config=AgentConfig(audit_enabled=True))
 result = await agent.run("Do something important.")
 
@@ -381,7 +383,14 @@ print(f"Root hash: {result.audit_root_hash}")
 # Export to JSONL for compliance storage
 with open("audit.jsonl", "w") as f:
     f.write(agent.audit.export_jsonl())
+
+# Later: check the export against the root hash you kept somewhere else
+AuditChain.from_jsonl(open("audit.jsonl").read(), expected_root=result.audit_root_hash)
 ```
+
+Keep `result.audit_root_hash` apart from the export: the root hash is what reveals events cut from the end. Each
+hash covers every field of its event (format v2). Chains written by agent-kit 0.5.1 or earlier are v1: they still
+verify, but their hashes leave out the tool name (`actor`) and `event_id`, so `chain.version == 1` marks a weaker proof.
 
 ---
 

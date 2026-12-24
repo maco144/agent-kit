@@ -68,7 +68,7 @@ class CheckpointError(AgentKitError):      run_id: str   # unusable checkpoint (
 
 ```python
 RunStatus = Literal["running", "suspended", "completed", "failed"]
-CHECKPOINT_SCHEMA_VERSION = 1
+CHECKPOINT_SCHEMA_VERSION = 2  # 2: v2 audit chains, audit_root_hash
 
 
 class PendingTurn(BaseModel):

@@ -9,9 +9,10 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.audit_chain import verify_chain
+from app.audit_chain import chain_version, verify_run
 from app.auth import get_current_org
 from app.budgets import evaluate_after_ingest
 from app.database import get_db
@@ -78,6 +79,9 @@ async def ingest_events(
         except Exception:
             logger.warning("Skipped malformed %s event %s", raw.get("event_type"), raw.get("event_id"), exc_info=True)
             continue
+        if raw.get("event_type") in ("run_complete", "run_error"):
+            # Release the metric row now: batches finishing the same agents in another order would deadlock
+            await db.commit()
 
     await db.commit()
     await evaluate_after_ingest(org.id, db)
@@ -111,9 +115,12 @@ async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> None:
     # 1. Write to raw log (idempotent on event_id)
     event_id = raw.get("event_id", "")
     existing = await db.execute(
-        select(CloudEventLog).where(CloudEventLog.event_id == event_id)
+        select(CloudEventLog.org_id).where(CloudEventLog.event_id == event_id)
     )
-    if existing.scalar_one_or_none() is None:
+    logged_by = existing.scalar_one_or_none()
+    if logged_by == org_id and event_id:
+        return  # redelivered: it was counted when it was logged
+    if logged_by is None:
         db.add(CloudEventLog(
             event_id=event_id,
             org_id=org_id,
@@ -313,44 +320,24 @@ async def _upsert_metric_snapshot(
     # Bucket = current minute
     bucket = occurred_at.replace(second=0, microsecond=0)
 
-    # Upsert AgentMetricSnapshot
-    snap_result = await db.execute(
-        select(AgentMetricSnapshot).where(
-            AgentMetricSnapshot.org_id == org_id,
-            AgentMetricSnapshot.project == project,
-            AgentMetricSnapshot.agent_name == agent_name,
-            AgentMetricSnapshot.model == model,
-            AgentMetricSnapshot.bucket == bucket,
-        )
-    )
-    snap = snap_result.scalar_one_or_none()
-    if snap is None:
-        db.add(AgentMetricSnapshot(
-            org_id=org_id,
-            project=project,
-            agent_name=agent_name,
-            model=model,
-            bucket=bucket,
-            runs_total=1,
-            runs_success=1 if success else 0,
-            runs_error=0 if success else 1,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            cost_usd=cost_usd,
-            total_turns=total_turns,
-            total_duration_ms=duration_ms,
-        ))
-    else:
-        snap.runs_total += 1
-        if success:
-            snap.runs_success += 1
-        else:
-            snap.runs_error += 1
-        snap.input_tokens += input_tokens
-        snap.output_tokens += output_tokens
-        snap.cost_usd += cost_usd
-        snap.total_turns += total_turns
-        snap.total_duration_ms += duration_ms
+    # One atomic statement: concurrent requests add to the same row without losing runs
+    key = {"org_id": org_id, "project": project, "agent_name": agent_name, "model": model, "bucket": bucket}
+    added = {
+        "runs_total": 1,
+        "runs_success": int(success),
+        "runs_error": int(not success),
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cost_usd": cost_usd,
+        "total_turns": total_turns,
+        "total_duration_ms": duration_ms,
+    }
+    insert = postgresql.insert if db.get_bind().dialect.name == "postgresql" else sqlite.insert
+    stmt = insert(AgentMetricSnapshot).values(**key, **added)
+    await db.execute(stmt.on_conflict_do_update(
+        index_elements=list(key),
+        set_={name: getattr(AgentMetricSnapshot, name) + stmt.excluded[name] for name in added},
+    ))
 
     # Remove from active cache
     if cache is not None:
@@ -365,6 +352,8 @@ async def _handle_audit_flush(raw: dict, org_id: str, db: AsyncSession) -> None:
     project = raw.get("project", "default")
     final_root_hash = payload.get("final_root_hash", "")
     raw_events: list[dict] = payload.get("events", [])
+    # What the SDK says it sent, not what arrived: verification compares the two
+    event_count = int(payload.get("event_count", len(raw_events)))
 
     # Upsert AuditRun
     result = await db.execute(select(AuditRun).where(AuditRun.run_id == run_id))
@@ -376,15 +365,23 @@ async def _handle_audit_flush(raw: dict, org_id: str, db: AsyncSession) -> None:
             agent_name=agent_name,
             run_id=run_id,
             final_root_hash=final_root_hash,
-            event_count=len(raw_events),
+            event_count=event_count,
             integrity="pending",
         )
         db.add(run)
     else:
+        if run.org_id != org_id:
+            raise ValueError(f"run {run_id} belongs to another organization")
+        # Write-once: a later flush may redeliver the log, never replace what the run must end at
+        if run.final_root_hash and (run.final_root_hash, run.event_count) != (final_root_hash, event_count):
+            raise ValueError(f"run {run_id} already has an audit log with a different root or event count")
         run.final_root_hash = final_root_hash
-        run.event_count = len(raw_events)
+        run.event_count = event_count
         run.agent_name = agent_name or run.agent_name
         run.project = project or run.project
+    first_root = raw_events[0].get("prev_root", "") if raw_events else ""
+    if chain_version(first_root) is not None:
+        run.genesis_root = first_root
 
     # Insert AuditEvents (skip on conflict — idempotent delivery)
     for idx, ev in enumerate(raw_events):
@@ -429,38 +426,12 @@ async def _verify_run_background(run_id: str, org_id: str) -> None:
         return
     try:
       async with SessionLocal() as db:
-            result = await db.execute(select(AuditRun).where(AuditRun.run_id == run_id))
+            result = await db.execute(select(AuditRun).where(AuditRun.run_id == run_id, AuditRun.org_id == org_id))
             run = result.scalar_one_or_none()
             if run is None:
                 return
 
-            events_result = await db.execute(
-                select(AuditEvent)
-                .where(AuditEvent.run_id == run_id)
-                .order_by(AuditEvent.seq)
-            )
-            events = list(events_result.scalars().all())
-
-            ok, broken_seq, expected, stored = verify_chain(events)
-            run.integrity = "verified" if ok else "failed"
-
-            if ok:
-                for event in events:
-                    event.verified = True
-            else:
-                # Trigger audit_integrity_failure alert
-                try:
-                    from app.alerting.evaluator import fire_audit_integrity_failure
-                    await fire_audit_integrity_failure(
-                        org_id=org_id,
-                        agent_name=run.agent_name,
-                        project=run.project,
-                        run_id=run_id,
-                        db=db,
-                    )
-                except Exception:
-                    pass
-
+            await verify_run(run, db)
             await db.commit()
     except Exception as exc:
         _log.debug("verify_run_background failed for run %s: %s", run_id, exc)

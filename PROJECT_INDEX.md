@@ -25,7 +25,7 @@ agent-kit/
 │   ├── tools/                  # base.py (Tool, @tool), registry.py (allowlist), mcp.py (MCPToolset, stdio(), http())
 │   ├── memory/                 # in_memory.py, sqlite.py, budget.py (token trim planning), window.py (tool-safe trimming)
 │   ├── reliability/            # retry.py (RetryPolicy), circuit_breaker.py (CLOSED/OPEN/HALF_OPEN)
-│   ├── audit/chain.py          # AuditChain — Merkle hash chain, verify(), export_jsonl(), restore()
+│   ├── audit/chain.py          # AuditChain — Merkle hash chain, verify(), export_jsonl(), from_jsonl(), restore()
 │   ├── observability/tracer.py # AgentTracer (noop / console / OTLP)
 │   ├── orchestrator/           # pipeline.py (LinearPipeline), dag.py (DAGOrchestrator, TaskNode)
 │   ├── cloud/                  # reporter.py (CloudReporter), models.py (CloudEvent, EventType), budgets.py (BudgetGuard)

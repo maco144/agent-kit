@@ -17,7 +17,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.audit_chain import GENESIS_ROOT, append_event, verify_chain
+from app.audit_chain import CHAIN_VERSION, GENESIS_ROOTS, append_event, verify_run
 from app.models import ActiveRunCache, AuditEvent, AuditRun
 from app.otlp.decode import RawSpan
 from app.otlp.normalize import GenAISpan, normalize
@@ -44,7 +44,12 @@ class AssembleResult:
 async def assemble(
     spans: list[RawSpan], org_id: str, db: AsyncSession, now: datetime | None = None
 ) -> AssembleResult:
-    """Finalize idle runs, then apply ``spans`` trace by trace in end-time order."""
+    """
+    Finalize idle runs, then apply ``spans`` trace by trace in end-time order.
+
+    Commits after each run, so a request never holds two metric rows: requests finishing
+    the same agents in another order would deadlock.
+    """
     result = AssembleResult()
     current = now or datetime.utcnow()
     await _finalize_idle_runs(org_id, db, current, result)
@@ -54,6 +59,7 @@ async def assemble(
         by_trace[span.trace_id].append(span)
     for trace_id, trace_spans in by_trace.items():
         await _apply_trace(trace_id, trace_spans, org_id, db, current, result)
+        await db.commit()
     return result
 
 
@@ -96,7 +102,7 @@ async def _apply_trace(
             late_events = False
 
     if run is not None and late_events:
-        await _verify(run, db)
+        await verify_run(run, db)
 
 
 async def _start_run(
@@ -123,8 +129,8 @@ async def _start_run(
         project=project,
         agent_name=agent_name,
         run_id=run_id,
-        genesis_root=GENESIS_ROOT,
-        final_root_hash=GENESIS_ROOT,
+        genesis_root=GENESIS_ROOTS[CHAIN_VERSION],
+        final_root_hash=GENESIS_ROOTS[CHAIN_VERSION],
         event_count=0,
         started_at=started_at,
         integrity="pending",
@@ -302,7 +308,7 @@ async def _finish_run(
         )
 
     run.completed_at = run.completed_at or finished_at
-    await _verify(run, db)
+    await verify_run(run, db)
 
 
 async def _finalize_idle_runs(
@@ -319,30 +325,8 @@ async def _finalize_idle_runs(
     )
     for cache, run in rows.all():
         await _finish_run(run, cache, db, cache.last_event_at or now, root=None)
+        await db.commit()
         result.runs_finished.append(run.run_id)
-
-
-async def _verify(run: AuditRun, db: AsyncSession) -> None:
-    events = list(
-        (
-            await db.execute(
-                select(AuditEvent).where(AuditEvent.run_id == run.run_id).order_by(AuditEvent.seq)
-            )
-        ).scalars().all()
-    )
-    ok, *_ = verify_chain(events)
-    run.integrity = "verified" if ok else "failed"
-    for event in events:
-        event.verified = ok
-    if not ok:
-        try:
-            from app.alerting.evaluator import fire_audit_integrity_failure
-
-            await fire_audit_integrity_failure(
-                org_id=run.org_id, agent_name=run.agent_name, project=run.project, run_id=run.run_id, db=db
-            )
-        except Exception:
-            pass
 
 
 # ---------------------------------------------------------------------------
