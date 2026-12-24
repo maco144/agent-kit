@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from typing import Any
 
 from agent_kit.durable.models import RunCheckpoint
 from agent_kit.durable.store import RunStore
+from agent_kit.types import Turn
 
 logger = logging.getLogger(__name__)
 
@@ -35,14 +37,20 @@ class Checkpointer:
             pending = self.current.pending.model_copy(update={"started": [*self.current.pending.started, call_id]})
             self.current = self.current.model_copy(update={"version": version, "pending": pending})
 
-    async def fail(self, error: str) -> None:
-        """Mark the last saved checkpoint failed, keeping its state so resume retries from there."""
+    async def fail(self, error: str, billed: Turn | None = None) -> None:
+        """
+        Mark the last saved checkpoint failed, keeping its state so resume retries from there.
+
+        ``billed`` is a cut-off model call: nothing to resume from, but its cost still counts.
+        """
         async with self._lock:
             if self.current is None:
                 return
+            update: dict[str, Any] = {"status": "failed", "error": error}
+            if billed is not None:
+                update["turns"] = [*self.current.turns, billed]
+                update["run_cost_usd"] = self.current.run_cost_usd + billed.cost.cost_usd
             try:
-                self.current = await self.store.save(
-                    self.current.model_copy(update={"status": "failed", "error": error}), self.current.version
-                )
+                self.current = await self.store.save(self.current.model_copy(update=update), self.current.version)
             except Exception:  # the run is already failing; don't mask its error
                 logger.warning("could not record failure for run %s", self.current.run_id, exc_info=True)

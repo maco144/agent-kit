@@ -5,6 +5,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 
 ## [Unreleased]
 
+**Upgrading:** `before_llm` hooks now run before the cost check instead of after it. `turn_complete` reaches Cloud right after the model call instead of after its tools. Custom providers run one call at a time under a cost ceiling unless they define `max_call_cost(model, prompt_tokens, max_tokens)`.
+
+### Fixed
+- **Cost ceilings hold with parallel sub-agents and parallel runs.** Each parallel child got the whole remaining `max_run_cost_usd`, and fleet budgets were checked without reserving anything, so a $1.00 cap with 8 children could spend several times that. Every call now reserves the most it can cost and waits when the calls already running may use up what is left. A run with its sub-agents passes its cap by at most one model call, and so do parallel runs sharing one `CloudReporter` for a fleet budget. README and `docs/cloud-quickstart.md` state what this does not cover.
+- **A response cut off at the output limit counts.** `ResponseTruncatedError` was raised before the call's cost was read, so it was billed but never seen. The error now carries `cost`, which reaches the run, its checkpoint, the calling run's cap, the fleet budget, and Cloud.
+- **Fleet budgets no longer forget unreported spend.** A status refresh dropped local spend the server had not received yet. It is now kept until its event is shipped, and agents under the same budget share one count.
+- **A run that ends during its tools reports its last turn.** Its cost never reached Cloud.
+
 ## [0.5.1] — 2026-09-21
 
 ### Fixed

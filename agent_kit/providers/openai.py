@@ -216,6 +216,23 @@ class OpenAIProvider:
         priced = lookup_rates(_COST_TABLE, model) is not None
         return _estimate_cost(model, input_tokens, output_tokens, cached_tokens), priced
 
+    def _cost_summary(self, model: str, input_tokens: int, cached_tokens: int, output_tokens: int) -> CostSummary:
+        cost_usd, priced = self._price(model, input_tokens, output_tokens, cached_tokens)
+        return CostSummary(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_read_tokens=cached_tokens,
+            total_tokens=input_tokens + cached_tokens + output_tokens,
+            cost_usd=cost_usd,
+            model=model,
+            priced=priced,
+        )
+
+    def max_call_cost(self, model: str | None, prompt_tokens: int, max_tokens: int) -> float | None:
+        """The most one call can cost: the whole prompt uncached and the output limit used up."""
+        cost_usd, priced = self._price(model or self.config.default_model, prompt_tokens, max_tokens)
+        return cost_usd if priced else None
+
     async def complete(
         self,
         messages: list[Message],
@@ -255,8 +272,9 @@ class OpenAIProvider:
         duration_ms = int((time.monotonic() - t0) * 1000)
         choice = response.choices[0]
         msg = choice.message
+        cost = self._cost_summary(resolved_model, *_usage(response.usage))
         if choice.finish_reason == "length":
-            raise ResponseTruncatedError(self.name(), max_tokens, bool(msg.tool_calls))
+            raise ResponseTruncatedError(self.name(), max_tokens, bool(msg.tool_calls), cost)
 
         tool_calls: list[ToolCall] = []
         if msg.tool_calls:
@@ -268,18 +286,6 @@ class OpenAIProvider:
                         call_id=tc.id,
                     )
                 )
-
-        input_tokens, cached_tokens, output_tokens = _usage(response.usage)
-        cost_usd, priced = self._price(resolved_model, input_tokens, output_tokens, cached_tokens)
-        cost = CostSummary(
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            cache_read_tokens=cached_tokens,
-            total_tokens=input_tokens + cached_tokens + output_tokens,
-            cost_usd=cost_usd,
-            model=resolved_model,
-            priced=priced,
-        )
 
         text = msg.content or getattr(msg, "refusal", None) or ""
         assistant_msg = Message(role="assistant", content=text, tool_calls=tool_calls)
@@ -358,8 +364,9 @@ class OpenAIProvider:
 
         if finish_reason is None:  # the connection closed before the final chunk
             raise ProviderError(f"{self.name()} stream ended before the response finished")
+        cost = self._cost_summary(resolved_model, input_tokens, cached_tokens, output_tokens)
         if finish_reason == "length":
-            raise ResponseTruncatedError(self.name(), max_tokens, bool(pending))
+            raise ResponseTruncatedError(self.name(), max_tokens, bool(pending), cost)
         tool_calls = [
             ToolCall(
                 tool_name=slot["name"],
@@ -368,19 +375,10 @@ class OpenAIProvider:
             )
             for _, slot in sorted(pending.items())
         ]
-        cost_usd, priced = self._price(resolved_model, input_tokens, output_tokens, cached_tokens)
         yield Turn(
             messages_in=messages,
             message_out=Message(role="assistant", content="".join(text_parts), tool_calls=tool_calls),
             tool_calls=tool_calls,
-            cost=CostSummary(
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                cache_read_tokens=cached_tokens,
-                total_tokens=input_tokens + cached_tokens + output_tokens,
-                cost_usd=cost_usd,
-                model=resolved_model,
-                priced=priced,
-            ),
+            cost=cost,
             duration_ms=int((time.monotonic() - t0) * 1000),
         )

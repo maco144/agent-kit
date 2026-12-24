@@ -1,0 +1,486 @@
+"""Cost ceilings hold while model calls run in parallel: at most one call past the cap."""
+
+from __future__ import annotations
+
+import asyncio
+import gzip
+import json
+from types import SimpleNamespace as NS
+from typing import Any
+
+import httpx
+import pytest
+
+from agent_kit import SUSPEND, Agent, AgentConfig, Compaction, tool
+from agent_kit.agent.delegation import child_run_id
+from agent_kit.cloud.budgets import BudgetGuard
+from agent_kit.cloud.models import CloudEvent
+from agent_kit.cloud.reporter import CloudReporter
+from agent_kit.durable import SQLiteRunStore
+from agent_kit.exceptions import BudgetExceededError, ResponseTruncatedError
+from agent_kit.hooks import Hooks, require_approval
+from agent_kit.memory.budget import max_prompt_tokens
+from agent_kit.providers.anthropic import AnthropicProvider
+from agent_kit.providers.base import ProviderConfig
+from agent_kit.types import CostSummary, Message, RetryPolicyConfig, ToolCall, Turn
+
+CALL = 0.30
+NO_RETRY = RetryPolicyConfig(max_attempts=1)
+
+
+@tool(description="does nothing", idempotent=True)
+async def noop() -> str:
+    return "ok"
+
+
+class Meter:
+    """Real spend and concurrency across every provider in a test."""
+
+    def __init__(self) -> None:
+        self.spent = 0.0
+        self.running = self.peak = 0
+
+
+class Looping:
+    """Every call costs CALL and asks for another tool call, so only a ceiling ends the run."""
+
+    config = ProviderConfig(default_model="mock")
+
+    def __init__(self, meter: Meter, tool_name: str = "noop", fan_out: int = 1) -> None:
+        self.meter, self.tool_name, self.fan_out, self.calls = meter, tool_name, fan_out, 0
+
+    def name(self) -> str:
+        return "mock"
+
+    async def complete(self, messages: list[Message], **kw: Any) -> Turn:
+        self.calls += 1
+        n = self.calls
+        self.meter.running += 1
+        self.meter.peak = max(self.meter.peak, self.meter.running)
+        await asyncio.sleep(0.002)
+        self.meter.running -= 1
+        self.meter.spent += CALL
+        args = {} if self.tool_name == "noop" else {"task": "go"}
+        tcs = [ToolCall(tool_name=self.tool_name, arguments=args, call_id=f"c{n}-{i}") for i in range(self.fan_out)]
+        return Turn(message_out=Message(role="assistant", content="", tool_calls=tcs), tool_calls=tcs,
+                    cost=CostSummary(total_tokens=10, cost_usd=CALL, model="mock"))
+
+    async def stream(self, messages: list[Message], **kw: Any) -> Any:
+        yield "thinking"
+        yield await self.complete(messages, **kw)
+
+
+class Bounded(Looping):
+    """The same, declaring what a call can cost at most."""
+
+    def max_call_cost(self, model: str | None, prompt_tokens: int, max_tokens: int) -> float:
+        return CALL * 2
+
+
+async def settle() -> None:
+    """Let sibling children the failed gather left behind finish."""
+    await asyncio.sleep(0.05)
+
+
+@pytest.mark.parametrize("provider_type", [Looping, Bounded])
+@pytest.mark.parametrize("cap", [1.0, 5.0])
+async def test_parallel_children_pass_the_cap_by_at_most_one_call(provider_type, cap):
+    meter = Meter()
+    worker = Agent(provider_type(meter), tools=[noop], config=AgentConfig(max_turns=100)).as_tool("worker", "Work.")
+    lead = Agent(provider_type(meter, "worker", fan_out=8), tools=[worker], config=AgentConfig(max_run_cost_usd=cap))
+
+    with pytest.raises(BudgetExceededError) as info:
+        await lead.run("go")
+    await settle()
+
+    assert (info.value.scope, info.value.limit_usd) == ("run", cap)
+    assert info.value.spent_usd == pytest.approx(meter.spent)
+    assert cap <= meter.spent < cap + CALL
+    if provider_type is Looping:
+        assert meter.peak == 1  # nothing says what a call can cost: one at a time
+    elif cap == 5.0:
+        assert meter.peak > 1  # room for several: still parallel
+
+
+async def test_parallel_grandchildren_share_the_top_cap():
+    meter = Meter()
+    leaf = Agent(Bounded(meter), tools=[noop], config=AgentConfig(max_turns=100)).as_tool("leaf", "Work.")
+    middle = Agent(Bounded(meter, "leaf", fan_out=3), tools=[leaf]).as_tool("middle", "Split.")
+    lead = Agent(Bounded(meter, "middle", fan_out=3), tools=[middle], config=AgentConfig(max_run_cost_usd=6.0))
+
+    with pytest.raises(BudgetExceededError) as info:
+        await lead.run("go")
+    await settle()
+
+    assert info.value.limit_usd == 6.0
+    assert 6.0 <= meter.spent < 6.0 + CALL
+
+
+async def test_a_childs_own_cap_stops_only_that_child():
+    meter = Meter()
+    worker = Agent(Bounded(meter), tools=[noop], config=AgentConfig(max_run_cost_usd=0.5, max_turns=100))
+
+    class Once(Bounded):
+        async def complete(self, messages: list[Message], **kw: Any) -> Turn:
+            turn = await super().complete(messages, **kw)
+            return turn if self.calls == 1 else Turn(message_out=Message(role="assistant", content="done"), cost=turn.cost)
+
+    lead = Agent(Once(meter, "worker", fan_out=2), tools=[worker.as_tool("worker", "Work.")],
+                 config=AgentConfig(max_run_cost_usd=50.0))
+    result = await lead.run("go")
+
+    assert result.output == "done"
+    assert result.total_cost_usd == pytest.approx(meter.spent) == pytest.approx(CALL * 6)  # 2 lead + 2 per child
+
+
+# --- Fleet budgets ----------------------------------------------------------------------------------
+
+
+class Cloud:
+    """A budget server whose spend is exactly the turn costs it has received."""
+
+    def __init__(self, limit: float, ids: tuple[str, ...] = ("b1",)) -> None:
+        self.limit, self.ids = limit, ids
+        self.received = 0.0
+        self.events: list[dict[str, Any]] = []
+        self.status_calls = 0
+        self.reporter = CloudReporter(api_key="akt_test", project="prod", agent_name="support",
+                                      base_url="https://cloud.test", flush_interval_s=3600)
+        self.reporter._http = self.client()
+
+    def client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(self.handler))
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            for line in gzip.decompress(request.content).splitlines():
+                event = json.loads(line)
+                self.events.append(event)
+                self.received += event["payload"].get("cost_usd", 0.0) if event["event_type"] == "turn_complete" else 0
+            return httpx.Response(202, json={"accepted": 1})
+        self.status_calls += 1
+        return httpx.Response(200, json={"budgets": [
+            {"id": i, "name": i, "limit_usd": self.limit, "spent_usd": self.received, "tripped": False} for i in self.ids
+        ]})
+
+    def guard(self, refresh_interval_s: float = 3600) -> BudgetGuard:
+        self.reporter._budget_guard = BudgetGuard(self.reporter, refresh_interval_s, http_client=self.client())
+        return self.reporter._budget_guard
+
+
+@pytest.mark.parametrize("provider_type", [Looping, Bounded])
+@pytest.mark.parametrize("refresh", [0, 3600])
+async def test_parallel_runs_pass_a_fleet_budget_by_at_most_one_call(provider_type, refresh):
+    meter, cloud = Meter(), Cloud(limit=4.0)
+    cloud.guard(refresh)
+
+    def run() -> Any:
+        agent = Agent(provider_type(meter), tools=[noop],
+                      config=AgentConfig(cloud=cloud.reporter, enforce_budgets=True, max_turns=100))
+        return agent.run("go")
+
+    outcomes = await asyncio.gather(*(run() for _ in range(8)), return_exceptions=True)
+
+    assert all(isinstance(o, BudgetExceededError) and o.scope == "budget" for o in outcomes)
+    assert 4.0 <= meter.spent < 4.0 + CALL
+    await cloud.reporter.close()
+    assert cloud.received == pytest.approx(meter.spent)
+
+
+async def test_agents_with_different_names_share_one_budget():
+    cloud = Cloud(limit=1.0)
+    guard = cloud.guard()
+    await guard.check("a", "prod")
+    await guard.check("b", "prod")
+    guard.record_spend("a", "prod", 1.0)
+    with pytest.raises(BudgetExceededError):
+        await guard.check("b", "prod")
+
+
+async def test_a_refresh_keeps_spend_the_server_has_not_received():
+    meter, cloud = Meter(), Cloud(limit=1.0)
+    guard = cloud.guard(refresh_interval_s=0)
+    agent = Agent(Looping(meter), tools=[noop], config=AgentConfig(cloud=cloud.reporter, enforce_budgets=True))
+
+    with pytest.raises(BudgetExceededError):
+        await agent.run("go")  # nothing shipped yet: every refresh answers $0.00
+    assert meter.spent == pytest.approx(CALL * 4)
+
+    await cloud.reporter.flush()
+    (limit,) = await guard.limits("support", "prod")
+    assert limit.spent_usd == pytest.approx(CALL * 4)  # received now, and not counted twice
+    await cloud.reporter.close()
+
+
+async def test_a_turn_is_reported_before_its_tools_run():
+    cloud = Cloud(limit=100.0)
+    turns_seen: list[int] = []
+
+    @tool(description="look at the queue")
+    async def peek() -> str:
+        await cloud.reporter.flush()
+        turns_seen.append(sum(e["event_type"] == "turn_complete" for e in cloud.events))
+        raise asyncio.CancelledError  # the run dies in the tool
+
+    agent = Agent(Looping(Meter(), "peek"), tools=[peek], config=AgentConfig(cloud=cloud.reporter))
+    agent._provider.complete = _without_args(agent._provider.complete)  # type: ignore[method-assign]
+    with pytest.raises(asyncio.CancelledError):
+        await agent.run("go")
+    await cloud.reporter.close()
+
+    assert turns_seen == [1]
+    assert sum(e["event_type"] == "turn_complete" for e in cloud.events) == 1
+
+
+def _without_args(complete: Any) -> Any:
+    async def wrapped(messages: list[Message], **kw: Any) -> Turn:
+        turn = await complete(messages, **kw)
+        for tc in turn.tool_calls:
+            tc.arguments = {}
+        return turn
+
+    return wrapped
+
+
+# --- Holds are always given back --------------------------------------------------------------------
+
+
+async def test_a_failed_call_gives_its_hold_back():
+    class Flaky(Looping):
+        async def complete(self, messages: list[Message], **kw: Any) -> Turn:
+            if self.calls == 0:
+                self.calls += 1
+                raise RuntimeError("upstream")
+            return await super().complete(messages, **kw)
+
+    cloud = Cloud(limit=1.0)
+    cloud.guard()
+    agent = Agent(Flaky(Meter()), tools=[noop], config=AgentConfig(
+        cloud=cloud.reporter, enforce_budgets=True, retry_policy=NO_RETRY, llm_timeout_s=1.0))
+    with pytest.raises(RuntimeError):
+        await agent.run("go")
+    with pytest.raises(BudgetExceededError, match="exhausted"):
+        await agent.run("go")
+    await cloud.reporter.close()
+
+
+async def test_an_open_stream_blocks_others_only_until_the_timeout_and_frees_on_close():
+    cloud = Cloud(limit=1.0)
+    guard = cloud.guard()
+    config = AgentConfig(cloud=cloud.reporter, enforce_budgets=True, llm_timeout_s=0.05)
+    stream = Agent(Looping(Meter()), tools=[noop], config=config).stream("go")
+    assert await anext(stream) == "thinking"
+
+    with pytest.raises(BudgetExceededError, match="none finished within 0.05s") as info:
+        await Agent(Looping(Meter()), tools=[noop], config=config).run("go")
+    assert info.value.spent_usd == 0.0
+
+    await stream.aclose()  # type: ignore[attr-defined]
+    await settle()  # the event loop closes the generators underneath
+    (limit,) = await guard.limits("support", "prod")
+    assert limit.in_flight == []
+    await cloud.reporter.close()
+
+
+# --- Cut-off calls ----------------------------------------------------------------------------------
+
+
+def cut_off_response() -> Any:
+    return NS(content=[NS(type="text", text="The answer is")], stop_reason="max_tokens",
+              usage=NS(input_tokens=1000, output_tokens=4096, cache_read_input_tokens=0, cache_creation_input_tokens=0))
+
+
+CUT_OFF_COST = (1000 * 5 + 4096 * 25) / 1e6  # claude-opus-5
+
+
+class CutStream:
+    def __init__(self) -> None:
+        self.text_stream = self._text()
+
+    async def _text(self) -> Any:
+        yield "The answer is"
+
+    async def __aenter__(self) -> CutStream:
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        return None
+
+    async def get_final_message(self) -> Any:
+        return cut_off_response()
+
+
+def cut_off_provider() -> AnthropicProvider:
+    async def create(**kw: Any) -> Any:
+        return cut_off_response()
+
+    provider = AnthropicProvider(api_key="test")
+    provider._client = NS(messages=NS(create=create, stream=lambda **kw: CutStream()))  # type: ignore[assignment]
+    return provider
+
+
+@pytest.mark.parametrize("mode", ["run", "stream"])
+async def test_a_cut_off_call_reaches_the_run_the_store_and_the_fleet_budget(mode, tmp_path):
+    cloud, store = Cloud(limit=100.0), SQLiteRunStore(tmp_path / "runs.db")
+    guard = cloud.guard()
+    agent = Agent(cut_off_provider(), config=AgentConfig(cloud=cloud.reporter, enforce_budgets=True, run_store=store))
+
+    with pytest.raises(ResponseTruncatedError) as info:
+        if mode == "run":
+            await agent.run("question", run_id="r1")
+        else:
+            async for _ in agent.stream("question", run_id="r1"):
+                pass
+
+    assert info.value.cost is not None and info.value.cost.cost_usd == pytest.approx(CUT_OFF_COST)
+    (limit,) = await guard.limits("support", "prod")
+    assert limit.spent_usd == pytest.approx(CUT_OFF_COST)
+    assert agent.tracer._total_cost_usd == pytest.approx(CUT_OFF_COST)
+    stored = await store.load("r1")
+    assert stored is not None and stored.status == "failed"
+    assert stored.run_cost_usd == pytest.approx(CUT_OFF_COST)
+    await cloud.reporter.close()
+    assert cloud.received == pytest.approx(CUT_OFF_COST)
+    assert cloud.events[-1]["event_type"] == "run_error"  # after the turn, so the server's snapshot has the cost
+
+
+async def test_cut_off_children_count_toward_the_parent_cap():
+    meter = Meter()
+    worker = Agent(cut_off_provider(), config=AgentConfig(retry_policy=NO_RETRY)).as_tool("worker", "Work.")
+    lead = Agent(Looping(meter, "worker", fan_out=8), tools=[worker], config=AgentConfig(max_run_cost_usd=1.0))
+    with pytest.raises(BudgetExceededError) as info:
+        await lead.run("go")
+    await settle()
+    assert info.value.spent_usd == pytest.approx(CALL + 7 * CUT_OFF_COST)  # 0.30 + 7 x 0.1074 crosses 1.00
+
+
+async def test_a_cut_off_openai_call_carries_its_cost():
+    pytest.importorskip("openai")
+    from agent_kit.providers.openai import OpenAIProvider
+
+    choice = NS(message=NS(content="The", tool_calls=None), finish_reason="length",
+                delta=NS(content="The", tool_calls=None))
+    usage = NS(prompt_tokens=1000, completion_tokens=100, prompt_tokens_details=None)
+
+    async def create(stream: bool = False, **kw: Any) -> Any:
+        if not stream:
+            return NS(choices=[choice], usage=usage)
+
+        class Chunks:
+            async def __aenter__(self) -> Any:
+                return self
+
+            async def __aexit__(self, *exc: Any) -> None:
+                return None
+
+            async def __aiter__(self) -> Any:
+                yield NS(choices=[choice], usage=None)
+                yield NS(choices=[], usage=usage)
+
+        return Chunks()
+
+    provider = OpenAIProvider(api_key="test", default_model="gpt-4.1")
+    provider._client = NS(chat=NS(completions=NS(create=create)))  # type: ignore[assignment]
+    message = [Message(role="user", content="q")]
+    with pytest.raises(ResponseTruncatedError) as completed:
+        await provider.complete(message)
+    with pytest.raises(ResponseTruncatedError) as streamed:
+        [c async for c in provider.stream(message)]
+    for info in (completed, streamed):
+        assert info.value.cost is not None
+        assert info.value.cost.cost_usd == pytest.approx((1000 * 2 + 100 * 8) / 1e6)
+
+
+# --- Resumed runs -----------------------------------------------------------------------------------
+
+
+async def test_a_resumed_run_counts_what_interrupted_children_spent(tmp_path):
+    """The children's checkpoints hold spend the parent never collected; it counts before anyone calls a model."""
+    store = SQLiteRunStore(tmp_path / "runs.db")
+    meter = Meter()
+
+    @tool(description="dies the first time", idempotent=True)
+    async def fragile() -> str:
+        if meter.spent < CALL * 3.5:  # until the lead and both children have made a call
+            await asyncio.sleep(0.02)
+            raise asyncio.CancelledError
+        return "ok"
+
+    def lead(cap: float) -> Agent:
+        child_provider = Bounded(meter, "fragile")
+        child_provider.complete = _without_args(child_provider.complete)  # type: ignore[method-assign]
+        worker = Agent(child_provider, tools=[fragile], config=AgentConfig(max_turns=100)).as_tool("worker", "Work.")
+        return Agent(Bounded(meter, "worker", fan_out=2), tools=[worker],
+                     config=AgentConfig(max_run_cost_usd=cap, run_store=store))
+
+    with pytest.raises(asyncio.CancelledError):
+        await lead(10.0).run("go", run_id="lead-1")
+    await settle()
+    stored = await store.load("lead-1")
+    child = await store.load(child_run_id("lead-1", "c1-0"))
+    assert stored is not None and stored.run_cost_usd == pytest.approx(CALL)
+    assert child is not None and child.run_cost_usd == pytest.approx(CALL)
+    assert meter.spent == pytest.approx(CALL * 3)
+
+    meter.spent += 10  # let `fragile` succeed
+    with pytest.raises(BudgetExceededError) as info:
+        await lead(CALL * 3).resume("lead-1")
+    assert info.value.spent_usd == pytest.approx(CALL * 3)
+    assert meter.spent == pytest.approx(10 + CALL * 3)  # the cap was already reached: no further call
+
+
+async def test_suspended_children_are_not_counted_twice_on_resume(tmp_path):
+    store = SQLiteRunStore(tmp_path / "runs.db")
+    meter = Meter()
+
+    class Finishing(Bounded):
+        async def complete(self, messages: list[Message], **kw: Any) -> Turn:
+            turn = await super().complete(messages, **kw)
+            if messages[-1].role != "tool":
+                return turn
+            return Turn(message_out=Message(role="assistant", content="done"), cost=turn.cost)
+
+    def lead() -> Agent:
+        worker = Agent(Finishing(meter), tools=[noop], config=AgentConfig(
+            hooks=Hooks(before_tool=[require_approval("noop")]))).as_tool("worker", "Work.")
+        return Agent(Finishing(meter, "worker"), tools=[worker],
+                     config=AgentConfig(max_run_cost_usd=10.0, run_store=store, approver=SUSPEND))
+
+    first = await lead().run("go", run_id="lead-1")
+    assert first.status == "suspended"
+    done = await lead().resume("lead-1", approvals={a.call_id: True for a in first.pending_approvals})
+
+    assert done.output == "done" and done.total_cost_usd == pytest.approx(meter.spent) == pytest.approx(CALL * 4)
+    stored = await store.load("lead-1")
+    assert stored is not None and stored.run_cost_usd == pytest.approx(CALL * 4)
+
+
+# --- The bound --------------------------------------------------------------------------------------
+
+
+def test_prompt_bound_covers_every_byte_sent():
+    text = "日本語🙂" * 50
+    call = ToolCall(tool_name="search", arguments={"q": text}, call_id="c1")
+    messages = [Message(role="user", content=text), Message(role="assistant", content="", tool_calls=[call])]
+    assert max_prompt_tokens(text, [noop.schema], messages) > 4 * len(text.encode())
+
+
+def test_anthropic_call_bound_is_the_dearest_case():
+    provider = AnthropicProvider(api_key="test")
+    assert provider.max_call_cost(None, 1_000_000, 100_000) == pytest.approx(5.00 * 1.25 + 2.50)
+    assert provider.max_call_cost("claude-future-9", 1, 1) is None
+
+
+@pytest.mark.parametrize("options", [{"compaction": Compaction()}, {"provider_options": {"max_tokens": 64000}}])
+def test_options_that_change_the_price_make_the_bound_unknown(options):
+    loop = Agent(AnthropicProvider(api_key="test"), config=AgentConfig(max_run_cost_usd=1.0, **options))._make_loop()
+    assert loop._max_call_cost("", [], [], None) is None
+
+
+def test_events_queued_for_the_server_are_tracked():
+    reporter = CloudReporter(api_key="akt_test", base_url="https://cloud.test", max_queue_size=1)
+    kept, dropped = (CloudEvent(event_type="run_start", run_id="r", agent_name="a", project="p") for _ in range(2))
+    reporter._put(kept)
+    reporter._put(dropped)
+    assert reporter.is_unshipped(kept.event_id) and not reporter.is_unshipped(dropped.event_id)
+    reporter._take_batch()

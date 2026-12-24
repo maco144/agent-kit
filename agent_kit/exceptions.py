@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from agent_kit.types import CostSummary
 
 
 class AgentKitError(Exception):
@@ -16,10 +20,13 @@ class ProviderError(AgentKitError):
 class ResponseTruncatedError(AgentKitError):
     """The model hit its output token limit: tool arguments or the answer are incomplete. Not retried."""
 
-    def __init__(self, provider: str, max_tokens: int, had_tool_calls: bool) -> None:
+    def __init__(
+        self, provider: str, max_tokens: int, had_tool_calls: bool, cost: CostSummary | None = None
+    ) -> None:
         self.provider = provider
         self.max_tokens = max_tokens
         self.had_tool_calls = had_tool_calls
+        self.cost = cost  # what the cut-off call was billed; the run counts it
         cut = "a tool call" if had_tool_calls else "the answer"
         super().__init__(
             f"{provider} response cut off at max_tokens ({max_tokens}) mid {cut}; "
@@ -110,8 +117,15 @@ class BudgetExceededError(AgentKitError):
         spent_usd: float,
         budget_name: str | None = None,
         resets_at: datetime | None = None,
+        waited_s: float | None = None,
     ) -> None:
-        if scope == "run":
+        if waited_s is not None:
+            message = (
+                f"{'Run cap' if scope == 'run' else f'Budget {budget_name!r}'} has no room for another call: "
+                f"${spent_usd:.4f} of ${limit_usd:.4f} is spent, calls still running may use the rest, "
+                f"and none finished within {waited_s:g}s."
+            )
+        elif scope == "run":
             message = f"Run cost ${spent_usd:.4f} reached the per-run cap of ${limit_usd:.4f}."
         elif budget_name is None:
             message = "Budget status unavailable and fail_closed is set; refusing to call the model."

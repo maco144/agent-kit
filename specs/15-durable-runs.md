@@ -221,7 +221,7 @@ Cloud. `stream()` ends and `agent.last_result` holds the same result.
      retried"`; audit `tool_interrupted` (`call_id`);
    - otherwise (never started) → the normal path; a `before_tool` `ask` may suspend again.
    Then, if approvals remain pending → checkpoint D and return suspended (no model call). Otherwise add the
-   tool messages in call order, audit `tool_call` events, record the turn, send `turn_complete`, checkpoint C.
+   tool messages in call order, audit `tool_call` events, record the turn, checkpoint C (`turn_complete` went out right after the model call).
    Answers in `approvals` for call ids that are not pending are ignored.
 7. Continue the normal loop; Cloud `run_start` is not re-sent (the run id is unchanged).
 

@@ -87,6 +87,7 @@ class CloudReporter:
         self._http: httpx.AsyncClient | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._budget_guard: BudgetGuard | None = None
+        self._unshipped: set[str] = set()  # ids of events queued or being shipped
         self._dropped = 0
         self._last_drop_warning = 0.0
 
@@ -97,6 +98,10 @@ class CloudReporter:
     def dropped_events(self) -> int:
         """Events lost so far: queue full, rejected by the server, or unshippable after retries."""
         return self._dropped
+
+    def is_unshipped(self, event_id: str) -> bool:
+        """Whether an event is still waiting to reach the server (False once it was received or lost)."""
+        return event_id in self._unshipped
 
     @property
     def project(self) -> str:
@@ -146,6 +151,7 @@ class CloudReporter:
         self, run_id: str, turn: Turn, turn_index: int
     ) -> None:
         await self._enqueue(CloudEvent(
+            event_id=turn.id,
             event_type=EventType.TURN_COMPLETE,
             run_id=run_id,
             agent_name=self._agent_name,
@@ -291,6 +297,7 @@ class CloudReporter:
     def _put(self, event: CloudEvent) -> None:
         try:
             self._queue.put_nowait(event)
+            self._unshipped.add(event.event_id)
         except asyncio.QueueFull:
             self._dropped += 1
             now = time.monotonic()
@@ -337,7 +344,10 @@ class CloudReporter:
     async def _flush(self) -> None:
         """Ship everything queued, one batch after another."""
         while events := self._take_batch():
-            await self._ship(events)
+            try:
+                await self._ship(events)
+            finally:
+                self._unshipped.difference_update(e.event_id for e in events)
 
     async def _ship(self, events: list[CloudEvent]) -> None:
         if self._http is None:
