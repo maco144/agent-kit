@@ -58,7 +58,7 @@ Payload shapes by `event_type`:
 | `audit_flush` | `final_root_hash`, `event_count`, `events[]` |
 | `tool_output_flagged` | `call_id`, `tool_name`, `action` (`allowed` / `wrapped` / `blocked` / `stopped`), `max_severity`, `findings[]` (`scanner`, `rule`, `severity`, `location`, `indicator`) — never tool output |
 
-`occurred_at` is ISO 8601. `Z` and offsets are converted to UTC; without either it is taken as UTC.
+`occurred_at` is ISO 8601. `Z` and offsets are converted to UTC; without either it is taken as UTC. Send the timestamps inside `audit_flush` events as UTC without `Z` or an offset: their hashes cover that text, so any other form fails verification.
 
 **Response** `202 Accepted`
 
@@ -66,7 +66,7 @@ Payload shapes by `event_type`:
 {"accepted": 5, "message": "ok"}
 ```
 
-A line that is not a JSON object, or an event that cannot be stored, is skipped and logged on the server; the rest of the batch is kept and `accepted` counts it. If no line is a JSON object the answer is `400`.
+A line that is not a JSON object, or an event that cannot be stored, is skipped and logged on the server; the rest of the batch is kept and `accepted` counts it. `message` says how many lines were skipped. If no line is a JSON object the answer is `400`.
 
 ---
 

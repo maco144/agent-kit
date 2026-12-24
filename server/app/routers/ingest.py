@@ -58,11 +58,13 @@ async def ingest_events(
             raise HTTPException(status_code=400, detail="Failed to decompress gzip body.")
 
     raw_events, bad_lines = _parse_ndjson(body)
+    message = "ok"
     if bad_lines:
-        logger.warning("Skipped lines that are not a JSON object: %d of %d", bad_lines, bad_lines + len(raw_events))
+        message = f"skipped {bad_lines} line(s) that are not a JSON object"
+        logger.warning("Org %s: %s", org.id, message)
     if not raw_events:
         if bad_lines:
-            raise HTTPException(status_code=400, detail="No line is a JSON object.")
+            raise HTTPException(status_code=400, detail=message)
         return IngestResponse(accepted=0, message="no events")
 
     accepted = 0
@@ -92,7 +94,7 @@ async def ingest_events(
             import asyncio
             asyncio.create_task(_verify_run_background(run_id, org.id))
 
-    return IngestResponse(accepted=accepted)
+    return IngestResponse(accepted=accepted, message=message)
 
 
 def _parse_ndjson(body: bytes) -> tuple[list[dict], int]:

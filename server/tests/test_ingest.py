@@ -506,7 +506,8 @@ async def test_one_bad_line_does_not_lose_the_batch(client, db, bad):
     after["agent_name"] = "line\u2028separator"
     lines = [json.dumps(before).encode(), bad, json.dumps(after, ensure_ascii=False).encode()]
     resp = await client.post("/v1/events", content=b"\n".join(lines))
-    assert (resp.status_code, resp.json()["accepted"]) == (202, 2)
+    assert resp.status_code == 202
+    assert resp.json() == {"accepted": 2, "message": "skipped 1 line(s) that are not a JSON object"}
     stored = (await db.execute(select(AuditRun.run_id))).scalars().all()
     assert {before["run_id"], after["run_id"]} <= set(stored)
 
