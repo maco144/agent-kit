@@ -51,9 +51,7 @@ async def db():
         yield session
 
 
-@pytest.fixture
-async def org_and_key(db) -> tuple[Organization, str]:
-    """Create a unique org + API key for each test."""
+async def create_org_and_key(db: AsyncSession) -> tuple[Organization, str]:
     org = Organization(id=str(uuid.uuid4()), name="Test Org")
     db.add(org)
 
@@ -69,6 +67,12 @@ async def org_and_key(db) -> tuple[Organization, str]:
     db.add(api_key)
     await db.commit()
     return org, raw_key
+
+
+@pytest.fixture
+async def org_and_key(db) -> tuple[Organization, str]:
+    """Create a unique org + API key for each test."""
+    return await create_org_and_key(db)
 
 
 @pytest.fixture

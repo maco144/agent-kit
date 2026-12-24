@@ -44,7 +44,12 @@ class AssembleResult:
 async def assemble(
     spans: list[RawSpan], org_id: str, db: AsyncSession, now: datetime | None = None
 ) -> AssembleResult:
-    """Finalize idle runs, then apply ``spans`` trace by trace in end-time order."""
+    """
+    Finalize idle runs, then apply ``spans`` trace by trace in end-time order.
+
+    Commits after each run, so a request never holds two metric rows: requests finishing
+    the same agents in another order would deadlock.
+    """
     result = AssembleResult()
     current = now or datetime.utcnow()
     await _finalize_idle_runs(org_id, db, current, result)
@@ -54,6 +59,7 @@ async def assemble(
         by_trace[span.trace_id].append(span)
     for trace_id, trace_spans in by_trace.items():
         await _apply_trace(trace_id, trace_spans, org_id, db, current, result)
+        await db.commit()
     return result
 
 
@@ -319,6 +325,7 @@ async def _finalize_idle_runs(
     )
     for cache, run in rows.all():
         await _finish_run(run, cache, db, cache.last_event_at or now, root=None)
+        await db.commit()
         result.runs_finished.append(run.run_id)
 
 

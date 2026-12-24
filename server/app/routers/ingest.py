@@ -9,6 +9,7 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit_chain import chain_version, verify_run
@@ -78,6 +79,9 @@ async def ingest_events(
         except Exception:
             logger.warning("Skipped malformed %s event %s", raw.get("event_type"), raw.get("event_id"), exc_info=True)
             continue
+        if raw.get("event_type") in ("run_complete", "run_error"):
+            # Release the metric row now: batches finishing the same agents in another order would deadlock
+            await db.commit()
 
     await db.commit()
     await evaluate_after_ingest(org.id, db)
@@ -111,9 +115,12 @@ async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> None:
     # 1. Write to raw log (idempotent on event_id)
     event_id = raw.get("event_id", "")
     existing = await db.execute(
-        select(CloudEventLog).where(CloudEventLog.event_id == event_id)
+        select(CloudEventLog.org_id).where(CloudEventLog.event_id == event_id)
     )
-    if existing.scalar_one_or_none() is None:
+    logged_by = existing.scalar_one_or_none()
+    if logged_by == org_id and event_id:
+        return  # redelivered: it was counted when it was logged
+    if logged_by is None:
         db.add(CloudEventLog(
             event_id=event_id,
             org_id=org_id,
@@ -313,44 +320,24 @@ async def _upsert_metric_snapshot(
     # Bucket = current minute
     bucket = occurred_at.replace(second=0, microsecond=0)
 
-    # Upsert AgentMetricSnapshot
-    snap_result = await db.execute(
-        select(AgentMetricSnapshot).where(
-            AgentMetricSnapshot.org_id == org_id,
-            AgentMetricSnapshot.project == project,
-            AgentMetricSnapshot.agent_name == agent_name,
-            AgentMetricSnapshot.model == model,
-            AgentMetricSnapshot.bucket == bucket,
-        )
-    )
-    snap = snap_result.scalar_one_or_none()
-    if snap is None:
-        db.add(AgentMetricSnapshot(
-            org_id=org_id,
-            project=project,
-            agent_name=agent_name,
-            model=model,
-            bucket=bucket,
-            runs_total=1,
-            runs_success=1 if success else 0,
-            runs_error=0 if success else 1,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            cost_usd=cost_usd,
-            total_turns=total_turns,
-            total_duration_ms=duration_ms,
-        ))
-    else:
-        snap.runs_total += 1
-        if success:
-            snap.runs_success += 1
-        else:
-            snap.runs_error += 1
-        snap.input_tokens += input_tokens
-        snap.output_tokens += output_tokens
-        snap.cost_usd += cost_usd
-        snap.total_turns += total_turns
-        snap.total_duration_ms += duration_ms
+    # One atomic statement: concurrent requests add to the same row without losing runs
+    key = {"org_id": org_id, "project": project, "agent_name": agent_name, "model": model, "bucket": bucket}
+    added = {
+        "runs_total": 1,
+        "runs_success": int(success),
+        "runs_error": int(not success),
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cost_usd": cost_usd,
+        "total_turns": total_turns,
+        "total_duration_ms": duration_ms,
+    }
+    insert = postgresql.insert if db.get_bind().dialect.name == "postgresql" else sqlite.insert
+    stmt = insert(AgentMetricSnapshot).values(**key, **added)
+    await db.execute(stmt.on_conflict_do_update(
+        index_elements=list(key),
+        set_={name: getattr(AgentMetricSnapshot, name) + stmt.excluded[name] for name in added},
+    ))
 
     # Remove from active cache
     if cache is not None:
