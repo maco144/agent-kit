@@ -27,6 +27,7 @@ from app.models import (
 )
 from app.runs import find_active_run, find_run
 from app.schemas import IngestResponse
+from app.timestamps import parse_utc
 
 router = APIRouter(prefix="/v1/events", tags=["ingest"])
 logger = logging.getLogger("agentkit.cloud.ingest")
@@ -56,18 +57,12 @@ async def ingest_events(
         except Exception:
             raise HTTPException(status_code=400, detail="Failed to decompress gzip body.")
 
-    # Parse NDJSON
-    raw_events: list[dict] = []
-    for line in body.decode().splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            raw_events.append(json.loads(line))
-        except json.JSONDecodeError:
-            raise HTTPException(status_code=400, detail=f"Invalid JSON line: {line[:120]}")
-
+    raw_events, bad_lines = _parse_ndjson(body)
+    if bad_lines:
+        logger.warning("Skipped lines that are not a JSON object: %d of %d", bad_lines, bad_lines + len(raw_events))
     if not raw_events:
+        if bad_lines:
+            raise HTTPException(status_code=400, detail="No line is a JSON object.")
         return IngestResponse(accepted=0, message="no events")
 
     accepted = 0
@@ -100,16 +95,30 @@ async def ingest_events(
     return IngestResponse(accepted=accepted)
 
 
+def _parse_ndjson(body: bytes) -> tuple[list[dict], int]:
+    """The JSON objects in the body, and how many other lines were skipped: one bad line must not lose the rest."""
+    events: list[dict] = []
+    bad_lines = 0
+    for line in body.splitlines():  # split as bytes: str.splitlines also splits inside JSON strings, at U+2028
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):  # not JSON, not UTF-8, or nested too deeply
+            event = None
+        if isinstance(event, dict):
+            events.append(event)
+        else:
+            bad_lines += 1
+    return events, bad_lines
+
+
 async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> None:
     """Store a single event and handle type-specific processing."""
     event_type = raw.get("event_type", "")
     run_id = raw.get("run_id", "")
     occurred_at_str = raw.get("occurred_at")
-    occurred_at = (
-        datetime.fromisoformat(occurred_at_str.replace("Z", "+00:00"))
-        if occurred_at_str
-        else datetime.utcnow()
-    )
+    occurred_at = parse_utc(occurred_at_str) if occurred_at_str else datetime.utcnow()
 
     # 1. Write to raw log (idempotent on event_id)
     event_id = raw.get("event_id", "")
@@ -136,7 +145,7 @@ async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> None:
     if event_type == "audit_flush":
         await _handle_audit_flush(raw, org_id, db)
     elif event_type == "run_start":
-        await _handle_run_start(raw, org_id, db)
+        await _handle_run_start(raw, org_id, occurred_at, db)
     elif event_type == "run_complete":
         await _handle_run_complete(raw, org_id, occurred_at, db)
     elif event_type == "turn_complete":
@@ -149,17 +158,13 @@ async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> None:
         await _handle_tool_output_flagged(raw, org_id, db)
 
 
-async def _handle_run_start(raw: dict, org_id: str, db: AsyncSession) -> None:
+async def _handle_run_start(
+    raw: dict, org_id: str, occurred_at: datetime, db: AsyncSession
+) -> None:
     run_id = raw.get("run_id", "")
     project = raw.get("project", "default")
     agent_name = raw.get("agent_name", "")
     payload = raw.get("payload", {})
-    occurred_at_str = raw.get("occurred_at")
-    started_at = (
-        datetime.fromisoformat(occurred_at_str.replace("Z", "+00:00"))
-        if occurred_at_str
-        else datetime.utcnow()
-    )
 
     # Create a placeholder AuditRun if audit_flush hasn't arrived yet.
     if await find_run(org_id, run_id, db) is None:
@@ -170,7 +175,7 @@ async def _handle_run_start(raw: dict, org_id: str, db: AsyncSession) -> None:
             run_id=run_id,
             final_root_hash="",
             event_count=0,
-            started_at=started_at,
+            started_at=occurred_at,
             integrity="pending",
         ))
 
@@ -182,7 +187,7 @@ async def _handle_run_start(raw: dict, org_id: str, db: AsyncSession) -> None:
             project=project,
             agent_name=agent_name,
             model=payload.get("model") or "",
-            started_at=started_at,
+            started_at=occurred_at,
             prompt_hash=payload.get("prompt_hash") or "",
         ))
 
@@ -376,10 +381,9 @@ async def _handle_audit_flush(raw: dict, org_id: str, db: AsyncSession) -> None:
         if existing.scalar_one_or_none() is not None:
             continue
 
-        ts_str = ev.get("timestamp", "")
         try:
-            ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
-        except (ValueError, AttributeError):
+            ts = parse_utc(ev.get("timestamp", ""))
+        except (ValueError, TypeError, OverflowError):
             ts = datetime.utcnow()
 
         db.add(AuditEvent(

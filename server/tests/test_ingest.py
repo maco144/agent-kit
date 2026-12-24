@@ -478,6 +478,41 @@ async def test_a_repeated_event_counts_once(client, db):
     assert [s.runs_total for s in snaps] == [1]
 
 
+@pytest.mark.parametrize("suffix, completed", [("Z", 14), ("+02:00", 12), ("-05:00", 19)])
+async def test_a_run_with_a_timezone_is_counted_in_utc(client, db, suffix, completed):
+    from app.models import AgentMetricSnapshot
+    from tests.test_metrics import make_run_complete
+
+    run_id, agent = str(uuid.uuid4()), f"agent-{uuid.uuid4()}"
+    start = {**make_run_start_event(run_id, agent), "occurred_at": f"2026-03-12T14:00:00{suffix}"}
+    complete = {**make_run_complete(run_id, agent=agent), "occurred_at": f"2026-03-12T14:00:30{suffix}"}
+    for event in (start, complete):  # two requests: the start time is read back from the database
+        resp = await client.post("/v1/events", content=ndjson_body([event]), headers={"Content-Encoding": "gzip"})
+        assert resp.json()["accepted"] == 1
+
+    snap = (await db.execute(select(AgentMetricSnapshot).where(AgentMetricSnapshot.agent_name == agent))).scalar_one()
+    assert (snap.runs_total, snap.total_duration_ms) == (1, 30_000)
+    assert snap.bucket == datetime(2026, 3, 12, completed)
+    run = (await db.execute(select(AuditRun).where(AuditRun.run_id == run_id))).scalar_one()
+    assert run.completed_at == datetime(2026, 3, 12, completed, 0, 30)
+
+
+@pytest.mark.parametrize(
+    "bad", [b"[1, 2]", b"null", b'"text"', b"not json", b'{"event_id": "\xff"}', b"[" * 100_000],
+    ids=["array", "null", "string", "not-json", "not-utf8", "too-deep"],
+)
+async def test_one_bad_line_does_not_lose_the_batch(client, db, bad):
+    before, after = make_run_start_event(str(uuid.uuid4())), make_run_start_event(str(uuid.uuid4()))
+    after["agent_name"] = "line\u2028separator"
+    lines = [json.dumps(before).encode(), bad, json.dumps(after, ensure_ascii=False).encode()]
+    resp = await client.post("/v1/events", content=b"\n".join(lines))
+    assert (resp.status_code, resp.json()["accepted"]) == (202, 2)
+    stored = (await db.execute(select(AuditRun.run_id))).scalars().all()
+    assert {before["run_id"], after["run_id"]} <= set(stored)
+
+    assert (await client.post("/v1/events", content=bad)).status_code == 400  # nothing usable at all
+
+
 async def test_a_flush_without_a_payload_does_not_fail_the_batch(client):
     broken = make_audit_flush_event(str(uuid.uuid4()), [])
     del broken["payload"]

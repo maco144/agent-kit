@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import select
@@ -24,6 +24,7 @@ from app.schemas import (
     RetentionOut,
     UpdateRetentionRequest,
 )
+from app.timestamps import naive_utc
 
 wellknown_router = APIRouter(tags=["compliance"])
 router = APIRouter(prefix="/v1/compliance", tags=["compliance"])
@@ -124,7 +125,7 @@ async def export_bundle(
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     """A signed evidence bundle (zip) of audit chains started in [from, to)."""
-    from_, to = _naive_utc(from_), _naive_utc(to)
+    from_, to = naive_utc(from_), naive_utc(to)
     if from_ >= to:
         raise HTTPException(status_code=400, detail="'from' must be earlier than 'to'.")
     try:
@@ -138,7 +139,3 @@ async def export_bundle(
         media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
-
-
-def _naive_utc(value: datetime) -> datetime:
-    return value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo else value
