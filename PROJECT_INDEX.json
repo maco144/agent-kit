@@ -4,7 +4,7 @@
   "server_version": "0.1.0",
   "generated": "2026-09-15",
   "description": "Production-ready framework for building AI agents. Type-safe. Observable. Circuit-broken.",
-  "license": "Rising Sun License v1.0",
+  "license": "Apache-2.0 (server/: Rising Sun License v1.0)",
   "python_requires": ">=3.11",
   "entry_points": {
     "package": "agent_kit/__init__.py",

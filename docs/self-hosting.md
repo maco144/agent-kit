@@ -1,6 +1,6 @@
 # Self-Hosting the agent-kit Cloud Backend
 
-The `server/` directory contains the FastAPI backend that backs agent-kit Cloud. Run it yourself for air-gapped environments, compliance requirements, or cost control.
+The `server/` directory contains the FastAPI backend that backs agent-kit Cloud. Run it yourself for air-gapped environments, compliance requirements, or cost control. The backend has its own license, the [Rising Sun License v1.0](../server/LICENSE); the library is Apache-2.0.
 
 ## What runs
 

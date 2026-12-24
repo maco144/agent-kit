@@ -7,13 +7,12 @@ name = "agent-kit-ai"
 version = "0.5.1"
 description = "Production-ready framework for building AI agents — type-safe, observable, circuit-broken."
 readme = "README.md"
-license = { text = "Rising Sun License v1.0" }
+license = "Apache-2.0"  # server/ is not in this package and has its own licence
 requires-python = ">=3.11"
 keywords = ["ai", "agents", "llm", "anthropic", "openai", "production"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
-    "License :: Other/Proprietary License",  # Rising Sun License v1.0
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Software Development :: Libraries",

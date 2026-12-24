@@ -2,7 +2,7 @@
 
 ## License first
 
-agent-kit is released under the [Rising Sun License v1.0](LICENSE). Personal, educational, and research use is free and unconditional. If you build something that generates revenue with it, you connect it to the Nous network. Contributions are accepted under those same terms — by opening a PR you agree your contribution ships under the Rising Sun License.
+The repository has two licenses. `server/` is under the [Rising Sun License v1.0](server/LICENSE); everything else, including the `agent-kit-ai` package, is under [Apache-2.0](LICENSE). By opening a PR you agree that your contribution ships under the license of the part it changes.
 
 ## Repository layout
 
