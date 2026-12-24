@@ -19,6 +19,7 @@ from app.compliance import bundle as bundle_module
 from app.compliance import signing
 from app.compliance.retention import effective_retention, purge_expired, receipt_fields
 from app.models import AuditEvent, AuditRun, DeletionReceipt, LegalHold, Organization, SigningKey
+from tests.conftest import new_org
 
 
 def verify_sig(public_key_b64: str, signature_b64: str, data: bytes) -> None:
@@ -188,6 +189,37 @@ async def test_purge_keeps_runs_within_the_limit(db, org_and_key):
     await purge_expired(db)
 
     assert (await db.execute(select(AuditRun).where(AuditRun.run_id == old[0].run_id))).scalar_one_or_none() is not None
+
+
+async def test_purge_continues_after_an_org_fails(db, monkeypatch, caplog):
+    run_ids = {}
+    for name in ("Org A", "Org B"):
+        org, _ = await new_org(db, name)
+        org.audit_retention_days = 7
+        expired = audit_run(org.id, completed_days_ago=10)
+        await add_runs(db, expired)
+        run_ids[org.id] = expired[0].run_id
+    real_sign, failing = signing.sign, []
+
+    async def sign(session, data):
+        org_id = json.loads(data)["org_id"]
+        if not failing:  # whichever org comes first
+            failing.append(org_id)
+        if org_id == failing[0]:
+            raise RuntimeError("signing broke")
+        return await real_sign(session, data)
+
+    monkeypatch.setattr(signing, "sign", sign)
+
+    await purge_expired(db)
+
+    (failed,) = failing
+    remaining = (await db.execute(select(AuditRun.run_id).where(AuditRun.org_id.in_(run_ids)))).scalars().all()
+    assert remaining == [run_ids[failed]]
+    receipts = (await db.execute(select(DeletionReceipt.org_id).where(DeletionReceipt.org_id.in_(run_ids)))).scalars().all()
+    assert receipts == [org_id for org_id in run_ids if org_id != failed]
+    (record,) = [r for r in caplog.records if "Audit purge failed" in r.getMessage()]
+    assert failed in record.getMessage() and str(record.exc_info[1]) == "signing broke"
 
 
 async def test_retention_api(client, admin_client):
