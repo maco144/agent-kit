@@ -8,12 +8,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth import get_current_org
+from app.auth import get_admin_org, get_current_org
 from app.compliance import signing
 from app.compliance.bundle import BundleTooLarge, build_bundle
 from app.compliance.retention import MAX_RETENTION_DAYS, effective_retention
 from app.database import get_db
-from app.models import AuditRun, DeletionReceipt, LegalHold, Organization
+from app.models import DeletionReceipt, LegalHold, Organization
+from app.runs import find_run
 from app.schemas import (
     CreateHoldRequest,
     DeletionList,
@@ -49,7 +50,7 @@ async def get_retention(org: Organization = Depends(get_current_org)) -> Retenti
 @router.put("/retention", response_model=RetentionOut)
 async def put_retention(
     body: UpdateRetentionRequest,
-    org: Organization = Depends(get_current_org),
+    org: Organization = Depends(get_admin_org),
     db: AsyncSession = Depends(get_db),
 ) -> RetentionOut:
     if org.tier != "enterprise":
@@ -71,15 +72,13 @@ async def list_holds(org: Organization = Depends(get_current_org), db: AsyncSess
 @router.post("/holds", response_model=HoldOut, status_code=status.HTTP_201_CREATED)
 async def create_hold(
     body: CreateHoldRequest,
-    org: Organization = Depends(get_current_org),
+    org: Organization = Depends(get_admin_org),
     db: AsyncSession = Depends(get_db),
 ) -> HoldOut:
     if bool(body.project) == bool(body.run_id):
         raise HTTPException(status_code=400, detail="Set exactly one of project or run_id.")
-    if body.run_id:
-        run = (await db.execute(select(AuditRun).where(AuditRun.run_id == body.run_id, AuditRun.org_id == org.id))).scalar_one_or_none()
-        if run is None:
-            raise HTTPException(status_code=404, detail="Audit run not found")
+    if body.run_id and await find_run(org.id, body.run_id, db) is None:
+        raise HTTPException(status_code=404, detail="Audit run not found")
     hold = LegalHold(org_id=org.id, project=body.project, run_id=body.run_id, reason=body.reason)
     db.add(hold)
     await db.commit()
@@ -90,7 +89,7 @@ async def create_hold(
 @router.post("/holds/{hold_id}/release", response_model=HoldOut)
 async def release_hold(
     hold_id: str,
-    org: Organization = Depends(get_current_org),
+    org: Organization = Depends(get_admin_org),
     db: AsyncSession = Depends(get_db),
 ) -> HoldOut:
     hold = (await db.execute(select(LegalHold).where(LegalHold.id == hold_id, LegalHold.org_id == org.id))).scalar_one_or_none()

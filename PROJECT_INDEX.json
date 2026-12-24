@@ -408,7 +408,7 @@
   "migrations": {
     "tool": "alembic",
     "path": "server/migrations/versions/",
-    "count": 7,
+    "count": 8,
     "versions": {
       "001_initial_schema": [
         "organizations",
@@ -443,6 +443,9 @@
         "signing_keys",
         "legal_holds",
         "deletion_receipts"
+      ],
+      "008_org_scoped_runs": [
+        "api_keys.scope"
       ]
     }
   },

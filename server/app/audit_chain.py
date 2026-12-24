@@ -89,14 +89,18 @@ def verify_chain(run: AuditRun, events: list[AuditEvent]) -> ChainCheck:
     return ChainCheck(True)
 
 
-async def load_events(run_id: str, db: AsyncSession) -> list[AuditEvent]:
-    result = await db.execute(select(AuditEvent).where(AuditEvent.run_id == run_id).order_by(AuditEvent.seq))
+async def load_events(run: AuditRun, db: AsyncSession) -> list[AuditEvent]:
+    result = await db.execute(
+        select(AuditEvent)
+        .where(AuditEvent.org_id == run.org_id, AuditEvent.run_id == run.run_id)
+        .order_by(AuditEvent.seq)
+    )
     return list(result.scalars().all())
 
 
 async def verify_run(run: AuditRun, db: AsyncSession) -> None:
     """Verify a stored run, record the outcome, and fire audit_integrity_failure alerts when it fails."""
-    events = await load_events(run.run_id, db)
+    events = await load_events(run, db)
     ok = verify_chain(run, events).ok
     run.integrity = "verified" if ok else "failed"
     for event in events:

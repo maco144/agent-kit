@@ -2,7 +2,7 @@
 agentkit-server — org and API key administration for a self-hosted agent-kit Cloud.
 
     agentkit-server create-org "Rising Sun"
-    agentkit-server create-key <org-id> --name aios
+    agentkit-server create-key <org-id> --name aios [--scope admin]
     agentkit-server list-orgs | list-keys [--org <org-id>] | revoke-key <key-id>
 
 Reads DATABASE_URL from the environment, like the server itself. A created key is printed once and stored
@@ -46,7 +46,7 @@ async def list_orgs() -> int:
     return 0
 
 
-async def create_key(org_id: str, name: str = "default") -> int:
+async def create_key(org_id: str, name: str = "default", scope: str = "ingest") -> int:
     async with SessionLocal() as db:
         org = (await db.execute(select(Organization).where(Organization.id == org_id))).scalar_one_or_none()
         if org is None:
@@ -56,6 +56,7 @@ async def create_key(org_id: str, name: str = "default") -> int:
         db.add(ApiKey(
             org_id=org.id,
             name=name,
+            scope=scope,
             key_prefix=raw_key[:KEY_PREFIX_LEN],
             key_hash=hashlib.sha256(raw_key.encode()).hexdigest(),
         ))
@@ -76,7 +77,7 @@ async def list_keys(org_id: str | None = None) -> int:
         return 0
     for key in rows:
         used = key.last_used_at.isoformat(timespec="seconds") if key.last_used_at else "never"
-        print(f"{key.id}  {key.key_prefix}...  {key.name:<20} org={key.org_id}  last used {used}")
+        print(f"{key.id}  {key.key_prefix}...  {key.name:<20} {key.scope:<6} org={key.org_id}  last used {used}")
     return 0
 
 
@@ -105,6 +106,8 @@ def _parser() -> argparse.ArgumentParser:
     key = sub.add_parser("create-key", help="issue an API key for an organization")
     key.add_argument("org_id")
     key.add_argument("--name", default="default", help="label shown by list-keys")
+    key.add_argument("--scope", default="ingest", choices=["ingest", "admin"],
+                     help="admin keys may also change the plan, audit retention and legal holds")
 
     keys = sub.add_parser("list-keys", help="list API keys (prefixes only)")
     keys.add_argument("--org", dest="org_id", default=None)
@@ -124,7 +127,7 @@ async def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "list-orgs":
         return await list_orgs()
     if args.command == "create-key":
-        return await create_key(args.org_id, args.name)
+        return await create_key(args.org_id, args.name, args.scope)
     if args.command == "list-keys":
         return await list_keys(args.org_id)
     return await revoke_key(args.key_id)

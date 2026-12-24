@@ -25,6 +25,7 @@ from app.models import (
     CloudEventLog,
     Organization,
 )
+from app.runs import find_active_run, find_run
 from app.schemas import IngestResponse
 
 router = APIRouter(prefix="/v1/events", tags=["ingest"])
@@ -70,12 +71,15 @@ async def ingest_events(
         return IngestResponse(accepted=0, message="no events")
 
     accepted = 0
+    audit_run_ids: set[str] = set()
     for raw in raw_events:
         try:
             # A savepoint per event: a failed flush rolls back only that event, not the whole batch
             async with db.begin_nested():
                 await _process_event(raw, org.id, db)
             accepted += 1
+            if raw.get("event_type") == "audit_flush":
+                audit_run_ids.add(raw.get("run_id", ""))
         except Exception:
             logger.warning("Skipped malformed %s event %s", raw.get("event_type"), raw.get("event_id"), exc_info=True)
             continue
@@ -87,11 +91,6 @@ async def ingest_events(
     await evaluate_after_ingest(org.id, db)
 
     # Trigger async verification for any audit runs received in this batch
-    audit_run_ids = {
-        e["payload"].get("run_id") or e.get("run_id")
-        for e in raw_events
-        if e.get("event_type") == "audit_flush"
-    }
     for run_id in audit_run_ids:
         if run_id:
             # Fire-and-forget background verification
@@ -115,12 +114,13 @@ async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> None:
     # 1. Write to raw log (idempotent on event_id)
     event_id = raw.get("event_id", "")
     existing = await db.execute(
-        select(CloudEventLog.org_id).where(CloudEventLog.event_id == event_id)
+        select(CloudEventLog).where(CloudEventLog.org_id == org_id, CloudEventLog.event_id == event_id)
     )
-    logged_by = existing.scalar_one_or_none()
-    if logged_by == org_id and event_id:
-        return  # redelivered: it was counted when it was logged
-    if logged_by is None:
+    if existing.scalar_one_or_none() is not None:
+        # A repeat must not count twice; a repeated audit_flush may still fill in missing audit events
+        if event_id and event_type != "audit_flush":
+            return
+    else:
         db.add(CloudEventLog(
             event_id=event_id,
             org_id=org_id,
@@ -162,8 +162,7 @@ async def _handle_run_start(raw: dict, org_id: str, db: AsyncSession) -> None:
     )
 
     # Create a placeholder AuditRun if audit_flush hasn't arrived yet.
-    existing_run = await db.execute(select(AuditRun).where(AuditRun.run_id == run_id))
-    if existing_run.scalar_one_or_none() is None:
+    if await find_run(org_id, run_id, db) is None:
         db.add(AuditRun(
             org_id=org_id,
             project=project,
@@ -176,10 +175,7 @@ async def _handle_run_start(raw: dict, org_id: str, db: AsyncSession) -> None:
         ))
 
     # Populate ActiveRunCache for fleet dashboard
-    existing_cache = await db.execute(
-        select(ActiveRunCache).where(ActiveRunCache.run_id == run_id)
-    )
-    if existing_cache.scalar_one_or_none() is None:
+    if await find_active_run(org_id, run_id, db) is None:
         db.add(ActiveRunCache(
             run_id=run_id,
             org_id=org_id,
@@ -213,8 +209,7 @@ async def _handle_run_complete(
     raw: dict, org_id: str, occurred_at: datetime, db: AsyncSession
 ) -> None:
     run_id = raw.get("run_id", "")
-    result = await db.execute(select(AuditRun).where(AuditRun.run_id == run_id))
-    run = result.scalar_one_or_none()
+    run = await find_run(org_id, run_id, db)
     if run and run.completed_at is None:
         run.completed_at = occurred_at
 
@@ -226,10 +221,7 @@ async def _handle_run_complete(
 async def _handle_turn_complete(raw: dict, org_id: str, db: AsyncSession) -> None:
     run_id = raw.get("run_id", "")
     payload = raw.get("payload", {})
-    result = await db.execute(
-        select(ActiveRunCache).where(ActiveRunCache.run_id == run_id)
-    )
-    cache = result.scalar_one_or_none()
+    cache = await find_active_run(org_id, run_id, db)
     if cache is not None:
         cache.turns_so_far += 1
         cache.input_tokens += int(payload.get("input_tokens") or 0)
@@ -303,10 +295,7 @@ async def _upsert_metric_snapshot(
 ) -> None:
     """Aggregate run metrics into the minute bucket and clean up ActiveRunCache."""
     # Read accumulated data from ActiveRunCache
-    cache_result = await db.execute(
-        select(ActiveRunCache).where(ActiveRunCache.run_id == run_id)
-    )
-    cache = cache_result.scalar_one_or_none()
+    cache = await find_active_run(org_id, run_id, db)
 
     project = cache.project if cache else "default"
     agent_name = cache.agent_name if cache else ""
@@ -356,8 +345,7 @@ async def _handle_audit_flush(raw: dict, org_id: str, db: AsyncSession) -> None:
     event_count = int(payload.get("event_count", len(raw_events)))
 
     # Upsert AuditRun
-    result = await db.execute(select(AuditRun).where(AuditRun.run_id == run_id))
-    run = result.scalar_one_or_none()
+    run = await find_run(org_id, run_id, db)
     if run is None:
         run = AuditRun(
             org_id=org_id,
@@ -370,15 +358,12 @@ async def _handle_audit_flush(raw: dict, org_id: str, db: AsyncSession) -> None:
         )
         db.add(run)
     else:
-        if run.org_id != org_id:
-            raise ValueError(f"run {run_id} belongs to another organization")
         # Write-once: a later flush may redeliver the log, never replace what the run must end at
         if run.final_root_hash and (run.final_root_hash, run.event_count) != (final_root_hash, event_count):
             raise ValueError(f"run {run_id} already has an audit log with a different root or event count")
         run.final_root_hash = final_root_hash
         run.event_count = event_count
-        run.agent_name = agent_name or run.agent_name
-        run.project = project or run.project
+        # project and agent_name stay as first recorded: a new project would escape a legal hold
     first_root = raw_events[0].get("prev_root", "") if raw_events else ""
     if chain_version(first_root) is not None:
         run.genesis_root = first_root
@@ -386,7 +371,7 @@ async def _handle_audit_flush(raw: dict, org_id: str, db: AsyncSession) -> None:
     # Insert AuditEvents (skip on conflict — idempotent delivery)
     for idx, ev in enumerate(raw_events):
         existing = await db.execute(
-            select(AuditEvent).where(AuditEvent.event_id == ev.get("event_id", ""))
+            select(AuditEvent).where(AuditEvent.org_id == org_id, AuditEvent.event_id == ev.get("event_id", ""))
         )
         if existing.scalar_one_or_none() is not None:
             continue
@@ -426,8 +411,7 @@ async def _verify_run_background(run_id: str, org_id: str) -> None:
         return
     try:
       async with SessionLocal() as db:
-            result = await db.execute(select(AuditRun).where(AuditRun.run_id == run_id, AuditRun.org_id == org_id))
-            run = result.scalar_one_or_none()
+            run = await find_run(org_id, run_id, db)
             if run is None:
                 return
 

@@ -37,14 +37,15 @@ agent-kit/
 │   │   ├── cli.py              # `agentkit-server`: create-org, list-orgs, create-key, list-keys, revoke-key
 │   │   ├── worker.py           # `python -m app.worker`: alerts + budgets + retention, 60s cadence
 │   │   ├── audit_chain.py      # server-side chain verify + append_event
+│   │   ├── runs.py             # find_run / find_active_run, always by org + run id
 │   │   ├── budgets.py          # periods, spend (incl. in-flight), trip/close
 │   │   ├── routers/            # ingest, otlp, metrics, audit, alerts, support, budgets, compliance (9 routers, 39 routes)
 │   │   ├── otlp/               # decode.py → normalize.py → assembler.py; pricing.py
 │   │   ├── alerting/           # evaluator.py, dispatch.py
 │   │   └── compliance/         # signing.py (Ed25519 + rotation), bundle.py, retention.py (holds, purge, receipts)
 │   ├── Dockerfile · docker-entrypoint.sh · docker-compose.yml · .env.example   # api + worker + postgres
-│   ├── migrations/versions/    # 001–007
-│   └── tests/                  # 14 test files + conftest + otlp_helpers
+│   ├── migrations/versions/    # 001–008
+│   └── tests/                  # 16 test files + conftest + otlp_helpers
 ├── tests/                      # 25 SDK test files + conftest + injection_fixtures.py (the only home of injection payloads) + fixtures/mcp_fixture_server.py
 ├── examples/                   # 15 runnable scripts + README
 ├── docs/                       # 5 cloud docs + superpowers/plans/ (13 implementation plans)
@@ -129,6 +130,7 @@ Cloud wire `EventType`: `run_start`, `turn_complete`, `run_complete`, `run_error
 | 005 | `audit_runs.chain_origin`, `active_run_cache.last_event_at` / `failure_message` |
 | 006 | `budgets` |
 | 007 | `organizations.audit_retention_days`, `signing_keys`, `legal_holds`, `deletion_receipts` |
+| 008 | Run and event ids unique per org; `api_keys.scope` (`ingest`, `admin`) |
 
 ## 🔧 Configuration
 

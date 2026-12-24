@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit_chain import CHAIN_VERSION, GENESIS_ROOTS, append_event, verify_run
@@ -23,6 +23,7 @@ from app.otlp.decode import RawSpan
 from app.otlp.normalize import GenAISpan, normalize
 from app.otlp.pricing import estimate_cost
 from app.routers.ingest import _process_event
+from app.runs import find_active_run, find_run
 
 IDLE_TIMEOUT = timedelta(minutes=5)
 
@@ -80,12 +81,10 @@ async def _apply_trace(
     normalized = [(span, normalize(span)) for span in spans]
     genai = [g for _, g in normalized if g is not None]
 
-    run = await _get_run(db, run_id)
-    if run is not None and run.org_id != org_id:
-        return
+    run = await find_run(org_id, run_id, db)
     if run is None and not genai:
         return
-    cache = await _get_cache(db, run_id) if run is not None else None
+    cache = await find_active_run(org_id, run_id, db) if run is not None else None
 
     late_events = False
     for span, g in normalized:
@@ -160,7 +159,7 @@ async def _start_run(
         org_id,
         db,
     )
-    return run, await _get_cache(db, run_id)
+    return run, await find_active_run(org_id, run_id, db)
 
 
 # ---------------------------------------------------------------------------
@@ -174,7 +173,7 @@ async def _apply_span(
     """Append the span's audit event; update metrics while the run is active. False if already applied."""
     event_type = _EVENT_TYPES[span.kind]
     event_id = _event_id(run.run_id, f"{span.raw.span_id}:{event_type}")
-    if await _event_exists(db, event_id):
+    if await _event_exists(run.org_id, event_id, db):
         return False
 
     cost = (
@@ -316,7 +315,7 @@ async def _finalize_idle_runs(
 ) -> None:
     rows = await db.execute(
         select(ActiveRunCache, AuditRun)
-        .join(AuditRun, AuditRun.run_id == ActiveRunCache.run_id)
+        .join(AuditRun, and_(AuditRun.org_id == ActiveRunCache.org_id, AuditRun.run_id == ActiveRunCache.run_id))
         .where(
             ActiveRunCache.org_id == org_id,
             AuditRun.chain_origin == "ingest",
@@ -334,18 +333,8 @@ async def _finalize_idle_runs(
 # ---------------------------------------------------------------------------
 
 
-async def _get_run(db: AsyncSession, run_id: str) -> AuditRun | None:
-    return (await db.execute(select(AuditRun).where(AuditRun.run_id == run_id))).scalar_one_or_none()
-
-
-async def _get_cache(db: AsyncSession, run_id: str) -> ActiveRunCache | None:
-    return (
-        await db.execute(select(ActiveRunCache).where(ActiveRunCache.run_id == run_id))
-    ).scalar_one_or_none()
-
-
-async def _event_exists(db: AsyncSession, event_id: str) -> bool:
-    found = await db.execute(select(AuditEvent.id).where(AuditEvent.event_id == event_id))
+async def _event_exists(org_id: str, event_id: str, db: AsyncSession) -> bool:
+    found = await db.execute(select(AuditEvent.id).where(AuditEvent.org_id == org_id, AuditEvent.event_id == event_id))
     return found.first() is not None
 
 

@@ -5,11 +5,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 
 ## [Unreleased]
 
-**Upgrading:** upgrade the server before the SDK. A server at 0.5.1 or earlier cannot verify v2 chains and marks them failed. No database migration is needed. `agent.audit` now holds only the latest run: export it after each run if you keep local logs of a reused `Agent`. Finish runs that a reused `Agent` suspended on 0.5.1 before upgrading; their checkpoint still holds earlier runs' events, so the server marks them failed.
+**Upgrading:** upgrade the server before the SDK. A server at 0.5.1 or earlier cannot verify v2 chains and marks them failed. Migration 008 keeps existing rows. The Docker image runs it on start; without Docker see [Upgrading](docs/self-hosting.md#upgrading). Back up first: once two organizations share an id, only the backup leads back to an older server. Existing API keys become ingest keys: create an admin key (`agentkit-server create-key <org-id> --scope admin`) to change the plan, audit retention or legal holds. `agent.audit` now holds only the latest run: export it after each run if you keep local logs of a reused `Agent`. Finish runs that a reused `Agent` suspended on 0.5.1 before upgrading; their checkpoint still holds earlier runs' events, so the server marks them failed.
 
 `before_llm` hooks now run before the cost check instead of after it. `turn_complete` reaches Cloud right after the model call instead of after its tools. Custom providers run one call at a time under a cost ceiling unless they define `max_call_cost(model, prompt_tokens, max_tokens)`.
 
+### Added
+- **Admin API keys.** `agentkit-server create-key --scope admin`; `list-keys` shows each key's scope.
+
 ### Fixed
+- **Organizations are kept apart on ingest.** Run and event ids were unique across the whole server and looked up without the organization. They now belong to one organization (migration 008): another organization's events cannot change a run, and two organizations can use the same ids or send the same trace. An alert rule can only notify its own organization's channels.
+- **An ordinary API key can no longer change the plan, audit retention or legal holds.** These answer `403` without an admin key. Reading them works with any key. A repeated audit flush can no longer move a run to another project, which took it out of a project's legal hold.
+- **Audit retention counts from the later of a run's completion and its arrival.** A sender could report an old completion time and have a run deleted early.
+- **Fewer server errors.** An `audit_flush` without a payload failed the request after its batch was saved, and a failed `last_used_at` update failed the request.
 - **The audit chain covers every field (format v2).** Leaf hashes left out `actor` (the tool name) and `event_id`, so changing them went unnoticed. v2 hashes every field. v1 chains still verify and can be continued, labelled weaker: `AuditChain.version`, `chain_version` in the API and `runs.jsonl`, and a note from `agent-kit verify`.
 - **Dropped events are noticed.** A chain with its last events removed, or an emptied one, verified. `AuditChain.verify()` now checks the chain's own root, and `verify(expected_root=...)`, `restore(events, expected_root)` and the new `AuditChain.from_jsonl(text, expected_root)` check a root hash you kept. Run checkpoints store the root. The server compares each run with the event count and root hash its flush claimed, which a later flush cannot replace, and the verify endpoint gives a `reason`. Runs without events no longer verify.
 - **A reused `Agent` keeps verifying.** Every run sent all earlier runs' events again, so agent-kit Cloud marked the second run as failed and fired an alert. Each run now has its own chain; `agent.audit` is the latest run's.
