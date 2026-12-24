@@ -93,7 +93,7 @@ Runs in scope: org's `audit_runs` with `started_at` (else `created_at`) in `[fro
 
 | File | Contents |
 |---|---|
-| `runs.jsonl` | One line per run: `run_id, project, agent_name, chain_origin, started_at, completed_at, event_count, final_root_hash, integrity` |
+| `runs.jsonl` | One line per run: `run_id, project, agent_name, chain_origin, chain_version, started_at, completed_at, event_count, final_root_hash, integrity` |
 | `events.jsonl` | One line per chain link, grouped by run in `seq` order: `run_id, seq, event_id, event_type, actor, payload_hash, prev_root, leaf_hash, timestamp` |
 | `verification.json` | `{"runs": [{"run_id", "verified", "broken_seq"}], "verified": n, "failed": n}` — chains re-verified at export time |
 | `deletions.jsonl` | Receipts with `deleted_at` in `[from, to)` and matching scope, each with `kid` and `signature` |

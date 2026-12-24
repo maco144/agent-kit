@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from agent_kit import Agent, AgentConfig, tool
@@ -332,3 +334,31 @@ async def test_long_run_id_rejected_when_reporting_to_cloud(mock_provider):
         [c async for c in reporting.stream("hi", run_id="x" * 37)]
     assert (await reporting.run("hi", run_id="x" * 36)).run_id == "x" * 36
     assert (await Agent(mock_provider).run("hi", run_id="x" * 37)).run_id == "x" * 37
+
+
+async def test_each_run_of_a_reused_agent_has_its_own_chain(cloud_capture, mock_provider_factory, monkeypatch):
+    async def record(event: Any) -> None:
+        cloud_capture.events.append(event)
+
+    monkeypatch.setattr(cloud_capture.reporter, "_enqueue", record)
+    agent = Agent(mock_provider_factory(["one", "two", "three"]), config=AgentConfig(cloud=cloud_capture.reporter))
+    run_ids, roots = [], []
+    for prompt in ("a", "b"):
+        result = await agent.run(prompt)
+        run_ids.append(result.run_id)
+        roots.append(result.audit_root_hash)
+    async for _ in agent.stream("c"):
+        pass
+    assert agent.last_result is not None and agent.audit is not None
+    run_ids.append(agent.last_result.run_id)
+    roots.append(agent.last_result.audit_root_hash)
+
+    event_ids: set[str] = set()
+    for run_id, root in zip(run_ids, roots, strict=True):
+        cloud_capture.assert_chain_intact(run_id)
+        payload = cloud_capture.flush_payload(run_id)
+        assert payload["final_root_hash"] == root
+        assert cloud_capture.audit_types(run_id) == ["agent_start", "llm_complete", "agent_complete"]
+        event_ids |= {e["event_id"] for e in payload["events"]}
+    assert len(event_ids) == 9
+    assert agent.audit.verify(expected_root=roots[-1])

@@ -156,9 +156,19 @@ class Agent:
             allowed_tools=self._config.allowed_tools,
         )
         self._tracer = self._config.tracer or AgentTracer()
-        self._audit: AuditChain | None = AuditChain() if self._config.audit_enabled else None
+        self._audit = self._new_audit()
+        self._audit_used = False  # True once a run owns self._audit
         self.last_result: AgentResult[Any] | None = None
         self._policies_checked = False
+
+    def _new_audit(self) -> AuditChain | None:
+        return AuditChain() if self._config.audit_enabled else None
+
+    def _start_audit(self) -> None:
+        """Give every run a chain of its own: agent-kit Cloud stores and verifies one chain per run."""
+        if self._audit_used:
+            self._audit = self._new_audit()
+        self._audit_used = True
 
     def add_tool(self, t: Tool) -> "Agent":
         """Register a tool and return self for fluent chaining."""
@@ -213,6 +223,7 @@ class Agent:
         """
         self._check_run_id(run_id)
         self._check_policies()
+        self._start_audit()
         self.last_result = await self._make_loop().run(prompt, output_type=output_type, run_id=run_id, **context)
         return self.last_result
 
@@ -233,6 +244,7 @@ class Agent:
         """
         self._check_run_id(run_id)
         self._check_policies()
+        self._start_audit()
         loop = self._make_loop()
         async for chunk in loop.stream(prompt, output_type=output_type, run_id=run_id, **context):
             yield chunk
@@ -265,6 +277,7 @@ class Agent:
         """
         checkpoint = await self._load_checkpoint(run_id)
         if checkpoint.status == "completed":
+            self._restore_audit(checkpoint)
             self.last_result = self._stored_result(checkpoint, output_type)
             return self.last_result
         self._restore(checkpoint, output_type)
@@ -277,6 +290,7 @@ class Agent:
         """Streaming resume(); ``agent.last_result`` is set when the iterator is exhausted."""
         checkpoint = await self._load_checkpoint(run_id)
         if checkpoint.status == "completed":
+            self._restore_audit(checkpoint)
             self.last_result = self._stored_result(checkpoint, output_type)
             return
         self._restore(checkpoint, output_type)
@@ -321,14 +335,18 @@ class Agent:
     @staticmethod
     def _restored_audit(checkpoint: RunCheckpoint) -> AuditChain:
         try:
-            return AuditChain.restore(checkpoint.audit_events)
+            return AuditChain.restore(checkpoint.audit_events, checkpoint.audit_root_hash)
         except AuditVerificationError as exc:
             raise CheckpointError(checkpoint.run_id, f"audit chain failed verification: {exc}") from exc
 
-    def _restore(self, checkpoint: RunCheckpoint, output_type: Any) -> None:
-        self._check_output_type(checkpoint, output_type)
+    def _restore_audit(self, checkpoint: RunCheckpoint) -> None:
         if self._audit is not None:
             self._audit = self._restored_audit(checkpoint)
+            self._audit_used = True
+
+    def _restore(self, checkpoint: RunCheckpoint, output_type: Any) -> None:
+        self._check_output_type(checkpoint, output_type)
+        self._restore_audit(checkpoint)
         self._memory.clear()
         self._memory.add_many(checkpoint.messages)
 
@@ -337,7 +355,7 @@ class Agent:
     ) -> tuple[AgentLoop, RunCheckpoint | None]:
         """A loop for one delegated run over fresh memory and audit, restored from its checkpoint if unfinished."""
         memory = InMemoryStore(window=self._config.memory_window)
-        audit = AuditChain() if self._config.audit_enabled else None
+        audit = self._new_audit()
         store: RunStore | None = overrides.get("run_store", self._config.run_store)
         checkpoint = await store.load(run_id) if store is not None else None
         if checkpoint is not None:
@@ -409,7 +427,7 @@ class Agent:
 
     @property
     def audit(self) -> AuditChain | None:
-        """Access the audit chain for this agent."""
+        """The audit chain of the latest run (each run starts a new one; resume() restores the run's)."""
         return self._audit
 
     @property
