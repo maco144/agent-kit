@@ -37,7 +37,10 @@ def _postgres_bin() -> Path | None:
 
 PG_BIN = _postgres_bin()
 # CI must run these tests, so a runner without Postgres fails there instead of skipping.
-pytestmark = pytest.mark.skipif(PG_BIN is None and not os.environ.get("CI"), reason="Postgres is not installed")
+pytestmark = pytest.mark.skipif(
+    (PG_BIN is None or os.geteuid() == 0) and not os.environ.get("CI"),
+    reason="Postgres is not installed, or refuses to run as root",
+)
 
 
 def _free_port() -> int:

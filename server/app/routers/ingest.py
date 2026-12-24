@@ -115,12 +115,12 @@ async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> None:
     # 1. Write to raw log (idempotent on event_id)
     event_id = raw.get("event_id", "")
     existing = await db.execute(
-        select(CloudEventLog).where(CloudEventLog.event_id == event_id)
+        select(CloudEventLog.org_id).where(CloudEventLog.event_id == event_id)
     )
-    already_logged = existing.scalar_one_or_none() is not None
-    if already_logged and event_id:
+    logged_by = existing.scalar_one_or_none()
+    if logged_by == org_id and event_id:
         return  # redelivered: it was counted when it was logged
-    if not already_logged:
+    if logged_by is None:
         db.add(CloudEventLog(
             event_id=event_id,
             org_id=org_id,

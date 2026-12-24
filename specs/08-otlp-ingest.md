@@ -142,8 +142,10 @@ SDK. Event timestamps are span end times.
 ## Failure handling
 
 - A span that fails normalization is counted as rejected; the rest of the request proceeds.
-- A request is one transaction. An integrity conflict on `(run_id, seq)` (two requests extending the
-  same run at once) rolls the request back and returns `503`, so the exporter retries the batch.
+- Each trace is one transaction, so a request never holds the metric rows of two runs (requests in
+  different orders would deadlock). An integrity conflict on `(run_id, seq)` (two requests extending the
+  same run at once) rolls that trace back and returns `503`; traces already applied stay, and the
+  exporter retries the batch.
 - Retries are idempotent: each span's audit event has a deterministic
   `event_id = uuid5(run_id, span_id + ":" + event_type)`, and a span whose event already exists is
   skipped entirely — no second turn, no double-counted tokens or cost.
