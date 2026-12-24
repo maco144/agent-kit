@@ -17,6 +17,7 @@ class PendingTurn(BaseModel):
     """A model turn whose tool calls are not all resolved yet."""
 
     turn: Turn
+    reported: bool = False  # turn_complete was sent; False in checkpoints from 0.5.1 and older
     results: dict[str, ToolResult] = Field(default_factory=dict)  # call_id → final (post-hook) result
     started: list[str] = Field(default_factory=list)  # call_ids whose tool execution began
     approvals: list[PendingApproval] = Field(default_factory=list)  # calls awaiting a decision

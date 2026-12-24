@@ -118,8 +118,8 @@ Runs in scope: org's `audit_runs` with `started_at` (else `created_at`) in `[fro
 
 - `effective_retention(org) -> (days, source)`: the org's `audit_retention_days` with
   `source="override"`, or `(None, "default")`, which purges nothing. The tier plays no part.
-- `purge_expired(db, now, batch_size=500) -> int`: for each org, runs whose `completed_at` (else
-  `created_at`) `< now - days`, excluding runs under an active hold (`run_id` match, or `project`
+- `purge_expired(db, now, batch_size=500) -> int`: for each org, runs whose `completed_at` and
+  `created_at` (when the server received them) are both `< now - days`, excluding runs under an active hold (`run_id` match, or `project`
   match). For each: create and sign a receipt, delete its `audit_events`, delete the run — in one
   transaction per batch. Called by the background worker each cycle, so automatic disposal requires
   `ENABLE_ALERT_WORKER=1` on exactly one server process (as for alerting).
@@ -131,10 +131,10 @@ Runs in scope: org's `audit_runs` with `started_at` (else `created_at`) in `[fro
 | `GET /.well-known/agentkit-signing-keys` | **No auth.** `{"keys": [{"kid", "alg": "Ed25519", "public_key", "created_at", "retired_at", "active"}]}` |
 | `GET /v1/compliance/export?from=&to=&project=&agent_name=` | `application/zip`, `Content-Disposition: attachment; filename="agentkit-evidence-<from>-<to>.zip"`. `400` if `from >= to` or over 10,000 runs |
 | `GET /v1/compliance/retention` | `{"tier", "audit_retention_days", "source", "configurable"}` |
-| `PUT /v1/compliance/retention` | `{"audit_retention_days": 1..2555 \| null}` on any tier; `400` out of range |
+| `PUT /v1/compliance/retention` | `{"audit_retention_days": 1..2555 \| null}` on any tier; admin key (`403` otherwise); `400` out of range |
 | `GET /v1/compliance/holds` | Active and released holds |
-| `POST /v1/compliance/holds` | `{"project" \| "run_id", "reason"}` — exactly one scope; `400` otherwise |
-| `POST /v1/compliance/holds/{id}/release` | Sets `released_at` |
+| `POST /v1/compliance/holds` | `{"project" \| "run_id", "reason"}` — exactly one scope; `400` otherwise. Admin key |
+| `POST /v1/compliance/holds/{id}/release` | Sets `released_at`. Admin key |
 | `GET /v1/compliance/deletions?from=&to=` | Receipts with signatures |
 
 ## SDK

@@ -10,6 +10,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     String,
@@ -66,6 +67,9 @@ class ApiKey(Base):
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     key_prefix: Mapped[str] = mapped_column(String(16), nullable=False)  # e.g. "akt_live_a3f9"
     key_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    scope: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="ingest", server_default="ingest"
+    )  # ingest | admin (may also change plan, retention and legal holds)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now, nullable=False)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
@@ -87,7 +91,7 @@ class AuditRun(Base):
     org_id: Mapped[str] = mapped_column(String(36), ForeignKey("organizations.id"), nullable=False)
     project: Mapped[str] = mapped_column(String(255), nullable=False)
     agent_name: Mapped[str] = mapped_column(String(255), nullable=False)
-    run_id: Mapped[str] = mapped_column(String(36), nullable=False, unique=True)
+    run_id: Mapped[str] = mapped_column(String(36), nullable=False)
     genesis_root: Mapped[str] = mapped_column(String(64), nullable=False, default="0" * 64)
     final_root_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     event_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -114,8 +118,8 @@ class AuditRun(Base):
     )
 
     __table_args__ = (
+        UniqueConstraint("org_id", "run_id", name="uq_audit_runs_org_run"),
         Index("ix_audit_runs_org_id", "org_id"),
-        Index("ix_audit_runs_org_run_id", "org_id", "run_id"),
     )
 
 
@@ -124,9 +128,9 @@ class AuditEvent(Base):
     __tablename__ = "audit_events"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    run_id: Mapped[str] = mapped_column(String(36), ForeignKey("audit_runs.run_id"), nullable=False)
-    org_id: Mapped[str] = mapped_column(String(36), nullable=False)  # denormalized
-    event_id: Mapped[str] = mapped_column(String(36), nullable=False, unique=True)
+    run_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    org_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    event_id: Mapped[str] = mapped_column(String(36), nullable=False)
     event_type: Mapped[str] = mapped_column(String(64), nullable=False)
     actor: Mapped[str] = mapped_column(String(255), nullable=False)
     payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -139,8 +143,11 @@ class AuditEvent(Base):
     run: Mapped[AuditRun] = relationship("AuditRun", back_populates="events")
 
     __table_args__ = (
-        UniqueConstraint("run_id", "seq", name="uq_audit_events_run_seq"),
-        Index("ix_audit_events_run_id", "run_id"),
+        ForeignKeyConstraint(
+            ["org_id", "run_id"], ["audit_runs.org_id", "audit_runs.run_id"], name="fk_audit_events_run"
+        ),
+        UniqueConstraint("org_id", "run_id", "seq", name="uq_audit_events_org_run_seq"),
+        UniqueConstraint("org_id", "event_id", name="uq_audit_events_org_event"),
         Index("ix_audit_events_org_event_type", "org_id", "event_type"),
         Index("ix_audit_events_leaf_hash", "leaf_hash"),
     )
@@ -159,8 +166,8 @@ class ActiveRunCache(Base):
     """
     __tablename__ = "active_run_cache"
 
+    org_id: Mapped[str] = mapped_column(String(36), primary_key=True)
     run_id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    org_id: Mapped[str] = mapped_column(String(36), nullable=False)
     project: Mapped[str] = mapped_column(String(255), nullable=False)
     agent_name: Mapped[str] = mapped_column(String(255), nullable=False)
     model: Mapped[str] = mapped_column(String(128), nullable=False, default="")
@@ -172,10 +179,6 @@ class ActiveRunCache(Base):
     cost_so_far_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     last_event_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     failure_message: Mapped[str | None] = mapped_column(String(500), nullable=True)
-
-    __table_args__ = (
-        Index("ix_active_run_cache_org", "org_id"),
-    )
 
 
 class AgentMetricSnapshot(Base):
@@ -387,7 +390,7 @@ class CloudEventLog(Base):
     __tablename__ = "cloud_event_log"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    event_id: Mapped[str] = mapped_column(String(36), nullable=False, unique=True)
+    event_id: Mapped[str] = mapped_column(String(36), nullable=False)
     org_id: Mapped[str] = mapped_column(String(36), nullable=False)
     run_id: Mapped[str] = mapped_column(String(36), nullable=False)
     agent_name: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -398,6 +401,7 @@ class CloudEventLog(Base):
     received_at: Mapped[datetime] = mapped_column(DateTime, default=_now, nullable=False)
 
     __table_args__ = (
+        UniqueConstraint("org_id", "event_id", name="uq_cloud_event_log_org_event"),
         Index("ix_cloud_event_log_org_run", "org_id", "run_id"),
         Index("ix_cloud_event_log_org_type", "org_id", "event_type"),
     )

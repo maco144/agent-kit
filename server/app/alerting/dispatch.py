@@ -45,7 +45,7 @@ async def dispatch_alert(
     payload = _build_payload(rule, firing, event)
 
     for ch_id in channel_ids:
-        result = await db.execute(select(AlertChannel).where(AlertChannel.id == ch_id))
+        result = await db.execute(select(AlertChannel).where(AlertChannel.id == ch_id, AlertChannel.org_id == rule.org_id))
         channel = result.scalar_one_or_none()
         if channel is None:
             continue

@@ -6,7 +6,8 @@ Agents as tools — delegation to a child run under the parent run's policy, bud
 
 Inside an agent loop every call is a fresh child run (see specs/16-agent-as-tool.md). The child keeps its own
 provider, tools, and hooks; the parent run supplies its hooks (run after the child's), approver, run store, and
-remaining cost cap. A suspended child suspends the parent with the child's approvals under prefixed call ids.
+cost cap, which parallel children share. A suspended child suspends the parent with the child's approvals under
+prefixed call ids.
 """
 
 from __future__ import annotations
@@ -17,7 +18,13 @@ import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
-from agent_kit.exceptions import BudgetExceededError, CheckpointError, RunConflictError, RunStoppedByHookError
+from agent_kit.exceptions import (
+    BudgetExceededError,
+    CheckpointError,
+    RunConflictError,
+    RunStoppedByHookError,
+    UnpricedModelError,
+)
 from agent_kit.hooks import Hooks
 from agent_kit.output import OutputSpec
 from agent_kit.tools.base import Tool
@@ -29,7 +36,9 @@ if TYPE_CHECKING:
     from agent_kit.cloud.budgets import BudgetGuard
     from agent_kit.cloud.reporter import CloudReporter
     from agent_kit.durable import RunStore
+    from agent_kit.durable.models import PendingTurn
     from agent_kit.hooks import Approver, Suspend
+    from agent_kit.spend import SpendLimit
 
 DELEGATION_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "https://github.com/maco144/agent-kit/delegation")
 
@@ -40,6 +49,27 @@ _TASK_SCHEMA = {"type": "object", "properties": {"task": {"type": "string"}}, "r
 def child_run_id(parent_run_id: str, call_id: str) -> str:
     """Deterministic, 36-character run id for the child run of one delegated tool call."""
     return str(uuid.uuid5(DELEGATION_NAMESPACE, f"{parent_run_id}/{call_id}"))
+
+
+async def checkpointed_spend(store: RunStore, run_id: str) -> float:
+    """What a stored run has spent, counting child runs it had not collected yet."""
+    checkpoint = await store.load(run_id)
+    if checkpoint is None:
+        return 0.0
+    spent = checkpoint.run_cost_usd
+    if checkpoint.pending is not None:
+        spent += sum((await uncollected_spend(store, run_id, checkpoint.pending)).values())
+    return spent
+
+
+async def uncollected_spend(store: RunStore, run_id: str, pending: PendingTurn) -> dict[str, float]:
+    """Per unresolved call of a stored run's pending turn: child spend its ``delegated_cost_usd`` misses."""
+    missing: dict[str, float] = {}
+    for tc in pending.turn.tool_calls:
+        if tc.call_id not in pending.results:
+            spent = await checkpointed_spend(store, child_run_id(run_id, tc.call_id))
+            missing[tc.call_id] = max(0.0, spent - pending.delegated_cost_usd.get(tc.call_id, 0.0))
+    return missing
 
 
 def stack_hooks(child: Hooks | None, parent: Hooks | None) -> Hooks | None:
@@ -70,7 +100,7 @@ class DelegationContext:
     approver: Approver | Suspend | None
     approval_timeout_s: float
     run_store: RunStore | None
-    remaining_cost_usd: float | None  # parent cap minus parent spend; None = uncapped
+    spend: SpendLimit | None  # the parent run's cost ceiling, shared by all its children
     budget_guard: BudgetGuard | None
     reporter: CloudReporter | None
     approvals: dict[str, bool]  # answers for this child, prefix stripped
@@ -123,8 +153,12 @@ class AgentTool(Tool):
         except (RunStoppedByHookError, RunConflictError, CheckpointError):
             raise
         except BudgetExceededError as exc:
-            if exc.scope != "run" or self._parent_bound(ctx):
+            if exc.scope != "run" or (ctx.spend is not None and any(s.exhausted for s in ctx.spend.chain())):
                 raise
+            return self._failed(ctx, t0, run_id, loop, exc)
+        except UnpricedModelError as exc:
+            if ctx.budget_guard is not None or (ctx.spend is not None and ctx.spend.capped):
+                raise  # as a tool error, the caller would keep delegating at an unknown cost
             return self._failed(ctx, t0, run_id, loop, exc)
         except Exception as exc:
             return self._failed(ctx, t0, run_id, loop, exc)
@@ -149,13 +183,12 @@ class AgentTool(Tool):
 
     def _overrides(self, ctx: DelegationContext) -> dict[str, Any]:
         config = self.agent.config
-        caps = [c for c in (config.max_run_cost_usd, ctx.remaining_cost_usd) if c is not None]
         overrides: dict[str, Any] = {
             "hooks": stack_hooks(config.hooks, ctx.hooks),
             "approver": ctx.approver,
             "approval_timeout_s": ctx.approval_timeout_s,
             "run_store": ctx.run_store,
-            "max_run_cost_usd": min(caps) if caps else None,
+            "parent_spend": ctx.spend,
             "delegation_depth": ctx.depth,
             "max_delegation_depth": ctx.max_depth,
             "parent_run_id": ctx.parent_run_id,
@@ -166,10 +199,6 @@ class AgentTool(Tool):
         if config.cloud is None:
             overrides["reporter"] = ctx.reporter
         return overrides
-
-    def _parent_bound(self, ctx: DelegationContext) -> bool:
-        own = self.agent.config.max_run_cost_usd
-        return ctx.remaining_cost_usd is not None and (own is None or ctx.remaining_cost_usd <= own)
 
     def _output(self, result: AgentResult[Any]) -> Any:
         if self.output_type is None:

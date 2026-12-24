@@ -71,6 +71,8 @@ async def _purge_org(org: Organization, db: AsyncSession, now: datetime, batch_s
         select(AuditRun)
         .where(
             AuditRun.org_id == org.id,
+            # completed_at is what the sender claims; a run is also kept that long after it was received
+            AuditRun.created_at < now - timedelta(days=days),
             func.coalesce(AuditRun.completed_at, AuditRun.created_at) < now - timedelta(days=days),
         )
         .order_by(AuditRun.created_at)
@@ -100,6 +102,6 @@ async def _purge_org(org: Organization, db: AsyncSession, now: datetime, batch_s
         )
         receipt.kid, receipt.signature = await signing.sign(db, signing.canonical_bytes(receipt_fields(receipt)))
         db.add(receipt)
-        await db.execute(delete(AuditEvent).where(AuditEvent.run_id == run.run_id))
+        await db.execute(delete(AuditEvent).where(AuditEvent.org_id == org.id, AuditEvent.run_id == run.run_id))
         await db.delete(run)
     return len(runs)

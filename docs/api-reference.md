@@ -16,6 +16,8 @@ Authorization: Bearer akt_live_your_key_here
 
 Missing or invalid keys return `401 Unauthorized`.
 
+Keys are **ingest** keys unless created with `agentkit-server create-key <org-id> --scope admin`. Changing the plan, audit retention or legal holds needs an **admin** key; an ingest key gets `403`. Give agents ingest keys only.
+
 ---
 
 ## Ingest
@@ -607,7 +609,7 @@ Sets `state = "acked"`. The alert remains visible until resolved.
 
 Spend ceilings that stop agents. A budget covers matching agents (`project` and `agent_name`, `*` = any) over a UTC calendar period — `daily` (resets 00:00), `weekly` (Monday 00:00), or `monthly` (the 1st). Spend is the period's completed-run cost plus the cost so far of runs still in flight, so a runaway run counts before it finishes.
 
-A budget **trips** when spend reaches `limit_usd` and stays tripped until the period resets or the limit is raised above current spend. SDKs with `AgentConfig(enforce_budgets=True)` (and the Claude / OpenAI adapters with enforcement enabled) refuse the next model call while a budget covering them is tripped. Budgets are re-evaluated after every ingest batch, on reads and edits, and every 60 seconds by the alert worker.
+A budget **trips** when spend reaches `limit_usd` and stays tripped until the period resets or the limit is raised above current spend. SDKs with `AgentConfig(enforce_budgets=True)` (and the Claude / OpenAI adapters with enforcement enabled) refuse the next model call while a budget covering them is tripped; [how far spend can pass the limit](cloud-quickstart.md#stop-runaway-spend) is stated in the quickstart. Budgets are re-evaluated after every ingest batch, on reads and edits, and every 60 seconds by the alert worker.
 
 ### Budget object
 
@@ -700,7 +702,7 @@ A signed evidence bundle (`application/zip`) of audit runs started in `[from, to
 
 `400` if `from >= to` or the scope holds more than 10,000 runs (narrow the range). Verify with `agent-kit verify` (`pip install agent-kit-ai[compliance]`).
 
-### GET /v1/compliance/retention · PUT /v1/compliance/retention
+### GET /v1/compliance/retention · PUT /v1/compliance/retention (admin key)
 
 ```json
 {"tier": "free", "audit_retention_days": null, "source": "default", "configurable": true}
@@ -709,13 +711,17 @@ A signed evidence bundle (`application/zip`) of audit runs started in `[from, to
 `null` means no limit: audit data is kept until the org sets one. This is the default on every tier.
 `PUT {"audit_retention_days": 1..2555}` sets a limit (`source` becomes `override`), and `null` removes it. Out of range returns `400`.
 
-**Setting a limit deletes data.** Within about a minute the worker starts to delete every run older than the limit, except runs under a legal hold. Only a signed receipt remains. Retention applies to audit runs and events only; purging requires the worker (`python -m app.worker`, or `ENABLE_ALERT_WORKER=1` on the API in local development).
+`PUT` returns `403` without an [admin key](#authentication).
+
+**Setting a limit deletes data.** Within about a minute the worker starts to delete every run older than the limit, except runs under a legal hold. Age counts from when a run completed or was received, whichever is later. Only a signed receipt remains. Retention applies to audit runs and events only; purging requires the worker (`python -m app.worker`, or `ENABLE_ALERT_WORKER=1` on the API in local development).
 
 ### Legal holds
 
 - `GET /v1/compliance/holds` — `{"holds": [{"id", "project", "run_id", "reason", "created_at", "released_at"}]}`
 - `POST /v1/compliance/holds` — `{"project": "claims", "reason": "case #4471"}` or `{"run_id": "…", "reason": "…"}`; exactly one scope (`400` otherwise, `404` for an unknown run)
 - `POST /v1/compliance/holds/{id}/release`
+
+Both `POST` routes need an [admin key](#authentication) (`403` otherwise).
 
 Active holds block retention purges of matching runs.
 
@@ -823,7 +829,7 @@ Rich operational snapshot for support sidebar widgets. Aggregates fleet state ac
 
 ### PATCH /v1/support/tier
 
-Update the org's support tier and optional plan metadata.
+Update the org's support tier and optional plan metadata. Needs an [admin key](#authentication) (`403` otherwise).
 
 ```json
 {

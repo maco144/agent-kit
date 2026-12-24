@@ -37,6 +37,11 @@ class ToolRegistry:
             raise ToolNotAllowedError(name)
         return self._tools[name]
 
+    def source_name(self, name: str) -> str | None:
+        """The tool's name before it was rewritten for the model, if it was."""
+        t = self._tools.get(name)
+        return t.source_name if t is not None else None
+
     def all(self) -> list[Tool]:
         """Every registered tool, allowed or not."""
         return list(self._tools.values())

@@ -6,6 +6,7 @@ import asyncio
 import random
 from typing import Any, Callable
 
+from agent_kit.exceptions import ResponseTruncatedError
 from agent_kit.types import BackoffConfig, RetryPolicyConfig
 
 
@@ -20,12 +21,23 @@ def _compute_delay(backoff: BackoffConfig, attempt: int) -> float:
     return delay
 
 
+def max_duration_s(policy: RetryPolicyConfig, attempt_s: float) -> float:
+    """The longest with_retry can take when one attempt takes at most ``attempt_s``."""
+    waits = sum(
+        min(policy.backoff.initial_delay_s * policy.backoff.multiplier**n, policy.backoff.max_delay_s) * 1.5
+        for n in range(policy.max_attempts - 1)
+    )
+    return policy.max_attempts * attempt_s + waits
+
+
 def _is_retryable(exc: Exception, retryable_on: list[str]) -> bool:
     """
     Check if an exception is in the retryable set.
 
     We match by class name or qualified name to avoid hard import dependencies.
     """
+    if isinstance(exc, ResponseTruncatedError):
+        return False  # the same request would be cut off, and billed, again
     exc_type = type(exc)
     type_name = exc_type.__name__
     qualified_name = f"{exc_type.__module__}.{exc_type.__name__}"

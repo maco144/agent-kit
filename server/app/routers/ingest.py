@@ -9,6 +9,7 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit_chain import chain_version, verify_run
@@ -24,6 +25,7 @@ from app.models import (
     CloudEventLog,
     Organization,
 )
+from app.runs import find_active_run, find_run
 from app.schemas import IngestResponse
 
 router = APIRouter(prefix="/v1/events", tags=["ingest"])
@@ -69,25 +71,26 @@ async def ingest_events(
         return IngestResponse(accepted=0, message="no events")
 
     accepted = 0
+    audit_run_ids: set[str] = set()
     for raw in raw_events:
         try:
             # A savepoint per event: a failed flush rolls back only that event, not the whole batch
             async with db.begin_nested():
                 await _process_event(raw, org.id, db)
             accepted += 1
+            if raw.get("event_type") == "audit_flush":
+                audit_run_ids.add(raw.get("run_id", ""))
         except Exception:
             logger.warning("Skipped malformed %s event %s", raw.get("event_type"), raw.get("event_id"), exc_info=True)
             continue
+        if raw.get("event_type") in ("run_complete", "run_error"):
+            # Release the metric row now: batches finishing the same agents in another order would deadlock
+            await db.commit()
 
     await db.commit()
     await evaluate_after_ingest(org.id, db)
 
     # Trigger async verification for any audit runs received in this batch
-    audit_run_ids = {
-        e["payload"].get("run_id") or e.get("run_id")
-        for e in raw_events
-        if e.get("event_type") == "audit_flush"
-    }
     for run_id in audit_run_ids:
         if run_id:
             # Fire-and-forget background verification
@@ -111,9 +114,13 @@ async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> None:
     # 1. Write to raw log (idempotent on event_id)
     event_id = raw.get("event_id", "")
     existing = await db.execute(
-        select(CloudEventLog).where(CloudEventLog.event_id == event_id)
+        select(CloudEventLog).where(CloudEventLog.org_id == org_id, CloudEventLog.event_id == event_id)
     )
-    if existing.scalar_one_or_none() is None:
+    if existing.scalar_one_or_none() is not None:
+        # A repeat must not count twice; a repeated audit_flush may still fill in missing audit events
+        if event_id and event_type != "audit_flush":
+            return
+    else:
         db.add(CloudEventLog(
             event_id=event_id,
             org_id=org_id,
@@ -155,8 +162,7 @@ async def _handle_run_start(raw: dict, org_id: str, db: AsyncSession) -> None:
     )
 
     # Create a placeholder AuditRun if audit_flush hasn't arrived yet.
-    existing_run = await db.execute(select(AuditRun).where(AuditRun.run_id == run_id))
-    if existing_run.scalar_one_or_none() is None:
+    if await find_run(org_id, run_id, db) is None:
         db.add(AuditRun(
             org_id=org_id,
             project=project,
@@ -169,10 +175,7 @@ async def _handle_run_start(raw: dict, org_id: str, db: AsyncSession) -> None:
         ))
 
     # Populate ActiveRunCache for fleet dashboard
-    existing_cache = await db.execute(
-        select(ActiveRunCache).where(ActiveRunCache.run_id == run_id)
-    )
-    if existing_cache.scalar_one_or_none() is None:
+    if await find_active_run(org_id, run_id, db) is None:
         db.add(ActiveRunCache(
             run_id=run_id,
             org_id=org_id,
@@ -206,8 +209,7 @@ async def _handle_run_complete(
     raw: dict, org_id: str, occurred_at: datetime, db: AsyncSession
 ) -> None:
     run_id = raw.get("run_id", "")
-    result = await db.execute(select(AuditRun).where(AuditRun.run_id == run_id))
-    run = result.scalar_one_or_none()
+    run = await find_run(org_id, run_id, db)
     if run and run.completed_at is None:
         run.completed_at = occurred_at
 
@@ -219,10 +221,7 @@ async def _handle_run_complete(
 async def _handle_turn_complete(raw: dict, org_id: str, db: AsyncSession) -> None:
     run_id = raw.get("run_id", "")
     payload = raw.get("payload", {})
-    result = await db.execute(
-        select(ActiveRunCache).where(ActiveRunCache.run_id == run_id)
-    )
-    cache = result.scalar_one_or_none()
+    cache = await find_active_run(org_id, run_id, db)
     if cache is not None:
         cache.turns_so_far += 1
         cache.input_tokens += int(payload.get("input_tokens") or 0)
@@ -296,10 +295,7 @@ async def _upsert_metric_snapshot(
 ) -> None:
     """Aggregate run metrics into the minute bucket and clean up ActiveRunCache."""
     # Read accumulated data from ActiveRunCache
-    cache_result = await db.execute(
-        select(ActiveRunCache).where(ActiveRunCache.run_id == run_id)
-    )
-    cache = cache_result.scalar_one_or_none()
+    cache = await find_active_run(org_id, run_id, db)
 
     project = cache.project if cache else "default"
     agent_name = cache.agent_name if cache else ""
@@ -313,44 +309,24 @@ async def _upsert_metric_snapshot(
     # Bucket = current minute
     bucket = occurred_at.replace(second=0, microsecond=0)
 
-    # Upsert AgentMetricSnapshot
-    snap_result = await db.execute(
-        select(AgentMetricSnapshot).where(
-            AgentMetricSnapshot.org_id == org_id,
-            AgentMetricSnapshot.project == project,
-            AgentMetricSnapshot.agent_name == agent_name,
-            AgentMetricSnapshot.model == model,
-            AgentMetricSnapshot.bucket == bucket,
-        )
-    )
-    snap = snap_result.scalar_one_or_none()
-    if snap is None:
-        db.add(AgentMetricSnapshot(
-            org_id=org_id,
-            project=project,
-            agent_name=agent_name,
-            model=model,
-            bucket=bucket,
-            runs_total=1,
-            runs_success=1 if success else 0,
-            runs_error=0 if success else 1,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            cost_usd=cost_usd,
-            total_turns=total_turns,
-            total_duration_ms=duration_ms,
-        ))
-    else:
-        snap.runs_total += 1
-        if success:
-            snap.runs_success += 1
-        else:
-            snap.runs_error += 1
-        snap.input_tokens += input_tokens
-        snap.output_tokens += output_tokens
-        snap.cost_usd += cost_usd
-        snap.total_turns += total_turns
-        snap.total_duration_ms += duration_ms
+    # One atomic statement: concurrent requests add to the same row without losing runs
+    key = {"org_id": org_id, "project": project, "agent_name": agent_name, "model": model, "bucket": bucket}
+    added = {
+        "runs_total": 1,
+        "runs_success": int(success),
+        "runs_error": int(not success),
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cost_usd": cost_usd,
+        "total_turns": total_turns,
+        "total_duration_ms": duration_ms,
+    }
+    insert = postgresql.insert if db.get_bind().dialect.name == "postgresql" else sqlite.insert
+    stmt = insert(AgentMetricSnapshot).values(**key, **added)
+    await db.execute(stmt.on_conflict_do_update(
+        index_elements=list(key),
+        set_={name: getattr(AgentMetricSnapshot, name) + stmt.excluded[name] for name in added},
+    ))
 
     # Remove from active cache
     if cache is not None:
@@ -369,8 +345,7 @@ async def _handle_audit_flush(raw: dict, org_id: str, db: AsyncSession) -> None:
     event_count = int(payload.get("event_count", len(raw_events)))
 
     # Upsert AuditRun
-    result = await db.execute(select(AuditRun).where(AuditRun.run_id == run_id))
-    run = result.scalar_one_or_none()
+    run = await find_run(org_id, run_id, db)
     if run is None:
         run = AuditRun(
             org_id=org_id,
@@ -383,15 +358,12 @@ async def _handle_audit_flush(raw: dict, org_id: str, db: AsyncSession) -> None:
         )
         db.add(run)
     else:
-        if run.org_id != org_id:
-            raise ValueError(f"run {run_id} belongs to another organization")
         # Write-once: a later flush may redeliver the log, never replace what the run must end at
         if run.final_root_hash and (run.final_root_hash, run.event_count) != (final_root_hash, event_count):
             raise ValueError(f"run {run_id} already has an audit log with a different root or event count")
         run.final_root_hash = final_root_hash
         run.event_count = event_count
-        run.agent_name = agent_name or run.agent_name
-        run.project = project or run.project
+        # project and agent_name stay as first recorded: a new project would escape a legal hold
     first_root = raw_events[0].get("prev_root", "") if raw_events else ""
     if chain_version(first_root) is not None:
         run.genesis_root = first_root
@@ -399,7 +371,7 @@ async def _handle_audit_flush(raw: dict, org_id: str, db: AsyncSession) -> None:
     # Insert AuditEvents (skip on conflict — idempotent delivery)
     for idx, ev in enumerate(raw_events):
         existing = await db.execute(
-            select(AuditEvent).where(AuditEvent.event_id == ev.get("event_id", ""))
+            select(AuditEvent).where(AuditEvent.org_id == org_id, AuditEvent.event_id == ev.get("event_id", ""))
         )
         if existing.scalar_one_or_none() is not None:
             continue
@@ -439,8 +411,7 @@ async def _verify_run_background(run_id: str, org_id: str) -> None:
         return
     try:
       async with SessionLocal() as db:
-            result = await db.execute(select(AuditRun).where(AuditRun.run_id == run_id, AuditRun.org_id == org_id))
-            run = result.scalar_one_or_none()
+            run = await find_run(org_id, run_id, db)
             if run is None:
                 return
 
