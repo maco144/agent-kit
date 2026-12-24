@@ -51,6 +51,7 @@ class ToolCallContext:
     arguments: dict[str, Any]
     call_id: str
     context: dict[str, Any]          # kwargs passed to Agent.run()/stream()
+    source_name: str | None = field(default=None, kw_only=True)  # MCP: `<server>__<tool>` before rewriting
 
 
 @dataclass(frozen=True)

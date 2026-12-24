@@ -237,7 +237,7 @@ def warn_unknown_policy_names(hooks: Hooks | None, tools: Sequence[Tool]) -> Non
         if unknown:
             logger.warning(
                 "%s names tool(s) this agent does not have: %s — it will never match them. "
-                "Check the spelling; MCP tools are named '<server>__<tool>'.",
+                "Check the spelling; MCP tools are named '<server>__<tool>', and allow_only needs the exact tool.schema.name.",
                 helper,
                 ", ".join(repr(n) for n in unknown),
             )

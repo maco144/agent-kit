@@ -74,6 +74,8 @@ class Tool:
     ``<server>__<tool>``). Only restrictions match it; allowlists use ``schema.name``.
     """
 
+    source_name: str | None = None  # default for subclasses that skip Tool.__init__
+
     def __init__(self, fn: Callable[..., Any], schema: ToolSchema, source_name: str | None = None) -> None:
         self._fn = fn
         self.schema = schema
