@@ -169,7 +169,8 @@ Then install `requirements-dev.txt`, run the server checks in [CONTRIBUTING](../
 three files together. After a build, the image should match the file:
 
 ```bash
-docker run --rm --entrypoint pip agentkit-server freeze   # requirements.txt plus agentkit-cloud-server
+docker compose build
+docker compose run --rm --no-deps --entrypoint pip api freeze   # requirements.txt plus agentkit-cloud-server
 ```
 
 ### Put it behind TLS

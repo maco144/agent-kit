@@ -9,7 +9,7 @@ WORKDIR /app
 # Build the app's own wheel apart, so the build backend stays out of the image.
 FROM base AS build
 COPY requirements-build.txt ./
-RUN pip install --require-hashes -r requirements-build.txt
+RUN pip install --require-hashes --only-binary :all: -r requirements-build.txt
 COPY pyproject.toml LICENSE ./
 COPY app ./app
 RUN pip wheel --no-deps --no-build-isolation --wheel-dir /wheels .
@@ -17,9 +17,10 @@ RUN pip wheel --no-deps --no-build-isolation --wheel-dir /wheels .
 FROM base
 RUN useradd --create-home --uid 10001 app
 
-# Versions come only from requirements.txt; ./lock.sh rewrites it.
+# Versions come only from requirements.txt; ./lock.sh rewrites it. Wheels only: building a
+# source package would fetch unpinned build tools.
 COPY requirements.txt ./
-RUN pip install --require-hashes -r requirements.txt
+RUN pip install --require-hashes --only-binary :all: -r requirements.txt
 
 COPY alembic.ini LICENSE ./
 COPY app ./app
