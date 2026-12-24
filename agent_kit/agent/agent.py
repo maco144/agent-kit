@@ -277,6 +277,7 @@ class Agent:
         """
         checkpoint = await self._load_checkpoint(run_id)
         if checkpoint.status == "completed":
+            self._restore_audit(checkpoint)
             self.last_result = self._stored_result(checkpoint, output_type)
             return self.last_result
         self._restore(checkpoint, output_type)
@@ -289,6 +290,7 @@ class Agent:
         """Streaming resume(); ``agent.last_result`` is set when the iterator is exhausted."""
         checkpoint = await self._load_checkpoint(run_id)
         if checkpoint.status == "completed":
+            self._restore_audit(checkpoint)
             self.last_result = self._stored_result(checkpoint, output_type)
             return
         self._restore(checkpoint, output_type)
@@ -337,11 +339,14 @@ class Agent:
         except AuditVerificationError as exc:
             raise CheckpointError(checkpoint.run_id, f"audit chain failed verification: {exc}") from exc
 
-    def _restore(self, checkpoint: RunCheckpoint, output_type: Any) -> None:
-        self._check_output_type(checkpoint, output_type)
+    def _restore_audit(self, checkpoint: RunCheckpoint) -> None:
         if self._audit is not None:
             self._audit = self._restored_audit(checkpoint)
             self._audit_used = True
+
+    def _restore(self, checkpoint: RunCheckpoint, output_type: Any) -> None:
+        self._check_output_type(checkpoint, output_type)
+        self._restore_audit(checkpoint)
         self._memory.clear()
         self._memory.add_many(checkpoint.messages)
 

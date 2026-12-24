@@ -13,7 +13,8 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import delete, select
 
 from app.main import app
-from app.models import AlertRule, AuditEvent, AuditRun, CloudEventLog
+from app.models import AlertRule, AuditEvent, AuditRun, CloudEventLog, Organization
+from app.routers.ingest import _process_event
 from tests.conftest import _TestSession
 
 
@@ -431,3 +432,41 @@ async def test_events_deleted_after_ingest_fail(client, db, flush):
     await db.execute(delete(AuditEvent).where(AuditEvent.run_id == run_id, AuditEvent.seq == 2))
     await db.commit()
     assert (await client.get(f"/v1/audit/runs/{run_id}/verify")).json()["verified"] is False
+
+
+async def test_a_later_flush_cannot_lower_the_claim(client, flush):
+    chain = build_audit_chain(5)
+    short = make_audit_flush_event(str(uuid.uuid4()), chain)
+    short["payload"]["events"] = chain[:2]
+    assert (await flush(short))[0] == "failed"
+
+    cover_up = make_audit_flush_event(short["run_id"], chain[:2])  # self-consistent, but claims only 2 events
+    resp = await client.post("/v1/events", content=ndjson_body([cover_up]), headers={"Content-Encoding": "gzip"})
+    assert resp.json()["accepted"] == 0
+    assert (await client.get(f"/v1/audit/runs/{short['run_id']}/verify")).json()["verified"] is False
+
+    complete = make_audit_flush_event(short["run_id"], chain)
+    assert (await flush(complete))[0] == "verified"
+
+
+async def test_another_org_cannot_touch_a_run(client, db, flush):
+    run_id = str(uuid.uuid4())
+    chain = build_audit_chain(3)
+    await flush(make_audit_flush_event(run_id, chain))
+    other = Organization(name="Other Org")
+    db.add(other)
+    await db.commit()
+
+    for payload in ([], chain):
+        with pytest.raises(ValueError, match="another organization"):
+            await _process_event(make_audit_flush_event(run_id, payload), other.id, db)
+    await db.rollback()
+    assert (await client.get(f"/v1/audit/runs/{run_id}/verify")).json()["verified"] is True
+
+
+async def test_a_run_without_an_audit_log_is_pending_and_says_so(client):
+    run_id = str(uuid.uuid4())
+    await client.post("/v1/events", content=ndjson_body([make_run_start_event(run_id)]), headers={"Content-Encoding": "gzip"})
+    assert (await client.get(f"/v1/audit/runs/{run_id}")).json()["integrity"] == "pending"
+    check = (await client.get(f"/v1/audit/runs/{run_id}/verify")).json()
+    assert (check["verified"], check["reason"], check["broken_at_seq"]) == (False, "no audit log has arrived for this run", None)

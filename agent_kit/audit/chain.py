@@ -129,6 +129,8 @@ class AuditChain:
     @classmethod
     def from_jsonl(cls, data: str, expected_root: str) -> AuditChain:
         """Load an export_jsonl() (or server) export and verify it against the run's known root hash."""
+        if not expected_root:
+            raise AuditVerificationError("expected_root is required: without it, missing events go unnoticed")
         try:
             events = [AuditEventRecord.model_validate_json(line) for line in data.splitlines() if line.strip()]
         except ValidationError as exc:

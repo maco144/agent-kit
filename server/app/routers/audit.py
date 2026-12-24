@@ -138,7 +138,7 @@ async def verify_run(
         run_id=run_id,
         verified=False,
         reason=check.reason or "",
-        broken_at_seq=check.broken_seq or 0,
+        broken_at_seq=check.broken_seq,
         broken_at_event_id=next(
             (e.event_id for e in events if e.seq == check.broken_seq), ""
         ),

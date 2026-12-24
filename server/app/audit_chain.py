@@ -66,6 +66,8 @@ def verify_chain(run: AuditRun, events: list[AuditEvent]) -> ChainCheck:
     version = chain_version(root)
     if version is None:
         return ChainCheck(False, "unknown chain format")
+    if not run.final_root_hash:
+        return ChainCheck(False, "no audit log has arrived for this run")
     if not events:
         return ChainCheck(False, "the run has no audit events")
     for seq, event in enumerate(sorted(events, key=lambda e: e.seq)):
@@ -80,7 +82,8 @@ def verify_chain(run: AuditRun, events: list[AuditEvent]) -> ChainCheck:
             return ChainCheck(False, "the event does not match its hash", seq, expected, event.leaf_hash)
         root = event.leaf_hash
     if len(events) != run.event_count:
-        return ChainCheck(False, f"the run recorded {run.event_count} events, found {len(events)}", len(events))
+        reason = f"the run recorded {run.event_count} events, found {len(events)}"
+        return ChainCheck(False, reason, min(len(events), run.event_count))
     if root != run.final_root_hash:
         return ChainCheck(False, "the chain does not end at the run's final root", None, run.final_root_hash, root)
     return ChainCheck(True)

@@ -86,7 +86,7 @@ class VerifyFailure(BaseModel):
     run_id: str
     verified: bool = False
     reason: str
-    broken_at_seq: int
+    broken_at_seq: int | None  # None when no single event is to blame
     broken_at_event_id: str
     expected_leaf_hash: str
     stored_leaf_hash: str

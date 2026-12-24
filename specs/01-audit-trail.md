@@ -49,7 +49,7 @@ AuditRun
   project         text, not null
   agent_name      text, not null
   run_id          uuid, not null, unique  -- from CloudReporter.on_run_start
-  genesis_root    text(64)               -- "0"*64 constant, sanity check
+  genesis_root    text(64)               -- names the chain format, see §4.2
   final_root_hash text(64)               -- hash of last event in chain
   event_count     int, not null
   started_at      timestamptz
@@ -119,7 +119,7 @@ Mark run integrity = "verified"
 The genesis root (the first event's `prev_root`) names the format: `sha256("agentkit-audit-chain/2")` for v2,
 64 zeros for v1 (SDK <= 0.5.1). v1 leaves out `actor` and `event_id`, so v1 runs verify with `chain_version: 1`.
 
-A `"failed"` integrity status is immutable — it cannot be reset. The record is preserved for forensic purposes.
+The root hash and event count a run was first flushed with are write-once: a later flush with other values is rejected. Only redelivery of the complete log can turn `"failed"` into `"verified"`; the alert stays open.
 
 ---
 
@@ -219,6 +219,7 @@ Re-run server-side chain verification on demand and return the result. Does not 
 {
   "run_id": "uuid",
   "verified": false,
+  "reason": "the event does not match its hash",
   "broken_at_seq": 7,
   "broken_at_event_id": "uuid",
   "expected_leaf_hash": "abc...",

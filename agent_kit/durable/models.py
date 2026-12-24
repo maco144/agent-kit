@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 from agent_kit.types import AuditEventRecord, Message, PendingApproval, ToolResult, Turn
 
 RunStatus = Literal["running", "suspended", "completed", "failed"]
-CHECKPOINT_SCHEMA_VERSION = 1
+CHECKPOINT_SCHEMA_VERSION = 2  # 2: v2 audit chains, audit_root_hash
 
 
 class PendingTurn(BaseModel):

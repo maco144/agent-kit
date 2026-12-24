@@ -383,6 +383,11 @@ async def _handle_audit_flush(raw: dict, org_id: str, db: AsyncSession) -> None:
         )
         db.add(run)
     else:
+        if run.org_id != org_id:
+            raise ValueError(f"run {run_id} belongs to another organization")
+        # Write-once: a later flush may redeliver the log, never replace what the run must end at
+        if run.final_root_hash and (run.final_root_hash, run.event_count) != (final_root_hash, event_count):
+            raise ValueError(f"run {run_id} already has an audit log with a different root or event count")
         run.final_root_hash = final_root_hash
         run.event_count = event_count
         run.agent_name = agent_name or run.agent_name
@@ -434,7 +439,7 @@ async def _verify_run_background(run_id: str, org_id: str) -> None:
         return
     try:
       async with SessionLocal() as db:
-            result = await db.execute(select(AuditRun).where(AuditRun.run_id == run_id))
+            result = await db.execute(select(AuditRun).where(AuditRun.run_id == run_id, AuditRun.org_id == org_id))
             run = result.scalar_one_or_none()
             if run is None:
                 return

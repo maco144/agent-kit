@@ -68,7 +68,7 @@ A stream that closes before the provider finishes the message raises `ProviderEr
    curl -H "Authorization: Bearer $AGENTKIT_API_KEY" \
      $AGENTKIT_BASE_URL/v1/audit/runs/{run_id}/verify
    ```
-   The response includes `reason` and `broken_at_seq` — the sequence number of the first invalid or missing event.
+   The response includes `reason` and `broken_at_seq` — the sequence number of the first invalid or missing event, or `null` when no single event is to blame.
 
 2. **Compare with the local audit chain:**
    ```python

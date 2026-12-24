@@ -299,3 +299,11 @@ async def test_resume_rejects_a_checkpoint_with_a_shortened_audit_log(db):
 
     with pytest.raises(CheckpointError, match="audit chain failed verification"):
         await agent(db, Scripted(final("x"))).resume("t1", approvals={"refund-0": True})
+
+
+async def test_resuming_a_completed_run_restores_its_audit_log(db):
+    done = await agent(db, Scripted(final("done")), approvals=False).run("hi", run_id="t1")
+    again = agent(db, Scripted(), approvals=False)
+    assert (await again.resume("t1")).output == "done"
+    assert again.audit is not None and len(again.audit) == 3
+    assert again.audit.verify(done.audit_root_hash)

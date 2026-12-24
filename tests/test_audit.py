@@ -178,3 +178,9 @@ def test_v2_leaf_hash_matches_the_server():
     leaf = compute_leaf_hash(2, GENESIS_ROOTS[2], "e-1", "tool_call", "suche_größe", "a" * 64,
                              datetime(2026, 12, 24, 10, 0, 0, 500))
     assert leaf == "758611b3a499e33dc2846a3e7f1bf46c1dccebaabf4fa7a436883df3919400af"
+
+
+@pytest.mark.parametrize("root", [None, ""])
+def test_from_jsonl_needs_a_root(root):
+    with pytest.raises(AuditVerificationError, match="expected_root is required"):
+        AuditChain.from_jsonl(three_events().export_jsonl(), root)
