@@ -74,6 +74,7 @@ async def test_purging_one_orgs_run_keeps_the_others(db, org_and_key, other_clie
     org, _ = org_and_key
     other = (await db.execute(select(Organization).where(Organization.name == "Other Org")
                               .order_by(Organization.created_at.desc()).limit(1))).scalar_one()
+    org.audit_retention_days = other.audit_retention_days = 7
     mine, theirs = audit_run(org.id, completed_days_ago=400), audit_run(other.id, completed_days_ago=1)
     theirs[0].run_id = mine[0].run_id
     for event in theirs[1]:

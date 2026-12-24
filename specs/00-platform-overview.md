@@ -159,11 +159,7 @@ The `AgentLoop` calls the reporter at these lifecycle points:
 
 ## 7. Data Retention
 
-| Tier | Default | Configurable |
-|------|---------|-------------|
-| Free | 7 days | No |
-| Pro | 90 days | No |
-| Enterprise | 1 year | Yes (up to 7 years for compliance) |
+Audit data is kept until the org sets a limit (1 to 2555 days), on every tier.
 
 Audit chain records are retained separately from metrics and can have independent retention periods (relevant for compliance requirements like SOC 2, HIPAA).
 

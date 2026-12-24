@@ -705,16 +705,15 @@ A signed evidence bundle (`application/zip`) of audit runs started in `[from, to
 ### GET /v1/compliance/retention · PUT /v1/compliance/retention (admin key)
 
 ```json
-{"tier": "enterprise", "audit_retention_days": 2555, "source": "override", "configurable": true}
+{"tier": "free", "audit_retention_days": null, "source": "default", "configurable": true}
 ```
 
-| Tier | Audit retention |
-|---|---|
-| Free | 7 days |
-| Pro | 90 days |
-| Enterprise | 365 days by default; `PUT {"audit_retention_days": 1..2555}` (or `null` to reset) |
+`null` means no limit: audit data is kept until the org sets one. This is the default on every tier.
+`PUT {"audit_retention_days": 1..2555}` sets a limit (`source` becomes `override`), and `null` removes it. Out of range returns `400`.
 
-`PUT` returns `403` without an [admin key](#authentication) or below enterprise, and `400` out of range. Retention counts from when a run completed or was received, whichever is later. It applies to audit runs and events only; purging requires the worker (`python -m app.worker`, or `ENABLE_ALERT_WORKER=1` on the API in local development).
+`PUT` returns `403` without an [admin key](#authentication).
+
+**Setting a limit deletes data.** Within about a minute the worker starts to delete every run older than the limit, except runs under a legal hold. Age counts from when a run completed or was received, whichever is later. Only a signed receipt remains. Retention applies to audit runs and events only; purging requires the worker (`python -m app.worker`, or `ENABLE_ALERT_WORKER=1` on the API in local development).
 
 ### Legal holds
 

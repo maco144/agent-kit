@@ -1,6 +1,6 @@
 # Self-Hosting the agent-kit Cloud Backend
 
-The `server/` directory contains the FastAPI backend that backs agent-kit Cloud. Run it yourself for air-gapped environments, compliance requirements, or cost control.
+The `server/` directory contains the FastAPI backend that backs agent-kit Cloud. Run it yourself for air-gapped environments, compliance requirements, or cost control. The backend has its own license, the [Rising Sun License v1.0](../server/LICENSE); the library is Apache-2.0.
 
 ## What runs
 
@@ -276,6 +276,32 @@ curl http://localhost:8000/healthz
 ```
 
 Use this as your load balancer health check endpoint. It does not touch the database.
+
+---
+
+## How long data is kept
+
+The server deletes no audit data unless you set a limit, whatever the org's tier. To delete runs older than, say, 90 days:
+
+```bash
+curl -X PUT -H "Authorization: Bearer $AGENTKIT_ADMIN_KEY" -H "Content-Type: application/json" \
+  $AGENTKIT_BASE_URL/v1/compliance/retention -d '{"audit_retention_days": 90}'
+```
+
+The limit is per org, from 1 to 2555 days. The worker starts within about a minute, deletes up to 500 runs per org
+per minute, and deleted runs come back only from a backup. It covers audit runs and their chain events only: metrics
+and the raw event log (`cloud_event_log`) are kept. `{"audit_retention_days": null}` removes the limit; `GET` on the same path shows the current one.
+Changing it needs an admin key (`agentkit-server create-key <org-id> --scope admin`). To protect a project or run from a limit, use a [legal hold](api-reference.md#legal-holds).
+
+**Upgrading from 0.5.1 or earlier:** that server deleted audit data after 7 days on the free tier, 90 on pro and
+365 on enterprise. This stops with the upgrade. If you relied on it, set the limit yourself.
+Those servers ignored a stored limit unless the org was on enterprise; now it applies on every tier. Before you upgrade,
+check for limits you no longer want, and set those to `NULL`:
+
+```bash
+docker compose exec db psql -U agentkit -d agentkit -c \
+  "SELECT id, name, tier, audit_retention_days FROM organizations WHERE audit_retention_days IS NOT NULL"
+```
 
 ---
 

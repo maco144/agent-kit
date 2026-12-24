@@ -411,8 +411,8 @@ class BudgetList(BaseModel):
 
 class RetentionOut(BaseModel):
     tier: str
-    audit_retention_days: int
-    source: str
+    audit_retention_days: int | None  # None = kept until a limit is set
+    source: str  # override | default
     configurable: bool
 
 

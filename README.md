@@ -51,7 +51,7 @@ policy above also applies inside the `research` sub-agent.
 
 - **Tamper-evident audit chain** — a hash-linked record of every model call, tool call, and policy decision; verified locally and re-verified server-side. A parent run's chain commits to each sub-agent's chain.
 - **Signed evidence bundles** — Ed25519-signed exports anyone can verify offline with `agent-kit verify`, no trust in the vendor required.
-- **Retention, legal holds, and deletion receipts** — tier-based retention, holds that block purges, and a signed receipt for every purged run.
+- **Retention, legal holds, and deletion receipts** — audit data is kept until you set a limit, with holds that block purges, and a signed receipt for every purged run.
 
 ### Control cost and failure
 
@@ -846,4 +846,12 @@ Runnable versions: [`examples/claude_agent_sdk_monitored.py`](examples/claude_ag
 
 ## License
 
-[Rising Sun License v1.0](LICENSE). Free for personal use. Commercial deployments connect to the Nous network.
+Two parts, two licenses:
+
+| Part | License |
+|---|---|
+| The library: the `agent-kit-ai` package and everything else outside `server/` | [Apache-2.0](LICENSE) |
+| The agent-kit Cloud backend in `server/` | [Rising Sun License v1.0](server/LICENSE) |
+
+The library is Apache-2.0 from the first release after 0.5.1. Releases up to and including 0.5.1 stay under the
+license they shipped with. Copyright 2026 Alex Macaluso.

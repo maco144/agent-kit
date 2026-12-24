@@ -1,7 +1,7 @@
 """
-Audit retention: tier policy, enterprise override, legal holds, and purge with signed receipts.
+Audit retention: per-org limit, legal holds, and purge with signed receipts.
 
-Only audit runs and their events are purged; metrics retention is separate. Every
+Nothing is deleted unless the org has set a limit. Only audit runs and their events are purged; metrics retention is separate. Every
 deleted run leaves a DeletionReceipt signed with the active signing key, written in
 the same transaction as the deletion.
 """
@@ -20,7 +20,6 @@ from app.models import AuditEvent, AuditRun, DeletionReceipt, LegalHold, Organiz
 
 logger = logging.getLogger("agentkit.cloud.compliance")
 
-TIER_RETENTION_DAYS = {"free": 7, "pro": 90, "enterprise": 365}
 MAX_RETENTION_DAYS = 2555  # 7 years
 RECEIPT_FIELDS = (
     "run_id", "org_id", "project", "agent_name", "final_root_hash", "event_count",
@@ -28,10 +27,11 @@ RECEIPT_FIELDS = (
 )
 
 
-def effective_retention(org: Organization) -> tuple[int, str]:
-    if org.tier == "enterprise" and org.audit_retention_days:
+def effective_retention(org: Organization) -> tuple[int | None, str]:
+    """The org's limit in days and where it comes from; None keeps audit data until a limit is set."""
+    if org.audit_retention_days:
         return org.audit_retention_days, "override"
-    return TIER_RETENTION_DAYS.get(org.tier, TIER_RETENTION_DAYS["free"]), "tier"
+    return None, "default"
 
 
 def receipt_fields(receipt: DeletionReceipt) -> dict[str, Any]:
@@ -59,6 +59,8 @@ async def purge_expired(db: AsyncSession, now: datetime | None = None, batch_siz
 
 async def _purge_org(org: Organization, db: AsyncSession, now: datetime, batch_size: int) -> int:
     days, _ = effective_retention(org)
+    if days is None:
+        return 0
     holds = (
         await db.execute(select(LegalHold).where(LegalHold.org_id == org.id, LegalHold.released_at.is_(None)))
     ).scalars().all()

@@ -6,7 +6,7 @@ Status: **implemented** · Written 2026-09-14 · Roadmap item: 3.3 (`specs/06-ha
 
 Regulated buyers can hand an auditor a file that proves what their agents did and that nobody
 altered the record: a signed evidence bundle of audit chains for a period, verifiable offline with
-agent-kit's published public keys. Audit data is kept for a defined retention period, protected by
+agent-kit's published public keys. Audit data is kept until the org sets a retention limit, protected by
 legal holds, and disposed of with signed deletion receipts.
 
 Positioning: evidence that **supports** record-keeping obligations (EU AI Act Article 12 logging,
@@ -24,7 +24,7 @@ purged by the worker with a receipt that verifies; a legal hold prevents that pu
    keys out-of-band (keys URL or pinned file) — a bundle never supplies its own key.
 2. **Sign bytes, not JSON.** The signature covers the exact `manifest.json` bytes in the bundle, and
    the manifest pins every other file by SHA-256. No canonicalisation ambiguity.
-3. **Retention = tier policy + enterprise override + legal holds + receipts.** Receipts outlive the
+3. **Retention = per-org limit (none by default) + legal holds + receipts.** Receipts outlive the
    data so disposal is itself auditable.
 4. **Audit data only.** Retention covers audit runs and events. Metrics retention is separate and
    unchanged (platform spec §7). Payloads are never on the server, so bundles contain hashes.
@@ -68,7 +68,7 @@ deletion_receipts
   kid             VARCHAR(64) NOT NULL
   signature       VARCHAR(128) NOT NULL -- base64 Ed25519 over the receipt's canonical bytes
 
-organizations.audit_retention_days  INTEGER NULL   -- enterprise override; NULL = tier default
+organizations.audit_retention_days  INTEGER NULL   -- NULL = no automatic deletion
 ```
 
 ### Signing — `app/compliance/signing.py`
@@ -116,8 +116,8 @@ Runs in scope: org's `audit_runs` with `started_at` (else `created_at`) in `[fro
 
 ### Retention — `app/compliance/retention.py`
 
-- `effective_retention(org) -> (days, source)`: `free` 7 · `pro` 90 · `enterprise` 365; enterprise
-  `audit_retention_days` override → `source="override"`.
+- `effective_retention(org) -> (days, source)`: the org's `audit_retention_days` with
+  `source="override"`, or `(None, "default")`, which purges nothing. The tier plays no part.
 - `purge_expired(db, now, batch_size=500) -> int`: for each org, runs whose `completed_at` and
   `created_at` (when the server received them) are both `< now - days`, excluding runs under an active hold (`run_id` match, or `project`
   match). For each: create and sign a receipt, delete its `audit_events`, delete the run — in one
@@ -131,7 +131,7 @@ Runs in scope: org's `audit_runs` with `started_at` (else `created_at`) in `[fro
 | `GET /.well-known/agentkit-signing-keys` | **No auth.** `{"keys": [{"kid", "alg": "Ed25519", "public_key", "created_at", "retired_at", "active"}]}` |
 | `GET /v1/compliance/export?from=&to=&project=&agent_name=` | `application/zip`, `Content-Disposition: attachment; filename="agentkit-evidence-<from>-<to>.zip"`. `400` if `from >= to` or over 10,000 runs |
 | `GET /v1/compliance/retention` | `{"tier", "audit_retention_days", "source", "configurable"}` |
-| `PUT /v1/compliance/retention` | `{"audit_retention_days": 1..2555 \| null}`; admin key and enterprise only (`403` otherwise); `400` out of range |
+| `PUT /v1/compliance/retention` | `{"audit_retention_days": 1..2555 \| null}` on any tier; admin key (`403` otherwise); `400` out of range |
 | `GET /v1/compliance/holds` | Active and released holds |
 | `POST /v1/compliance/holds` | `{"project" \| "run_id", "reason"}` — exactly one scope; `400` otherwise. Admin key |
 | `POST /v1/compliance/holds/{id}/release` | Sets `released_at`. Admin key |
@@ -190,7 +190,7 @@ command exits `2` with an install hint.
 - **Server** `tests/test_compliance.py`: env vs generated key selection and rotation (bundles signed by
   a retired key still verify); keys endpoint without auth; bundle files, manifest hashes, scope
   filters, `400` on inverted range and over-cap; verification.json reflects a tampered stored chain;
-  retention per tier, enterprise `PUT` validation, `403` for non-enterprise; holds validation and
+  no purge without a limit, `PUT` validation; holds validation and
   release; purge deletes expired unheld runs, keeps held ones (project and run holds), writes receipts
   whose signatures verify; deletions endpoint.
 - **SDK** `tests/test_compliance.py`: build a bundle in-test with a throwaway key; `verify_bundle`

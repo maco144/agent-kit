@@ -152,7 +152,7 @@ The bundle holds every audit chain link for the period, a re-verification report
 
 ```bash
 # These need an admin key: agentkit-server create-key <org-id> --scope admin
-# Enterprise: keep audit data for 7 years
+# Audit data is kept until you set a limit. This deletes runs older than 7 years:
 curl -X PUT -H "Authorization: Bearer $AGENTKIT_ADMIN_KEY" -H "Content-Type: application/json" \
   $AGENTKIT_BASE_URL/v1/compliance/retention -d '{"audit_retention_days": 2555}'
 

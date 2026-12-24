@@ -5,12 +5,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 
 ## [Unreleased]
 
-**Upgrading:** upgrade the server before the SDK. A server at 0.5.1 or earlier cannot verify v2 chains and marks them failed. Migration 008 keeps existing rows. The Docker image runs it on start; without Docker see [Upgrading](docs/self-hosting.md#upgrading). Back up first: once two organizations share an id, only the backup leads back to an older server. Existing API keys become ingest keys: create an admin key (`agentkit-server create-key <org-id> --scope admin`) to change the plan, audit retention or legal holds. `agent.audit` now holds only the latest run: export it after each run if you keep local logs of a reused `Agent`. Finish runs that a reused `Agent` suspended on 0.5.1 before upgrading; their checkpoint still holds earlier runs' events, so the server marks them failed.
+**Upgrading:** upgrade the server before the SDK. A server at 0.5.1 or earlier cannot verify v2 chains and marks them failed. Migration 008 keeps existing rows. The Docker image runs it on start; without Docker see [Upgrading](docs/self-hosting.md#upgrading). Back up first: once two organizations share an id, only the backup leads back to an older server. Existing API keys become ingest keys: create an admin key (`agentkit-server create-key <org-id> --scope admin`) to change the plan, audit retention or legal holds. The upgraded server no longer deletes audit data by tier: if you relied on that, set a limit with `PUT /v1/compliance/retention`. A limit stored while an org was on enterprise now applies whatever its tier. `agent.audit` now holds only the latest run: export it after each run if you keep local logs of a reused `Agent`. Finish runs that a reused `Agent` suspended on 0.5.1 before upgrading; their checkpoint still holds earlier runs' events, so the server marks them failed.
 
 `before_llm` hooks now run before the cost check instead of after it. `turn_complete` reaches Cloud right after the model call instead of after its tools. Custom providers run one call at a time under a cost ceiling unless they define `max_call_cost(model, prompt_tokens, max_tokens)`.
 
 ### Added
 - **Admin API keys.** `agentkit-server create-key --scope admin`; `list-keys` shows each key's scope.
+
+### Changed
+- **The library is now Apache-2.0.** This covers the `agent-kit-ai` package and everything else outside `server/`. The old license required commercial users to keep a Nous integration that the code does not contain. `server/` stays under the Rising Sun License v1.0, now in `server/LICENSE`. Releases up to 0.5.1 keep the license they shipped with.
+- **Server: audit data is kept until you set a limit.** The worker deleted runs after 7, 90 or 365 days depending on the tier, so a self-hosted org, free by default, lost its audit trail after a week, and the guide did not say so. Now nothing is deleted unless the org sets `audit_retention_days`, which every tier can do with an admin key. Without a limit the API and the bundle manifest report `null` with `source: "default"`.
 
 ### Fixed
 - **Organizations are kept apart on ingest.** Run and event ids were unique across the whole server and looked up without the organization. They now belong to one organization (migration 008): another organization's events cannot change a run, and two organizations can use the same ids or send the same trace. An alert rule can only notify its own organization's channels.
