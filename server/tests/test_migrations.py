@@ -1,0 +1,88 @@
+"""Migration 008 keeps existing rows. MIGRATION_TEST_DATABASE_URL runs it on an empty PostgreSQL database."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.pool import NullPool
+
+SERVER = Path(__file__).parent.parent
+NOW = "2026-12-01 00:00:00"
+RUN = ("INSERT INTO audit_runs (id, org_id, project, agent_name, run_id, genesis_root, final_root_hash, event_count,"
+       " integrity, created_at) VALUES ('{0}', '{1}', 'p', 'a', '{2}', 'g', '{3}', 2, 'verified', '" + NOW + "')")
+EVENT = ("INSERT INTO audit_events (id, run_id, org_id, event_id, event_type, actor, payload_hash, prev_root, leaf_hash,"
+         " seq, timestamp, verified) VALUES ('{0}', '{1}', '{2}', '{0}', 't', 'a', 'h', 'p', 'leaf-{0}', {3}, '" + NOW + "', true)")
+LOG = ("INSERT INTO cloud_event_log (id, event_id, org_id, run_id, agent_name, project, event_type, payload, occurred_at,"
+       " received_at) VALUES ('{0}', '{1}', '{2}', 'r1', 'a', 'p', 't', '{{}}', '" + NOW + "', '" + NOW + "')")
+ACTIVE = "INSERT INTO active_run_cache (run_id, org_id, project, agent_name, started_at) VALUES ('r1', '{0}', 'p', 'a', '" + NOW + "')"
+TABLES = ("organizations", "api_keys", "audit_runs", "audit_events", "cloud_event_log", "active_run_cache")
+
+
+async def test_org_scoping_keeps_existing_rows(tmp_path):
+    url = os.environ.get("MIGRATION_TEST_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'm.db'}")
+
+    def alembic(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([sys.executable, "-m", "alembic", *args], cwd=SERVER, capture_output=True, text=True,
+                              env={**os.environ, "DATABASE_URL": url})
+
+    engine = create_async_engine(url, poolclass=NullPool)  # no statement cached across a schema change
+
+    async def run(*statements: str) -> None:
+        async with engine.begin() as conn:
+            for statement in statements:
+                await conn.execute(text(statement))
+
+    async def dump() -> dict[str, set]:
+        async with engine.connect() as conn:
+            return {t: {tuple(sorted((k, str(v)) for k, v in row.items() if k != "scope"))
+                        for row in (await conn.execute(text(f"SELECT * FROM {t}"))).mappings()} for t in TABLES}
+
+    old = alembic("upgrade", "007")
+    assert old.returncode == 0, old.stderr
+    await run(
+        *(f"INSERT INTO organizations (id, name, created_at) VALUES ('{o}', '{o}', '{NOW}')" for o in ("A", "B")),
+        f"INSERT INTO api_keys (id, org_id, name, key_prefix, key_hash, created_at) VALUES ('k', 'A', 'k', 'p', 'h', '{NOW}')",
+        RUN.format("1", "A", "r1", "leaf-e1"), EVENT.format("e0", "r1", "A", 0), EVENT.format("e1", "r1", "A", 1),
+        EVENT.format("e2", "r1", "B", 2),  # stored under A's run by a server that did not check
+        RUN.format("2", "A", "r2", "leaf-f1"), EVENT.format("f0", "r2", "B", 0), EVENT.format("f1", "r2", "B", 1),  # all B's
+        RUN.format("3", "A", "r3", "leaf-g0"), EVENT.format("g0", "r3", "A", 0),
+        LOG.format("1", "e0", "A"), ACTIVE.format("A"),
+    )
+    before = await dump()
+
+    new = alembic("upgrade", "head")
+    assert new.returncode == 0, new.stderr
+    after = await dump()
+    for table in set(TABLES) - {"audit_runs"}:
+        assert before[table] <= after[table], table
+    async with engine.connect() as conn:
+        assert (await conn.execute(text("SELECT scope FROM api_keys"))).scalar_one() == "ingest"
+        runs = (await conn.execute(text(
+            "SELECT run_id, org_id, final_root_hash, event_count, integrity FROM audit_runs ORDER BY run_id, org_id"))).all()
+    assert runs == [
+        ("r1", "A", "leaf-e1", 2, "pending"), ("r1", "B", "", 1, "pending"),
+        ("r2", "A", "", 0, "pending"), ("r2", "B", "leaf-f1", 2, "pending"),
+        ("r3", "A", "leaf-g0", 2, "verified"),  # untouched
+    ]
+
+    # Another org may reuse an id; the same org may not
+    await run(LOG.format("2", "e0", "B"), ACTIVE.format("B"), EVENT.format("x0", "r1", "B", 0))
+    for duplicate in (RUN.format("9", "A", "r1", "f"), LOG.format("9", "e0", "A"), ACTIVE.format("A"), EVENT.format("9", "r1", "A", 1)):
+        with pytest.raises(IntegrityError):
+            await run(duplicate)
+
+    shared = await dump()
+    assert alembic("downgrade", "007").returncode != 0  # shared ids cannot go back
+    assert await dump() == shared
+    await run("DELETE FROM audit_events WHERE org_id = 'B'",
+              *(f"DELETE FROM {t} WHERE org_id = 'B'" for t in ("audit_runs", "cloud_event_log", "active_run_cache")))
+    back = alembic("downgrade", "007")
+    assert back.returncode == 0, back.stderr
+    await engine.dispose()

@@ -10,6 +10,7 @@ agent-kit/
 │   ├── __init__.py             # Agent, AgentConfig, SUSPEND, Compaction, ClearToolResults, Tool, tool, AgentResult, Message, Turn, ToolResult
 │   ├── types.py                # All shared Pydantic models — import graph root, NO internal imports
 │   ├── exceptions.py           # AgentKitError hierarchy (see ⚠️ below)
+│   ├── spend.py                # SpendLimit, Admission, admit(): cost ceilings that hold across parallel calls
 │   ├── hooks.py                # Hooks, Decision, contexts, ApprovalRequest, SUSPEND, require_approval/deny_tools/allow_only
 │   ├── output.py               # OutputSpec — strict provider schemas + parsing for typed results
 │   ├── compliance.py           # verify_bundle, load_public_keys (offline evidence verification)
@@ -36,14 +37,15 @@ agent-kit/
 │   │   ├── cli.py              # `agentkit-server`: create-org, list-orgs, create-key, list-keys, revoke-key
 │   │   ├── worker.py           # `python -m app.worker`: alerts + budgets + retention, 60s cadence
 │   │   ├── audit_chain.py      # server-side chain verify + append_event
+│   │   ├── runs.py             # find_run / find_active_run, always by org + run id
 │   │   ├── budgets.py          # periods, spend (incl. in-flight), trip/close
 │   │   ├── routers/            # ingest, otlp, metrics, audit, alerts, support, budgets, compliance (9 routers, 39 routes)
 │   │   ├── otlp/               # decode.py → normalize.py → assembler.py; pricing.py
 │   │   ├── alerting/           # evaluator.py, dispatch.py
 │   │   └── compliance/         # signing.py (Ed25519 + rotation), bundle.py, retention.py (holds, purge, receipts)
 │   ├── Dockerfile · docker-entrypoint.sh · docker-compose.yml · .env.example   # api + worker + postgres
-│   ├── migrations/versions/    # 001–007
-│   └── tests/                  # 14 test files + conftest + otlp_helpers
+│   ├── migrations/versions/    # 001–008
+│   └── tests/                  # 16 test files + conftest + otlp_helpers
 ├── tests/                      # 25 SDK test files + conftest + injection_fixtures.py (the only home of injection payloads) + fixtures/mcp_fixture_server.py
 ├── examples/                   # 15 runnable scripts + README
 ├── docs/                       # 5 cloud docs + superpowers/plans/ (13 implementation plans)
@@ -87,7 +89,7 @@ agent-kit/
 | Audit chain | `audit/chain.py` | `result.audit_root_hash`, `AuditChain.verify()` | 01 | `safe_agent.py` |
 | Cloud reporting | `cloud/reporter.py` | `AgentConfig(cloud=CloudReporter(...))` | 01–04 | `cloud_monitored.py` |
 | Harness adapters | `integrations/` | `ClaudeAgentObserver`, `AgentKitTraceProcessor` | 07 | `*_monitored.py` |
-| Cost circuit breaker | `cloud/budgets.py` | `max_run_cost_usd`, `enforce_budgets` | 09 | — |
+| Cost circuit breaker | `spend.py`, `cloud/budgets.py` | `max_run_cost_usd`, `enforce_budgets` | 09 | — |
 | Evidence verify | `compliance.py`, `cli.py` | `agent-kit verify bundle.zip` | 10 | — |
 | Hooks + approvals | `hooks.py`, `agent/loop.py` | `Hooks(before_tool, after_tool, before_llm)` | 11 | `approval_gate.py` |
 | MCP client | `tools/mcp.py` | `async with MCPToolset(stdio(...), http(...))` | 12 | `mcp_tools.py` |
@@ -128,6 +130,7 @@ Cloud wire `EventType`: `run_start`, `turn_complete`, `run_complete`, `run_error
 | 005 | `audit_runs.chain_origin`, `active_run_cache.last_event_at` / `failure_message` |
 | 006 | `budgets` |
 | 007 | `organizations.audit_retention_days`, `signing_keys`, `legal_holds`, `deletion_receipts` |
+| 008 | Run and event ids unique per org; `api_keys.scope` (`ingest`, `admin`) |
 
 ## 🔧 Configuration
 

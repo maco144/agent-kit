@@ -41,7 +41,6 @@ async def export_traces(
 
     try:
         await assemble(batch.spans, org.id, db)
-        await db.commit()
     except IntegrityError:
         # Another request extended the same run concurrently; exporters retry 5xx.
         await db.rollback()

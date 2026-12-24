@@ -157,6 +157,15 @@ async def test_purge_deletes_expired_unheld_runs_with_verifiable_receipts(db, or
     verify_sig(key.public_key, receipt.signature, signing.canonical_bytes(receipt_fields(receipt)))
 
 
+async def test_a_claimed_old_completion_does_not_expire_a_new_run(db, org_and_key):
+    run = audit_run(org_and_key[0].id, completed_days_ago=2000, created_days_ago=1)
+    await add_runs(db, run)
+
+    await purge_expired(db)
+
+    assert (await db.execute(select(AuditRun).where(AuditRun.run_id == run[0].run_id))).scalar_one_or_none() is not None
+
+
 async def test_enterprise_override_extends_retention(db, org_and_key):
     org, _ = org_and_key
     org.tier = "enterprise"
@@ -169,41 +178,41 @@ async def test_enterprise_override_extends_retention(db, org_and_key):
     assert (await db.execute(select(AuditRun).where(AuditRun.run_id == old[0].run_id))).scalar_one_or_none() is not None
 
 
-async def test_retention_api(client, db, org_and_key):
+async def test_retention_api(admin_client, db, org_and_key):
     org, _ = org_and_key
-    assert (await client.get("/v1/compliance/retention")).json() == {
+    assert (await admin_client.get("/v1/compliance/retention")).json() == {
         "tier": "free", "audit_retention_days": 7, "source": "tier", "configurable": False,
     }
-    assert (await client.put("/v1/compliance/retention", json={"audit_retention_days": 30})).status_code == 403
+    assert (await admin_client.put("/v1/compliance/retention", json={"audit_retention_days": 30})).status_code == 403
 
     org.tier = "enterprise"
     await db.commit()
-    assert (await client.put("/v1/compliance/retention", json={"audit_retention_days": 0})).status_code == 400
-    assert (await client.put("/v1/compliance/retention", json={"audit_retention_days": 2556})).status_code == 400
-    ok = await client.put("/v1/compliance/retention", json={"audit_retention_days": 2555})
+    assert (await admin_client.put("/v1/compliance/retention", json={"audit_retention_days": 0})).status_code == 400
+    assert (await admin_client.put("/v1/compliance/retention", json={"audit_retention_days": 2556})).status_code == 400
+    ok = await admin_client.put("/v1/compliance/retention", json={"audit_retention_days": 2555})
     assert ok.json() == {"tier": "enterprise", "audit_retention_days": 2555, "source": "override", "configurable": True}
-    reset = await client.put("/v1/compliance/retention", json={"audit_retention_days": None})
+    reset = await admin_client.put("/v1/compliance/retention", json={"audit_retention_days": None})
     assert reset.json()["audit_retention_days"] == 365
 
 
-async def test_holds_api(client, db, org_and_key):
+async def test_holds_api(admin_client, db, org_and_key):
     org, _ = org_and_key
     run, events = audit_run(org.id)
     await add_runs(db, (run, events))
 
-    assert (await client.post("/v1/compliance/holds", json={"reason": "no scope"})).status_code == 400
-    assert (await client.post("/v1/compliance/holds", json={"project": "a", "run_id": run.run_id, "reason": "both"})).status_code == 400
-    assert (await client.post("/v1/compliance/holds", json={"run_id": str(uuid.uuid4()), "reason": "unknown"})).status_code == 404
+    assert (await admin_client.post("/v1/compliance/holds", json={"reason": "no scope"})).status_code == 400
+    assert (await admin_client.post("/v1/compliance/holds", json={"project": "a", "run_id": run.run_id, "reason": "both"})).status_code == 400
+    assert (await admin_client.post("/v1/compliance/holds", json={"run_id": str(uuid.uuid4()), "reason": "unknown"})).status_code == 404
 
-    project_hold = (await client.post("/v1/compliance/holds", json={"project": "claims", "reason": "case #4471"})).json()
-    run_hold = (await client.post("/v1/compliance/holds", json={"run_id": run.run_id, "reason": "incident"})).json()
+    project_hold = (await admin_client.post("/v1/compliance/holds", json={"project": "claims", "reason": "case #4471"})).json()
+    run_hold = (await admin_client.post("/v1/compliance/holds", json={"run_id": run.run_id, "reason": "incident"})).json()
     assert project_hold["released_at"] is None
 
-    released = (await client.post(f"/v1/compliance/holds/{run_hold['id']}/release")).json()
+    released = (await admin_client.post(f"/v1/compliance/holds/{run_hold['id']}/release")).json()
     assert released["released_at"] is not None
-    holds = (await client.get("/v1/compliance/holds")).json()["holds"]
+    holds = (await admin_client.get("/v1/compliance/holds")).json()["holds"]
     assert {h["id"] for h in holds} == {project_hold["id"], run_hold["id"]}
-    assert (await client.post(f"/v1/compliance/holds/{uuid.uuid4()}/release")).status_code == 404
+    assert (await admin_client.post(f"/v1/compliance/holds/{uuid.uuid4()}/release")).status_code == 404
 
 
 async def test_deletions_api(client, db, org_and_key):

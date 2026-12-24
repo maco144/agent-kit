@@ -297,6 +297,7 @@
       "name": "cost-circuit-breaker",
       "spec": "specs/09-cost-circuit-breaker.md",
       "modules": [
+        "agent_kit/spend.py",
         "agent_kit/cloud/budgets.py",
         "server/app/budgets.py",
         "server/app/routers/budgets.py"
@@ -407,7 +408,7 @@
   "migrations": {
     "tool": "alembic",
     "path": "server/migrations/versions/",
-    "count": 7,
+    "count": 8,
     "versions": {
       "001_initial_schema": [
         "organizations",
@@ -442,6 +443,9 @@
         "signing_keys",
         "legal_holds",
         "deletion_receipts"
+      ],
+      "008_org_scoped_runs": [
+        "api_keys.scope"
       ]
     }
   },

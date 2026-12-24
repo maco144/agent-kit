@@ -79,9 +79,9 @@ async def test_sla_default_tier_is_free(client, org_and_key):
 
 
 @pytest.mark.asyncio
-async def test_sla_changes_after_tier_upgrade(client):
-    await client.patch("/v1/support/tier", json={"tier": "enterprise"})
-    resp = await client.get("/v1/support/sla")
+async def test_sla_changes_after_tier_upgrade(admin_client):
+    await admin_client.patch("/v1/support/tier", json={"tier": "enterprise"})
+    resp = await admin_client.get("/v1/support/sla")
     data = resp.json()
     assert data["tier"] == "enterprise"
     assert data["p1_response_hours"] == 1
@@ -90,20 +90,20 @@ async def test_sla_changes_after_tier_upgrade(client):
     assert data["max_contacts"] is None  # unlimited
 
     # Reset to free for other tests
-    await client.patch("/v1/support/tier", json={"tier": "free"})
+    await admin_client.patch("/v1/support/tier", json={"tier": "free"})
 
 
 @pytest.mark.asyncio
-async def test_pro_sla(client):
-    await client.patch("/v1/support/tier", json={"tier": "pro"})
-    resp = await client.get("/v1/support/sla")
+async def test_pro_sla(admin_client):
+    await admin_client.patch("/v1/support/tier", json={"tier": "pro"})
+    resp = await admin_client.get("/v1/support/sla")
     data = resp.json()
     assert data["tier"] == "pro"
     assert data["p1_response_hours"] == 4
     assert data["p2_response_hours"] == 8
     assert data["p3_response_hours"] == 24
     assert data["max_contacts"] == 3
-    await client.patch("/v1/support/tier", json={"tier": "free"})
+    await admin_client.patch("/v1/support/tier", json={"tier": "free"})
 
 
 # ---------------------------------------------------------------------------
@@ -112,8 +112,8 @@ async def test_pro_sla(client):
 
 
 @pytest.mark.asyncio
-async def test_update_tier_with_metadata(client):
-    resp = await client.patch(
+async def test_update_tier_with_metadata(admin_client):
+    resp = await admin_client.patch(
         "/v1/support/tier",
         json={
             "tier": "enterprise",
@@ -130,12 +130,12 @@ async def test_update_tier_with_metadata(client):
     assert data["plan_metadata"]["cse_name"] == "Jane Smith"
     assert data["sla"]["p1_response_hours"] == 1
 
-    await client.patch("/v1/support/tier", json={"tier": "free"})
+    await admin_client.patch("/v1/support/tier", json={"tier": "free"})
 
 
 @pytest.mark.asyncio
-async def test_update_tier_invalid(client):
-    resp = await client.patch("/v1/support/tier", json={"tier": "diamond"})
+async def test_update_tier_invalid(admin_client):
+    resp = await admin_client.patch("/v1/support/tier", json={"tier": "diamond"})
     assert resp.status_code == 400
 
 

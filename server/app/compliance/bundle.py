@@ -59,7 +59,11 @@ async def build_bundle(
     run_ids = list(events_by_run)
     for i in range(0, len(run_ids), _CHUNK):
         rows = (
-            await db.execute(select(AuditEvent).where(AuditEvent.run_id.in_(run_ids[i:i + _CHUNK])).order_by(AuditEvent.seq))
+            await db.execute(
+                select(AuditEvent)
+                .where(AuditEvent.org_id == org.id, AuditEvent.run_id.in_(run_ids[i:i + _CHUNK]))
+                .order_by(AuditEvent.seq)
+            )
         ).scalars().all()
         for event in rows:
             events_by_run[event.run_id].append(event)

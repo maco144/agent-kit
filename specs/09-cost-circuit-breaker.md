@@ -24,9 +24,14 @@ budget and resolves the alert. A per-run cap stops a run before the call that wo
    opts into refusing instead.
 4. **Adapters enforce when asked.** Enforcement is opt-in on `ClaudeAgentObserver` and a new
    `AgentKitRunHooks`; default adapter behaviour stays observe-only.
-5. **Bounded overshoot, stated plainly.** Per-run cap: at most one model call past the cap. Fleet
-   budget: one call per process, plus spend by other processes within the status refresh interval.
-   Claude Agent SDK stops at the next tool/subagent boundary.
+5. **Bounded overshoot, stated plainly.** Per-run cap: at most one model call past the cap, parallel
+   sub-agents included. Fleet budget: one call across the runs sharing a guard, plus spend by other
+   processes until it is reported and the status refreshed. The adapters check without reserving, so their
+   parallel calls can each pass; Claude Agent SDK stops at the next tool/subagent boundary.
+6. **Reserve, then settle** (`agent_kit/spend.py`). A call starts only while spend plus the maximum cost of
+   every running call is under each ceiling; otherwise it waits for one to settle, at most as long as the
+   running calls' retries allow. The provider's optional `max_call_cost()` gives the maximum; when it is unknown,
+   nothing else starts until the call settles.
 
 ## Server
 
@@ -107,8 +112,8 @@ class BudgetExceededError(AgentKitError):
 
 ### Per-run cap
 
-`AgentConfig(max_run_cost_usd: float | None = None)`. `AgentLoop` checks before every provider call
-(`run()` and `stream()`): if the run's accumulated `cost_usd` ≥ the cap → append a
+`AgentConfig(max_run_cost_usd: float | None = None)`. `AgentLoop` reserves room before every provider call
+(`run()` and `stream()`, after `before_llm` hooks): if the run's accumulated `cost_usd` ≥ the cap → append a
 `budget_exceeded` audit event (`scope`, `limit_usd`, `spent_usd`) and raise. Existing error
 handling reports `run_error` to Cloud.
 
@@ -123,16 +128,18 @@ class BudgetGuard:
 
 - Fetches `GET {base_url}/v1/budgets/status?project=&agent_name=` with the reporter's key; caches
   per `(project, agent_name)` for `refresh_interval_s`.
-- Effective spend = server `spent_usd` + this process's `record_spend` total since that fetch; trips
-  when ≥ `limit_usd` (or when the server already reports `tripped`).
+- Effective spend = server `spent_usd` + this process's spend the server had not received at that fetch;
+  trips when ≥ `limit_usd` (or when the server already reports `tripped`). Kept per budget id, so agents
+  under one budget share it.
 - Fetch failure: `fail_closed=False` → allow and retry on the next check; `True` → raise
   `BudgetExceededError(scope="budget", budget_name=None)`.
 - `CloudReporter.budget_guard(refresh_interval_s=30.0, fail_closed=False) -> BudgetGuard` returns one
   shared guard per reporter.
 
 `AgentConfig(enforce_budgets: bool = False)`: requires `cloud` (`Agent` raises `ValueError` at
-construction otherwise); the loop calls `check()` before each
-provider call and `record_spend()` after each turn, using the reporter's agent name and project.
+construction otherwise); the loop reserves
+room under `limits()` before each provider call and settles it with the call's cost, using the reporter's
+agent name and project. `check()` and `record_spend()` serve the adapters.
 
 ## Adapters
 

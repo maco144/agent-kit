@@ -19,15 +19,11 @@ def _hash_key(raw_key: str) -> str:
     return hashlib.sha256(raw_key.encode()).hexdigest()
 
 
-async def get_current_org(
+async def get_api_key(
     credentials: HTTPAuthorizationCredentials = Security(_bearer),
     db: AsyncSession = Depends(get_db),
-) -> Organization:
-    """
-    FastAPI dependency — resolves an API key to an Organization.
-
-    Raises HTTP 401 if the key is missing, malformed, or not found.
-    """
+) -> ApiKey:
+    """FastAPI dependency — the request's API key. HTTP 401 if it is missing, malformed, or not found."""
     raw_key = credentials.credentials
     if not raw_key.startswith("akt_"):
         raise HTTPException(
@@ -54,7 +50,16 @@ async def get_current_org(
         await db.commit()
     except Exception:
         await db.rollback()
+        await db.refresh(api_key)  # the rollback expired it
 
+    return api_key
+
+
+async def get_current_org(
+    api_key: ApiKey = Depends(get_api_key),
+    db: AsyncSession = Depends(get_db),
+) -> Organization:
+    """FastAPI dependency — the Organization the request's API key belongs to."""
     org_result = await db.execute(
         select(Organization).where(Organization.id == api_key.org_id)
     )
@@ -65,4 +70,17 @@ async def get_current_org(
             detail="Organization not found.",
         )
 
+    return org
+
+
+async def get_admin_org(
+    api_key: ApiKey = Depends(get_api_key),
+    org: Organization = Depends(get_current_org),
+) -> Organization:
+    """Like get_current_org, but HTTP 403 unless the key was created with the admin scope."""
+    if api_key.scope != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This needs an admin API key.",
+        )
     return org

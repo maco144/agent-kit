@@ -125,10 +125,14 @@ curl -X POST $AGENTKIT_BASE_URL/v1/budgets \
 
 Before every model call the agent checks both. When a ceiling is reached it raises `BudgetExceededError` (`scope` is `"run"` or `"budget"`, with `limit_usd`, `spent_usd`, `budget_name`, `resets_at`) instead of calling the model, and records a `budget_exceeded` audit event. Add a `budget_exceeded` alert rule to hear about it.
 
-- **Overshoot is bounded, not zero.** A per-run cap can be passed by the one call that crosses it. A fleet budget can be passed by one call per process, plus other processes' spend within the 30-second status refresh (`reporter.budget_guard(refresh_interval_s=...)`).
+- **Overshoot is at most one model call**, however many run at once: for a run with all its sub-agents, and for a fleet budget across all runs sharing one `CloudReporter`. Each call reserves the most it can cost (its prompt size and `max_tokens_per_turn`) and waits when the calls already running may use up what is left. If none of them finishes in the time its retries allow (`llm_timeout_s` per attempt), it raises `BudgetExceededError`. So does calling another agent under the same ceiling while reading a stream that may use up the rest: read the stream to its end first.
+- **Between processes, reports set the limit.** Other processes, and other `CloudReporter` objects, share a fleet budget only through the server. Each can pass it by one call, plus what the others spend until their reports arrive (`flush_interval_s`, 5 seconds) and the status is next fetched (`reporter.budget_guard(refresh_interval_s=...)`, 30 seconds). Spend in events the reporter lost (`reporter.dropped_events`) stops counting at that fetch.
+- **Only reported usage counts.** A response cut off at the output limit counts everywhere. A call that times out, loses its connection, or is cancelled returns no usage, so its cost is unknown and not counted.
+- **A run resumed after it failed** counts toward its own cap, but the server no longer adds its new turns to fleet budgets.
+- **Unknown maximum cost means one call at a time** under a ceiling: with `compaction` or `provider_options` set, or a custom provider without `max_call_cost(model, prompt_tokens, max_tokens)`.
 - **Fails open.** If budget status can't be fetched, agents keep running. Use `reporter.budget_guard(fail_closed=True)` to refuse instead.
-- **Claude Agent SDK:** `ClaudeAgentObserver(reporter, max_run_cost_usd=2.0, enforce_budgets=True)` — the per-run cap becomes the SDK's own `max_budget_usd`; a tripped budget stops the agent at its next tool or subagent call.
-- **OpenAI Agents SDK:** `Runner.run(agent, input, hooks=AgentKitRunHooks(reporter, max_run_cost_usd=2.0))` — stops before the next model call. Give the reporter an `agent_name` so budgets match the runs it reports.
+- **Claude Agent SDK:** `ClaudeAgentObserver(reporter, max_run_cost_usd=2.0, enforce_budgets=True)` — the per-run cap becomes the SDK's own `max_budget_usd`; a tripped budget stops the agent at its next tool or subagent call. It reserves nothing: calls running in parallel can each pass a fleet budget.
+- **OpenAI Agents SDK:** `Runner.run(agent, input, hooks=AgentKitRunHooks(reporter, max_run_cost_usd=2.0))` — stops before the next model call. Give the reporter an `agent_name` so budgets match the runs it reports. It reserves nothing: calls running in parallel can each pass a ceiling.
 
 ---
 
@@ -147,12 +151,13 @@ agent-kit verify evidence.zip --keys-url $AGENTKIT_BASE_URL/.well-known/agentkit
 The bundle holds every audit chain link for the period, a re-verification report, retention policy and legal holds in force, and signed receipts for anything purged. `agent-kit verify` checks the signature, every file hash, every chain, and every receipt, and exits non-zero on any failure. It supports record-keeping obligations such as EU AI Act Article 12 and SOC 2 evidence requests; it is not a certification.
 
 ```bash
+# These need an admin key: agentkit-server create-key <org-id> --scope admin
 # Enterprise: keep audit data for 7 years
-curl -X PUT -H "Authorization: Bearer $AGENTKIT_API_KEY" -H "Content-Type: application/json" \
+curl -X PUT -H "Authorization: Bearer $AGENTKIT_ADMIN_KEY" -H "Content-Type: application/json" \
   $AGENTKIT_BASE_URL/v1/compliance/retention -d '{"audit_retention_days": 2555}'
 
 # Freeze a project's audit trail during an investigation
-curl -X POST -H "Authorization: Bearer $AGENTKIT_API_KEY" -H "Content-Type: application/json" \
+curl -X POST -H "Authorization: Bearer $AGENTKIT_ADMIN_KEY" -H "Content-Type: application/json" \
   $AGENTKIT_BASE_URL/v1/compliance/holds -d '{"project": "claims", "reason": "case #4471"}'
 ```
 

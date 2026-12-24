@@ -96,7 +96,7 @@ class DelegationContext:
     approver: Approver | Suspend | None
     approval_timeout_s: float
     run_store: RunStore | None
-    remaining_cost_usd: float | None     # parent cap minus parent spend; None = uncapped
+    spend: SpendLimit | None  # the parent run's cost ceiling, shared by all its children
     budget_guard: BudgetGuard | None
     reporter: CloudReporter | None
     approvals: dict[str, bool]           # answers for this child, prefix stripped
@@ -165,7 +165,7 @@ async def on_run_start(self, run_id: str, model: str | None, prompt: str, parent
 | audit | new `AuditChain()` when the child has `audit_enabled` |
 | hooks | `Hooks(before_tool=child + parent, after_tool=child + parent, before_llm=child + parent)` (child first; parent lists are already stacked from above) |
 | approver, approval_timeout_s, run_store | parent's (the child config's values are ignored) |
-| max_run_cost_usd | `min(child cap, ctx.remaining_cost_usd)`, ignoring `None`s |
+| max_run_cost_usd | child's own; the parent's ceiling (`ctx.spend`) applies as well, shared by all its children |
 | budget_guard | child's own when the child has `enforce_budgets`, else parent's |
 | reporter | child's `cloud` when set, else parent's |
 | run id | `child_run_id(ctx.parent_run_id, ctx.call_id)` |
@@ -205,12 +205,12 @@ Without a run store there is nothing to load; the child starts fresh.
 
 ### Cost
 
-When `delegate()` returns (any status), the parent adds
-`delta = delegation.cost_usd - pending.delegated_cost_usd.get(call_id, 0.0)` to `_run_cost_usd`, records the
-new cumulative value in `pending.delegated_cost_usd[call_id]` (tokens likewise; a completed child's root hash
+Every child call is counted in the child's `SpendLimit` and in each one above it (`parent_spend`) as it settles.
+When `delegate()` returns (any status), the parent records the child's cumulative cost in
+`pending.delegated_cost_usd[call_id]` (tokens likewise; a completed child's root hash
 goes to `pending.delegated_root_hash[call_id]`). Delegations that started no run (`run_id is None`) record
-nothing. The next
-`_enforce_budgets()` sees the child's spend against the run cap. Fleet spend is recorded by the child loop
+nothing. A resumed run first adds what its unfinished children had spent beyond that record, from their
+checkpoints. Fleet spend is recorded by the child loop
 under the child's reporter (`agent_name` / `project`), matching how the server attributes the child run; the
 parent does not record it again.
 
@@ -253,13 +253,13 @@ Child runs report as ordinary runs under their reporter's `agent_name` / `projec
 
 | Raised in the child | Parent |
 |---|---|
-| `BudgetExceededError` with `scope="run"` where the child's own cap was the binding limit, and any exception not listed below (e.g. `MaxTurnsExceededError`, `ProviderError`, `CircuitOpenError`, `OutputValidationError`) | Tool error `delegated agent failed: <ExceptionType>: <message>`; child checkpoint marked `failed` (existing behaviour) |
-| `BudgetExceededError` with `scope="run"` where `ctx.remaining_cost_usd` was the binding limit, or any fleet `scope` | Re-raised |
+| `BudgetExceededError` with `scope="run"` while every cap above the child has room, and any exception not listed below (e.g. `MaxTurnsExceededError`, `ProviderError`, `CircuitOpenError`, `OutputValidationError`) | Tool error `delegated agent failed: <ExceptionType>: <message>`; child checkpoint marked `failed` (existing behaviour) |
+| `BudgetExceededError` with `scope="run"` where a cap above the child is reached, or any fleet `scope` | Re-raised |
+| `UnpricedModelError` where a ceiling above the child applies | Re-raised — its spend can't be counted |
 | `RunStoppedByHookError` | Re-raised — `stop_run` stops the run tree |
 | `RunConflictError`, `CheckpointError` | Re-raised (parent checkpoint not marked failed for `RunConflictError`, as today) |
 
-The binding limit is the parent's when `ctx.remaining_cost_usd is not None` and
-(`child cap is None` or `ctx.remaining_cost_usd <= child cap`).
+The parent's side decides: when any `SpendLimit` in `ctx.spend.chain()` is exhausted, the run tree stops.
 
 ### Run id length (pre-existing fix)
 

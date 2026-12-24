@@ -13,8 +13,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import delete, select
 
 from app.main import app
-from app.models import AlertRule, AuditEvent, AuditRun, CloudEventLog, Organization
-from app.routers.ingest import _process_event
+from app.models import AlertRule, AuditEvent, AuditRun, CloudEventLog
 from tests.conftest import _TestSession
 
 
@@ -449,24 +448,48 @@ async def test_a_later_flush_cannot_lower_the_claim(client, flush):
     assert (await flush(complete))[0] == "verified"
 
 
-async def test_another_org_cannot_touch_a_run(client, db, flush):
-    run_id = str(uuid.uuid4())
-    chain = build_audit_chain(3)
-    await flush(make_audit_flush_event(run_id, chain))
-    other = Organization(name="Other Org")
-    db.add(other)
-    await db.commit()
-
-    for payload in ([], chain):
-        with pytest.raises(ValueError, match="another organization"):
-            await _process_event(make_audit_flush_event(run_id, payload), other.id, db)
-    await db.rollback()
-    assert (await client.get(f"/v1/audit/runs/{run_id}/verify")).json()["verified"] is True
-
-
 async def test_a_run_without_an_audit_log_is_pending_and_says_so(client):
     run_id = str(uuid.uuid4())
     await client.post("/v1/events", content=ndjson_body([make_run_start_event(run_id)]), headers={"Content-Encoding": "gzip"})
     assert (await client.get(f"/v1/audit/runs/{run_id}")).json()["integrity"] == "pending"
     check = (await client.get(f"/v1/audit/runs/{run_id}/verify")).json()
     assert (check["verified"], check["reason"], check["broken_at_seq"]) == (False, "no audit log has arrived for this run", None)
+
+
+async def test_a_repeated_event_counts_once(client, db):
+    from app.models import ActiveRunCache, AgentMetricSnapshot
+    from tests.test_metrics import make_run_complete, make_turn_complete
+
+    run_id, agent = str(uuid.uuid4()), f"agent-{uuid.uuid4()}"
+    turn, complete = make_turn_complete(run_id, agent=agent), make_run_complete(run_id, agent=agent)
+
+    async def send(*events):
+        resp = await client.post("/v1/events", content=ndjson_body(list(events)), headers={"Content-Encoding": "gzip"})
+        assert resp.json()["accepted"] == len(events)
+
+    await send(make_run_start_event(run_id, agent), turn, turn)
+    await send(turn)
+    cache = (await db.execute(select(ActiveRunCache).where(ActiveRunCache.run_id == run_id))).scalar_one()
+    assert (cache.turns_so_far, cache.input_tokens) == (1, turn["payload"]["input_tokens"])
+
+    await send(complete)
+    await send(complete)
+    snaps = (await db.execute(select(AgentMetricSnapshot).where(AgentMetricSnapshot.agent_name == agent))).scalars().all()
+    assert [s.runs_total for s in snaps] == [1]
+
+
+async def test_a_flush_without_a_payload_does_not_fail_the_batch(client):
+    broken = make_audit_flush_event(str(uuid.uuid4()), [])
+    del broken["payload"]
+    body = ndjson_body([make_run_start_event(str(uuid.uuid4())), broken])
+    assert (await client.post("/v1/events", content=body, headers={"Content-Encoding": "gzip"})).status_code == 202
+
+
+async def test_a_failed_last_used_update_does_not_fail_the_request(client, monkeypatch):
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    async def locked(self):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(AsyncSession, "commit", locked)
+    assert (await client.get("/v1/support/sla")).status_code == 200

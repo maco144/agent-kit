@@ -50,8 +50,8 @@ pass every 60 seconds; and `docs/self-hosting.md` describes only files that exis
 ```
 agentkit-server create-org <name>                 # prints the org id
 agentkit-server list-orgs
-agentkit-server create-key <org-id> --name <label>  # prints the key ONCE (akt_live_<48 hex>)
-agentkit-server list-keys [--org <org-id>]        # id, name, prefix, created, last used
+agentkit-server create-key <org-id> --name <label> [--scope admin]  # prints the key ONCE (akt_live_<48 hex>)
+agentkit-server list-keys [--org <org-id>]        # id, prefix, name, scope, org, last used
 agentkit-server revoke-key <key-id>
 ```
 

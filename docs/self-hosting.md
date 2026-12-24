@@ -59,6 +59,15 @@ uvicorn app.main:app --reload --port 8000
 Interactive API docs at `http://localhost:8000/docs`. For the alert worker in this mode, either run
 `python -m app.worker` in a second terminal or start the API with `ENABLE_ALERT_WORKER=1`.
 
+### Upgrading
+
+Back up the database, then run `alembic upgrade head`. A SQLite database whose tables the server created itself (no
+`alembic upgrade` before) first has to be marked with the version it was made by; for 0.5.1 that is:
+
+```bash
+alembic stamp 007 && alembic upgrade head
+```
+
 ---
 
 ## Create your first org and API key
@@ -72,6 +81,13 @@ docker compose exec api agentkit-server create-org "My Org"
 docker compose exec api agentkit-server create-key 6f1e... --name laptop
 # store this key now - it cannot be shown again:
 #   akt_live_...
+```
+
+That is an ingest key: it sends and reads the org's data. Changing the plan, audit retention or legal holds needs
+an admin key, which should not be given to agents:
+
+```bash
+docker compose exec api agentkit-server create-key 6f1e... --name admin --scope admin
 ```
 
 Other commands: `list-orgs`, `list-keys [--org <id>]`, `revoke-key <key-id>`. Keys are stored as SHA-256
