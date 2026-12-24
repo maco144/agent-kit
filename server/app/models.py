@@ -47,7 +47,7 @@ class Organization(Base):
     )  # CSE name, slack channel, custom SLA terms, etc.
     audit_retention_days: Mapped[int | None] = mapped_column(
         Integer, nullable=True
-    )  # enterprise override; None = tier default
+    )  # None = no automatic deletion
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now, nullable=False)
 
     api_keys: Mapped[list[ApiKey]] = relationship("ApiKey", back_populates="organization")

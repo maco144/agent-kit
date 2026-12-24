@@ -263,6 +263,24 @@ Use this as your load balancer health check endpoint. It does not touch the data
 
 ---
 
+## How long data is kept
+
+The server deletes no audit data unless you set a limit, whatever the org's tier. To delete runs older than, say, 90 days:
+
+```bash
+curl -X PUT -H "Authorization: Bearer $AGENTKIT_API_KEY" -H "Content-Type: application/json" \
+  $AGENTKIT_BASE_URL/v1/compliance/retention -d '{"audit_retention_days": 90}'
+```
+
+The limit is per org, from 1 to 2555 days. The worker applies it within about a minute, and deleted runs come
+back only from a backup. `{"audit_retention_days": null}` removes the limit; `GET` on the same path shows the current one.
+Any API key of the org can change it. To protect a project or run from a limit, use a [legal hold](api-reference.md#legal-holds).
+
+**Upgrading from 0.5.1 or earlier:** that server deleted audit data after 7 days on the free tier, 90 on pro and
+365 on enterprise. This stops with the upgrade. If you relied on it, set the limit yourself.
+
+---
+
 ## Backups
 
 ```bash

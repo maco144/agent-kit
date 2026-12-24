@@ -38,7 +38,7 @@ async def signing_keys(db: AsyncSession = Depends(get_db)) -> dict[str, list[dic
 
 def _retention(org: Organization) -> RetentionOut:
     days, source = effective_retention(org)
-    return RetentionOut(tier=org.tier, audit_retention_days=days, source=source, configurable=org.tier == "enterprise")
+    return RetentionOut(tier=org.tier, audit_retention_days=days, source=source, configurable=True)
 
 
 @router.get("/retention", response_model=RetentionOut)
@@ -52,8 +52,6 @@ async def put_retention(
     org: Organization = Depends(get_current_org),
     db: AsyncSession = Depends(get_db),
 ) -> RetentionOut:
-    if org.tier != "enterprise":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Audit retention is configurable on the enterprise tier.")
     days = body.audit_retention_days
     if days is not None and not 1 <= days <= MAX_RETENTION_DAYS:
         raise HTTPException(status_code=400, detail=f"audit_retention_days must be between 1 and {MAX_RETENTION_DAYS}")

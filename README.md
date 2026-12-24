@@ -51,7 +51,7 @@ policy above also applies inside the `research` sub-agent.
 
 - **Tamper-evident audit chain** — a hash-linked record of every model call, tool call, and policy decision; verified locally and re-verified server-side. A parent run's chain commits to each sub-agent's chain.
 - **Signed evidence bundles** — Ed25519-signed exports anyone can verify offline with `agent-kit verify`, no trust in the vendor required.
-- **Retention, legal holds, and deletion receipts** — tier-based retention, holds that block purges, and a signed receipt for every purged run.
+- **Retention, legal holds, and deletion receipts** — audit data is kept until you set a limit, with holds that block purges, and a signed receipt for every purged run.
 
 ### Control cost and failure
 

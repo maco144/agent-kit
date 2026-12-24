@@ -5,10 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 
 ## [Unreleased]
 
-**Upgrading:** upgrade the server before the SDK. A server at 0.5.1 or earlier cannot verify v2 chains and marks them failed. No database migration is needed. `agent.audit` now holds only the latest run: export it after each run if you keep local logs of a reused `Agent`. Finish runs that a reused `Agent` suspended on 0.5.1 before upgrading; their checkpoint still holds earlier runs' events, so the server marks them failed.
+**Upgrading:** upgrade the server before the SDK. A server at 0.5.1 or earlier cannot verify v2 chains and marks them failed. No database migration is needed. The upgraded server no longer deletes audit data by tier: if you relied on that, set a limit with `PUT /v1/compliance/retention`. A limit stored while an org was on enterprise now applies whatever its tier. `agent.audit` now holds only the latest run: export it after each run if you keep local logs of a reused `Agent`. Finish runs that a reused `Agent` suspended on 0.5.1 before upgrading; their checkpoint still holds earlier runs' events, so the server marks them failed.
 
 ### Changed
 - **The library is now Apache-2.0.** This covers the `agent-kit-ai` package and everything else outside `server/`. The old license required commercial users to keep a Nous integration that the code does not contain. `server/` stays under the Rising Sun License v1.0, now in `server/LICENSE`. Releases up to 0.5.1 keep the license they shipped with.
+
+- **Server: audit data is kept until you set a limit.** The worker deleted runs after 7, 90 or 365 days depending on the tier, so a self-hosted org, free by default, lost its audit trail after a week, and the guide did not say so. Now nothing is deleted unless the org sets `audit_retention_days`, which every tier can do. Without a limit the API and the bundle manifest report `null` with `source: "default"`.
 
 ### Fixed
 - **The audit chain covers every field (format v2).** Leaf hashes left out `actor` (the tool name) and `event_id`, so changing them went unnoticed. v2 hashes every field. v1 chains still verify and can be continued, labelled weaker: `AuditChain.version`, `chain_version` in the API and `runs.jsonl`, and a note from `agent-kit verify`.

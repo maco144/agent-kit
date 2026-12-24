@@ -117,15 +117,26 @@ async def add_runs(db, *pairs):
     await db.commit()
 
 
-def test_effective_retention_by_tier():
-    assert effective_retention(Organization(name="f", tier="free")) == (7, "tier")
-    assert effective_retention(Organization(name="p", tier="pro", audit_retention_days=3000)) == (90, "tier")
-    assert effective_retention(Organization(name="e", tier="enterprise")) == (365, "tier")
-    assert effective_retention(Organization(name="e", tier="enterprise", audit_retention_days=2555)) == (2555, "override")
+@pytest.mark.parametrize("tier", ["free", "pro", "enterprise"])
+def test_effective_retention_is_unlimited_until_a_limit_is_set(tier):
+    assert effective_retention(Organization(name="o", tier=tier)) == (None, "default")
+    assert effective_retention(Organization(name="o", tier=tier, audit_retention_days=30)) == (30, "override")
+
+
+async def test_purge_keeps_everything_without_a_limit(db, org_and_key):
+    org, _ = org_and_key
+    old = audit_run(org.id, completed_days_ago=4000, created_days_ago=4000)
+    await add_runs(db, old)
+
+    await purge_expired(db)
+
+    assert (await db.execute(select(AuditRun).where(AuditRun.run_id == old[0].run_id))).scalar_one_or_none() is not None
+    assert (await db.execute(select(DeletionReceipt).where(DeletionReceipt.org_id == org.id))).scalars().all() == []
 
 
 async def test_purge_deletes_expired_unheld_runs_with_verifiable_receipts(db, org_and_key):
-    org, _ = org_and_key  # free tier: 7 days
+    org, _ = org_and_key
+    org.audit_retention_days = 7
     expired = audit_run(org.id, completed_days_ago=10)
     fresh = audit_run(org.id, completed_days_ago=2, created_days_ago=2)
     abandoned = audit_run(org.id, completed_days_ago=None, created_days_ago=30)
@@ -157,9 +168,8 @@ async def test_purge_deletes_expired_unheld_runs_with_verifiable_receipts(db, or
     verify_sig(key.public_key, receipt.signature, signing.canonical_bytes(receipt_fields(receipt)))
 
 
-async def test_enterprise_override_extends_retention(db, org_and_key):
+async def test_purge_keeps_runs_within_the_limit(db, org_and_key):
     org, _ = org_and_key
-    org.tier = "enterprise"
     org.audit_retention_days = 2555
     old = audit_run(org.id, completed_days_ago=400)
     await add_runs(db, old)
@@ -169,21 +179,16 @@ async def test_enterprise_override_extends_retention(db, org_and_key):
     assert (await db.execute(select(AuditRun).where(AuditRun.run_id == old[0].run_id))).scalar_one_or_none() is not None
 
 
-async def test_retention_api(client, db, org_and_key):
-    org, _ = org_and_key
+async def test_retention_api(client):
     assert (await client.get("/v1/compliance/retention")).json() == {
-        "tier": "free", "audit_retention_days": 7, "source": "tier", "configurable": False,
+        "tier": "free", "audit_retention_days": None, "source": "default", "configurable": True,
     }
-    assert (await client.put("/v1/compliance/retention", json={"audit_retention_days": 30})).status_code == 403
-
-    org.tier = "enterprise"
-    await db.commit()
     assert (await client.put("/v1/compliance/retention", json={"audit_retention_days": 0})).status_code == 400
     assert (await client.put("/v1/compliance/retention", json={"audit_retention_days": 2556})).status_code == 400
     ok = await client.put("/v1/compliance/retention", json={"audit_retention_days": 2555})
-    assert ok.json() == {"tier": "enterprise", "audit_retention_days": 2555, "source": "override", "configurable": True}
+    assert ok.json() == {"tier": "free", "audit_retention_days": 2555, "source": "override", "configurable": True}
     reset = await client.put("/v1/compliance/retention", json={"audit_retention_days": None})
-    assert reset.json()["audit_retention_days"] == 365
+    assert reset.json()["audit_retention_days"] is None
 
 
 async def test_holds_api(client, db, org_and_key):
@@ -208,6 +213,7 @@ async def test_holds_api(client, db, org_and_key):
 
 async def test_deletions_api(client, db, org_and_key):
     org, _ = org_and_key
+    org.audit_retention_days = 7
     await add_runs(db, audit_run(org.id, completed_days_ago=20))
     await purge_expired(db)
 
@@ -256,7 +262,7 @@ async def test_export_bundle_is_signed_and_self_consistent(client, db, org_and_k
     runs = jsonl(files["runs.jsonl"])
     assert {r["run_id"] for r in runs} == {in_range[0].run_id, other_project[0].run_id}
     assert manifest["counts"] == {"runs": 2, "events": 5, "deletions": 0}
-    assert manifest["retention"] == {"audit_retention_days": 7, "source": "tier"}
+    assert manifest["retention"] == {"audit_retention_days": None, "source": "default"}
     assert [h["project"] for h in manifest["legal_holds"]] == ["claims"]
     events = [e for e in jsonl(files["events.jsonl"]) if e["run_id"] == in_range[0].run_id]
     assert [e["seq"] for e in events] == [0, 1, 2]
@@ -298,6 +304,7 @@ async def test_export_labels_v1_chains_and_reports_a_dropped_tail(client, db, or
 
 async def test_export_includes_deletion_receipts_in_range(client, db, org_and_key):
     org, _ = org_and_key
+    org.audit_retention_days = 7
     await add_runs(db, audit_run(org.id, completed_days_ago=20))
     await purge_expired(db)
     now = datetime.utcnow()
