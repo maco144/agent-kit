@@ -93,6 +93,8 @@ real file — it is handed to the subprocess.
 - `prefix=True`: `f"{server}__{tool}"`; `prefix=False`: `tool`.
 - Sanitise to `[A-Za-z0-9_-]` (other characters → `_`). Names over 64 characters become the first 55
   characters + `_` + 8 hex of SHA-256 of the unsanitised name.
+- `deny_tools` and `require_approval` also match the unsanitised name (`Tool.source_name`, always
+  `{server}__{tool}`); `allowed_tools` and `allow_only` match only the final name.
 - Two tools resolving to the same name → `MCPConnectionError` naming both servers and the tool.
 
 ### Schema

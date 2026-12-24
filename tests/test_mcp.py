@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import socket
 import subprocess
@@ -16,7 +17,7 @@ pytest.importorskip("mcp.server.mcpserver", reason="requires mcp>=2.0")
 
 from agent_kit import Agent, AgentConfig, tool  # noqa: E402
 from agent_kit.exceptions import MCPConnectionError  # noqa: E402
-from agent_kit.hooks import ApprovalRequest, Hooks  # noqa: E402
+from agent_kit.hooks import ApprovalRequest, Hooks, allow_only, deny_tools, require_approval  # noqa: E402
 from agent_kit.providers.base import ProviderConfig  # noqa: E402
 from agent_kit.tools.mcp import (  # noqa: E402
     MCPToolset,
@@ -25,6 +26,13 @@ from agent_kit.tools.mcp import (  # noqa: E402
     stdio,
 )
 from agent_kit.types import CostSummary, Message, ToolCall, Turn  # noqa: E402
+
+# The server's own tool name -> the name agent-kit gives it
+LONG = "purge_" + "x" * 54
+REWRITTEN = {
+    "db.drop": "fixture__db_drop",
+    LONG: f"fixture__{LONG}"[:55] + "_" + hashlib.sha256(f"fixture__{LONG}".encode()).hexdigest()[:8],
+}
 
 FIXTURE = str(Path(__file__).parent / "fixtures" / "mcp_fixture_server.py")
 
@@ -53,7 +61,10 @@ async def test_lists_tools_with_prefixed_names_and_schemas():
     async with MCPToolset(fixture_server(), errlog=quiet()) as mcp:
         by_name = {t.schema.name: t.schema for t in mcp.tools}
 
-        assert set(by_name) == {f"fixture__{n}" for n in ("echo", "add", "inventory", "delete_record", "fail", "slow", "picture")}
+        assert set(by_name) == {
+            *(f"fixture__{n}" for n in ("echo", "add", "inventory", "delete_record", "fail", "slow", "picture")),
+            *REWRITTEN.values(),
+        }
         assert by_name["fixture__add"].description == "Add two integers."
         assert set(by_name["fixture__add"].parameters["properties"]) == {"a", "b"}
         assert by_name["fixture__echo"].idempotent is True
@@ -176,6 +187,65 @@ async def test_require_approval_unless_read_only():
     assert contents["fixture__echo-0"] == '"hi"'  # tool output is JSON-encoded for the model
     assert contents["fixture__delete_record-1"] == "Error: Tool call denied: approval denied"
     assert contents["local_note-3"] == '"x"'
+
+
+def tool_contents(provider: ScriptedProvider) -> list[str]:
+    return [m.content for m in provider.requests[1] if m.role == "tool"]
+
+
+@pytest.mark.parametrize("mode", ["run", "stream", "sub_agent"])
+@pytest.mark.parametrize("policy", ["deny", "approve"])
+async def test_policies_match_the_servers_own_tool_names(policy, mode):
+    asked: list[str] = []
+
+    async def approver(req: ApprovalRequest) -> bool:
+        asked.append(req.tool_name)
+        return False
+
+    gate = deny_tools(*REWRITTEN, reason="never") if policy == "deny" else require_approval(*REWRITTEN)
+    config = AgentConfig(hooks=Hooks(before_tool=[gate]), approver=approver)
+    # One turn, so the denied calls and the allowed one run in parallel
+    turns = calls(*((name, {}) for name in REWRITTEN.values()), ("fixture__echo", {"text": "hi"})), final()
+    provider = ScriptedProvider(*turns)
+
+    async with MCPToolset(fixture_server(), errlog=quiet()) as mcp:
+        if mode == "sub_agent":  # the lead's policy, the child's tools
+            child = Agent(provider, tools=mcp.tools).as_tool("ops", "Operate.")
+            lead = ScriptedProvider(calls(("ops", {"task": "go"})), final())
+            await Agent(lead, tools=[child], config=config).run("go")
+        elif mode == "stream":
+            async for _ in Agent(provider, tools=mcp.tools, config=config).stream("go"):
+                pass
+        else:
+            await Agent(provider, tools=mcp.tools, config=config).run("go")
+
+    denied = "Error: Tool call denied: " + ("never" if policy == "deny" else "approval denied")
+    assert tool_contents(provider) == [denied, denied, '"hi"']
+    assert sorted(asked) == ([] if policy == "deny" else sorted(REWRITTEN.values()))
+
+
+@pytest.mark.parametrize("prefix", [True, False])
+async def test_the_servers_own_name_never_widens_an_allowlist(prefix, caplog):
+    async with MCPToolset(fixture_server(), prefix=prefix, errlog=quiet()) as mcp:
+        (name,) = [t.schema.name for t in mcp.tools if t.schema.name.endswith("db_drop")]
+        own = ["db.drop", "fixture__db.drop"]
+
+        provider = ScriptedProvider(calls((name, {})), final())
+        await Agent(provider, tools=mcp.tools, config=AgentConfig(allowed_tools=own)).run("go")
+        assert "not in this agent's allowed_tools" in tool_contents(provider)[0]
+
+        provider = ScriptedProvider(calls((name, {})), final())
+        hooks = Hooks(before_tool=[allow_only(*own)])
+        await Agent(provider, tools=mcp.tools, config=AgentConfig(hooks=hooks)).run("go")
+        assert tool_contents(provider) == ["Error: Tool call denied: tool not permitted by policy"]
+        assert "allow_only names tool(s) this agent does not have: 'db.drop', 'fixture__db.drop'" in caplog.text
+
+        caplog.clear()
+        provider = ScriptedProvider(calls((name, {})), final())
+        hooks = Hooks(before_tool=[deny_tools(*own, reason="never")])
+        await Agent(provider, tools=mcp.tools, config=AgentConfig(hooks=hooks)).run("go")
+        assert tool_contents(provider) == ["Error: Tool call denied: never"]
+        assert "does not have" not in caplog.text
 
 
 async def test_required_server_failure_closes_started_servers(tmp_path):

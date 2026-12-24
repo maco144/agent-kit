@@ -22,7 +22,8 @@ from agent_kit.hooks import (
     run_hook,
 )
 from agent_kit.providers.base import ProviderConfig
-from agent_kit.types import CostSummary, Message, ToolCall, Turn
+from agent_kit.tools.base import Tool
+from agent_kit.types import CostSummary, Message, ToolCall, ToolResult, Turn
 
 
 def tool_ctx(name: str = "refund", **extra: Any) -> ToolCallContext:
@@ -394,6 +395,20 @@ async def test_deny_and_approval_also_match_the_mcp_prefixed_name():
     assert (await run_hook(deny_tools("exec", reason="no"), tool_ctx("shell__exec"))).kind == "deny"
     assert (await run_hook(require_approval("exec"), tool_ctx("shell__exec"))).kind == "ask"
     assert (await run_hook(deny_tools("exec", reason="no"), tool_ctx("shell__exec_readonly"))).kind == "allow"
+
+
+async def test_a_tool_subclass_without_the_base_init_still_runs_under_policies():
+    class Custom(Tool):
+        def __init__(self) -> None:
+            self.schema = lookup_order.schema
+
+        async def __call__(self, call_id: str | None = None, **kwargs: Any) -> ToolResult:
+            return ToolResult(call_id=call_id or "", tool_name=self.schema.name, output="found")
+
+    provider = ScriptedProvider(calls(("lookup_order", {"order_id": "1"})), final())
+    config = AgentConfig(hooks=Hooks(before_tool=[deny_tools("refund", reason="no")]))
+    await Agent(provider, tools=[Custom()], config=config).run("go")
+    assert last_tool_message(provider).content == '"found"'
 
 
 async def test_allow_only_stays_exact():

@@ -698,6 +698,7 @@ class AgentLoop:
             arguments=dict(tc.arguments),
             call_id=tc.call_id,
             context=self._context,
+            source_name=self._registry.source_name(tc.tool_name),
         )
 
     async def _mark_started(self, call_id: str) -> None:
@@ -1046,6 +1047,7 @@ class AgentLoop:
                 output=output,
                 error=result.error,
                 duration_ms=result.duration_ms,
+                source_name=self._registry.source_name(tc.tool_name),
             )
             decision = await run_hook(hook, ctx)
             if decision.findings:
