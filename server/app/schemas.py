@@ -46,6 +46,7 @@ class AuditRunSummary(BaseModel):
     completed_at: datetime | None
     integrity: str
     chain_origin: str = "client"
+    chain_version: int | None = None  # 1 = weaker format: tool names and event ids are not covered
     final_root_hash: str
 
     model_config = {"from_attributes": True}
@@ -75,6 +76,7 @@ class AuditEventList(BaseModel):
 class VerifySuccess(BaseModel):
     run_id: str
     verified: bool = True
+    chain_version: int  # 1 = weaker format: tool names and event ids are not covered
     event_count: int
     final_root_hash: str
     verified_at: datetime
@@ -83,6 +85,7 @@ class VerifySuccess(BaseModel):
 class VerifyFailure(BaseModel):
     run_id: str
     verified: bool = False
+    reason: str
     broken_at_seq: int
     broken_at_event_id: str
     expected_leaf_hash: str

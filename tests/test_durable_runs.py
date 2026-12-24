@@ -288,3 +288,14 @@ async def test_guards(db, tmp_path):
         await Agent(Scripted()).resume("x")
     plain = await Agent(Scripted(final())).run("hi", run_id="mine")
     assert plain.run_id == "mine"
+
+
+async def test_resume_rejects_a_checkpoint_with_a_shortened_audit_log(db):
+    await agent(db, Scripted(calls(("refund", {"order_id": "42"})))).run("refund order 42", run_id="t1")
+    store = SQLiteRunStore(db)
+    checkpoint = await store.load("t1")
+    assert checkpoint.audit_root_hash == checkpoint.audit_events[-1].leaf_hash
+    await store.save(checkpoint.model_copy(update={"audit_events": checkpoint.audit_events[:-1]}), checkpoint.version)
+
+    with pytest.raises(CheckpointError, match="audit chain failed verification"):
+        await agent(db, Scripted(final("x"))).resume("t1", approvals={"refund-0": True})

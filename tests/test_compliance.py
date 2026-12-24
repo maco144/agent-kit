@@ -6,6 +6,8 @@ import base64
 import hashlib
 import json
 import zipfile
+from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -15,19 +17,22 @@ import pytest
 cryptography = pytest.importorskip("cryptography")
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey  # noqa: E402
 
-from agent_kit.audit.chain import AuditChain  # noqa: E402
+from agent_kit.audit.chain import GENESIS_ROOTS, AuditChain, compute_leaf_hash  # noqa: E402
 from agent_kit.cli import main  # noqa: E402
 from agent_kit.compliance import load_public_keys, receipt_bytes, verify_bundle  # noqa: E402
 
 KID = "ak-test"
+Rows = list[dict[str, Any]]
 
 
 def b64(data: bytes) -> str:
     return base64.b64encode(data).decode()
 
 
-def make_bundle(tmp_path: Path, key: Ed25519PrivateKey, *, tamper: str | None = None) -> Path:
-    """Build a bundle exactly as the server does (format agentkit-evidence-bundle/1)."""
+def make_bundle(
+    tmp_path: Path, key: Ed25519PrivateKey, *, tamper: str | None = None, edit: Callable[[Rows, Rows], None] | None = None
+) -> Path:
+    """Build a bundle exactly as the server does. ``edit`` changes runs and events before signing."""
     runs, events = [], []
     for n in range(2):
         chain = AuditChain()
@@ -35,12 +40,15 @@ def make_bundle(tmp_path: Path, key: Ed25519PrivateKey, *, tamper: str | None = 
             chain.append(f"event_{i}", actor="agent", payload={"n": n, "i": i})
         run_id = f"run-{n}"
         runs.append({"run_id": run_id, "project": "prod", "agent_name": "support", "chain_origin": "client",
-                     "started_at": None, "completed_at": None, "event_count": len(chain),
+                     "chain_version": chain.version, "started_at": None, "completed_at": None, "event_count": len(chain),
                      "final_root_hash": chain.root_hash(), "integrity": "verified"})
         for seq, e in enumerate(chain.events()):
             events.append({"run_id": run_id, "seq": seq, "event_id": e.event_id, "event_type": e.event_type,
                            "actor": e.actor, "payload_hash": e.payload_hash, "prev_root": e.prev_root,
                            "leaf_hash": e.leaf_hash, "timestamp": e.timestamp.isoformat()})
+
+    if edit is not None:
+        edit(runs, events)
 
     receipt = {"run_id": "old-run", "org_id": "org", "project": "prod", "agent_name": "support",
                "final_root_hash": "a" * 64, "event_count": 4, "chain_origin": "client",
@@ -63,7 +71,7 @@ def make_bundle(tmp_path: Path, key: Ed25519PrivateKey, *, tamper: str | None = 
         "verification.json": json.dumps({"runs": [], "verified": 2, "failed": 0}).encode(),
         "deletions.jsonl": jsonl(deletions),
     }
-    manifest = {"format": "agentkit-evidence-bundle/1", "counts": {"runs": 2, "events": 6, "deletions": 1},
+    manifest = {"format": "agentkit-evidence-bundle/2", "counts": {"runs": 2, "events": 6, "deletions": 1},
                 "files": {name: hashlib.sha256(content).hexdigest() for name, content in files.items()},
                 "signing": {"kid": KID, "alg": "Ed25519"}}
     if tamper == "event":  # attacker also fixes the file hash, but can't re-sign
@@ -113,6 +121,58 @@ def test_tampering_is_detected(tmp_path, key, tamper, expect):
     report = verify_bundle(make_bundle(tmp_path, key, tamper=tamper), keys_for(key))
     assert not report.ok
     assert any(expect in error for error in report.errors), report.errors
+
+
+@pytest.mark.parametrize("field", [
+    "run_id", "seq", "event_id", "event_type", "actor", "payload_hash", "prev_root", "leaf_hash", "timestamp",
+])
+def test_changing_any_event_field_breaks_the_chain(tmp_path, key, field):
+    def edit(runs: Rows, events: Rows) -> None:
+        events[2][field] = {"seq": 7, "timestamp": "2026-01-01T00:00:00"}.get(field, "f" * 64)
+
+    report = verify_bundle(make_bundle(tmp_path, key, edit=edit), keys_for(key))
+    assert report.signature_valid and report.files_valid and not report.ok
+    assert any("run run-0: chain" in error for error in report.errors), report.errors
+
+
+@pytest.mark.parametrize("dropped", [slice(0, 1), slice(1, 2), slice(2, 3), slice(0, 3)])
+def test_dropping_events_breaks_the_chain(tmp_path, key, dropped):
+    def edit(runs: Rows, events: Rows) -> None:
+        del events[dropped]
+
+    report = verify_bundle(make_bundle(tmp_path, key, edit=edit), keys_for(key))
+    assert report.signature_valid and not report.ok and report.runs_verified == 1
+
+
+def test_an_empty_run_does_not_verify(tmp_path, key):
+    def edit(runs: Rows, events: Rows) -> None:
+        del events[:3]
+        runs[0].update(event_count=0, final_root_hash="0" * 64)
+
+    assert not verify_bundle(make_bundle(tmp_path, key, edit=edit), keys_for(key)).ok
+
+
+def to_v1(runs: Rows, events: Rows) -> None:
+    """Rewrite the first run's chain as agent-kit <= 0.5.1 wrote it."""
+    root = GENESIS_ROOTS[1]
+    for e in events[:3]:
+        e["prev_root"] = root
+        root = e["leaf_hash"] = compute_leaf_hash(1, root, e["event_id"], e["event_type"], e["actor"],
+                                                  e["payload_hash"], datetime.fromisoformat(e["timestamp"]))
+    runs[0]["final_root_hash"] = root
+    del runs[0]["chain_version"]
+
+
+def test_v1_chains_verify_but_are_reported_weaker(tmp_path, key, capsys):
+    path = make_bundle(tmp_path, key, edit=to_v1)
+    report = verify_bundle(path, keys_for(key))
+    assert report.ok, report.errors
+    assert (report.runs_verified, report.runs_weak) == (2, 1)
+
+    keys_path = tmp_path / "keys.json"
+    keys_path.write_text(json.dumps(keys_document(key)))
+    assert main(["verify", str(path), "--public-key", str(keys_path)]) == 0
+    assert "1 of them in the weaker v1 format" in capsys.readouterr().out
 
 
 def test_wrong_or_unknown_key_fails(tmp_path, key):

@@ -5,23 +5,38 @@ Replicates the algorithm in agent_kit.audit.chain — intentionally copied
 rather than imported so the server has no dependency on the client library.
 SDK runs arrive with their chain built client-side and are only verified here;
 OTLP runs have their chain built here with append_event.
+
+AuditRun.genesis_root names the chain's format: v2 leaves cover every event field; v1 leaves
+(SDK <= 0.5.1) leave out actor and event_id, so v1 chains verify but are weaker.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from datetime import datetime
-from typing import Any
+from typing import Any, NamedTuple
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import AuditEvent, AuditRun
 
-GENESIS_ROOT = "0" * 64
-_GENESIS_ROOT = GENESIS_ROOT
+logger = logging.getLogger("agentkit.cloud.audit")
 
 
 def _sha256(data: str) -> str:
     return hashlib.sha256(data.encode()).hexdigest()
+
+
+CHAIN_VERSION = 2
+GENESIS_ROOTS = {1: "0" * 64, 2: _sha256("agentkit-audit-chain/2")}
+
+
+def chain_version(genesis_root: str) -> int | None:
+    """The chain format a genesis root stands for, or None if it is not a genesis root."""
+    return next((version for version, root in GENESIS_ROOTS.items() if root == genesis_root), None)
 
 
 def payload_hash(payload: dict[str, Any]) -> str:
@@ -29,28 +44,69 @@ def payload_hash(payload: dict[str, Any]) -> str:
     return _sha256(json.dumps(payload, sort_keys=True, default=str))
 
 
-def _expected_leaf(prev_root: str, event_type: str, payload_hash: str, ts: datetime) -> str:
-    raw = prev_root + event_type + payload_hash + ts.isoformat()
-    return _sha256(raw)
+def _leaf_hash(
+    version: int, prev_root: str, event_id: str, event_type: str, actor: str, payload_hash: str, ts: datetime
+) -> str:
+    if version == 1:
+        return _sha256(prev_root + event_type + payload_hash + ts.isoformat())
+    return _sha256(json.dumps([prev_root, event_id, event_type, actor, payload_hash, ts.isoformat()]))
 
 
-def verify_chain(events: list[AuditEvent]) -> tuple[bool, int | None, str | None, str | None]:
-    """
-    Re-derive all hashes in sequence order.
+class ChainCheck(NamedTuple):
+    ok: bool
+    reason: str | None = None
+    broken_seq: int | None = None
+    expected: str | None = None
+    stored: str | None = None
 
-    Returns:
-        (True, None, None, None)                             — chain intact
-        (False, broken_seq, expected_hash, stored_hash)      — chain broken
-    """
-    root = _GENESIS_ROOT
-    for event in sorted(events, key=lambda e: e.seq):
-        expected = _expected_leaf(root, event.event_type, event.payload_hash, event.timestamp)
-        if expected != event.leaf_hash:
-            return False, event.seq, expected, event.leaf_hash
+
+def verify_chain(run: AuditRun, events: list[AuditEvent]) -> ChainCheck:
+    """Re-derive all hashes in sequence order; they must end at the run's recorded root and event count."""
+    root = run.genesis_root
+    version = chain_version(root)
+    if version is None:
+        return ChainCheck(False, "unknown chain format")
+    if not events:
+        return ChainCheck(False, "the run has no audit events")
+    for seq, event in enumerate(sorted(events, key=lambda e: e.seq)):
+        if event.seq != seq:
+            return ChainCheck(False, f"event {seq} is missing", seq)
         if event.prev_root != root:
-            return False, event.seq, root, event.prev_root
+            return ChainCheck(False, "prev_root does not link to the event before", seq, root, event.prev_root)
+        expected = _leaf_hash(
+            version, root, event.event_id, event.event_type, event.actor, event.payload_hash, event.timestamp
+        )
+        if event.leaf_hash != expected:
+            return ChainCheck(False, "the event does not match its hash", seq, expected, event.leaf_hash)
         root = event.leaf_hash
-    return True, None, None, None
+    if len(events) != run.event_count:
+        return ChainCheck(False, f"the run recorded {run.event_count} events, found {len(events)}", len(events))
+    if root != run.final_root_hash:
+        return ChainCheck(False, "the chain does not end at the run's final root", None, run.final_root_hash, root)
+    return ChainCheck(True)
+
+
+async def load_events(run_id: str, db: AsyncSession) -> list[AuditEvent]:
+    result = await db.execute(select(AuditEvent).where(AuditEvent.run_id == run_id).order_by(AuditEvent.seq))
+    return list(result.scalars().all())
+
+
+async def verify_run(run: AuditRun, db: AsyncSession) -> None:
+    """Verify a stored run, record the outcome, and fire audit_integrity_failure alerts when it fails."""
+    events = await load_events(run.run_id, db)
+    ok = verify_chain(run, events).ok
+    run.integrity = "verified" if ok else "failed"
+    for event in events:
+        event.verified = ok
+    if not ok:
+        try:
+            from app.alerting.evaluator import fire_audit_integrity_failure
+
+            await fire_audit_integrity_failure(
+                org_id=run.org_id, agent_name=run.agent_name, project=run.project, run_id=run.run_id, db=db
+            )
+        except Exception:
+            logger.warning("audit_integrity_failure alert failed for run %s", run.run_id, exc_info=True)
 
 
 def append_event(
@@ -67,15 +123,17 @@ def append_event(
 
     Returns the new AuditEvent; the caller adds it to the session.
     """
-    prev_root = run.final_root_hash or GENESIS_ROOT
+    prev_root = run.final_root_hash or run.genesis_root
+    actor = actor[:255]
     p_hash = payload_hash(payload)
-    leaf = _expected_leaf(prev_root, event_type, p_hash, timestamp)
+    version = chain_version(run.genesis_root) or CHAIN_VERSION
+    leaf = _leaf_hash(version, prev_root, event_id, event_type, actor, p_hash, timestamp)
     event = AuditEvent(
         run_id=run.run_id,
         org_id=run.org_id,
         event_id=event_id,
         event_type=event_type,
-        actor=actor[:255],
+        actor=actor,
         payload_hash=p_hash,
         prev_root=prev_root,
         leaf_hash=leaf,

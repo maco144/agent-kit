@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.audit_chain import verify_chain
+from app.audit_chain import chain_version, verify_run
 from app.auth import get_current_org
 from app.budgets import evaluate_after_ingest
 from app.database import get_db
@@ -365,6 +365,8 @@ async def _handle_audit_flush(raw: dict, org_id: str, db: AsyncSession) -> None:
     project = raw.get("project", "default")
     final_root_hash = payload.get("final_root_hash", "")
     raw_events: list[dict] = payload.get("events", [])
+    # What the SDK says it sent, not what arrived: verification compares the two
+    event_count = int(payload.get("event_count", len(raw_events)))
 
     # Upsert AuditRun
     result = await db.execute(select(AuditRun).where(AuditRun.run_id == run_id))
@@ -376,15 +378,18 @@ async def _handle_audit_flush(raw: dict, org_id: str, db: AsyncSession) -> None:
             agent_name=agent_name,
             run_id=run_id,
             final_root_hash=final_root_hash,
-            event_count=len(raw_events),
+            event_count=event_count,
             integrity="pending",
         )
         db.add(run)
     else:
         run.final_root_hash = final_root_hash
-        run.event_count = len(raw_events)
+        run.event_count = event_count
         run.agent_name = agent_name or run.agent_name
         run.project = project or run.project
+    first_root = raw_events[0].get("prev_root", "") if raw_events else ""
+    if chain_version(first_root) is not None:
+        run.genesis_root = first_root
 
     # Insert AuditEvents (skip on conflict — idempotent delivery)
     for idx, ev in enumerate(raw_events):
@@ -434,33 +439,7 @@ async def _verify_run_background(run_id: str, org_id: str) -> None:
             if run is None:
                 return
 
-            events_result = await db.execute(
-                select(AuditEvent)
-                .where(AuditEvent.run_id == run_id)
-                .order_by(AuditEvent.seq)
-            )
-            events = list(events_result.scalars().all())
-
-            ok, broken_seq, expected, stored = verify_chain(events)
-            run.integrity = "verified" if ok else "failed"
-
-            if ok:
-                for event in events:
-                    event.verified = True
-            else:
-                # Trigger audit_integrity_failure alert
-                try:
-                    from app.alerting.evaluator import fire_audit_integrity_failure
-                    await fire_audit_integrity_failure(
-                        org_id=org_id,
-                        agent_name=run.agent_name,
-                        project=run.project,
-                        run_id=run_id,
-                        db=db,
-                    )
-                except Exception:
-                    pass
-
+            await verify_run(run, db)
             await db.commit()
     except Exception as exc:
         _log.debug("verify_run_background failed for run %s: %s", run_id, exc)

@@ -5,6 +5,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 
 ## [Unreleased]
 
+**Upgrading:** upgrade the server before the SDK. A server at 0.5.1 or earlier cannot verify v2 chains and marks them failed. No database migration is needed.
+
+### Fixed
+- **The audit chain covers every field (format v2).** Leaf hashes left out `actor` (the tool name) and `event_id`, so changing them went unnoticed. v2 hashes every field. v1 chains still verify and can be continued, labelled weaker: `AuditChain.version`, `chain_version` in the API and `runs.jsonl`, and a note from `agent-kit verify`.
+- **Dropped events are noticed.** A chain with its last events removed, or an emptied one, verified. `AuditChain.verify()` now checks the chain's own root, and `verify(expected_root=...)`, `restore(events, expected_root)` and the new `AuditChain.from_jsonl(text, expected_root)` check a root hash you kept. Run checkpoints store the root. The server compares each run with the event count and root hash its flush claimed, and the verify endpoint gives a `reason`. Runs without events no longer verify.
+- **A reused `Agent` keeps verifying.** Every run sent all earlier runs' events again, so agent-kit Cloud marked the second run as failed and fired an alert. Each run now has its own chain; `agent.audit` is the latest run's.
+
 ## [0.5.1] — 2026-09-21
 
 ### Fixed

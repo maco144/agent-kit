@@ -26,6 +26,7 @@ from app.compliance.retention import effective_retention, receipt_fields
 from app.models import AuditEvent, AuditRun, DeletionReceipt, LegalHold, Organization
 
 FORMAT = "agentkit-evidence-bundle/1"
+FORMAT_V2 = "agentkit-evidence-bundle/2"  # holds v2 audit chains, which verifiers <= 0.5.1 cannot check
 MAX_RUNS = 10_000
 _CHUNK = 500
 
@@ -65,8 +66,8 @@ async def build_bundle(
 
     verification_runs = []
     for run in runs:
-        ok, broken_seq, _, _ = verify_chain(events_by_run[run.run_id])
-        verification_runs.append({"run_id": run.run_id, "verified": ok, "broken_seq": broken_seq})
+        check = verify_chain(run, events_by_run[run.run_id])
+        verification_runs.append({"run_id": run.run_id, "verified": check.ok, "broken_seq": check.broken_seq})
 
     receipt_q = select(DeletionReceipt).where(
         DeletionReceipt.org_id == org.id, DeletionReceipt.deleted_at >= from_, DeletionReceipt.deleted_at < to
@@ -90,6 +91,7 @@ async def build_bundle(
                 "project": r.project,
                 "agent_name": r.agent_name,
                 "chain_origin": r.chain_origin,
+                "chain_version": r.chain_version,
                 "started_at": _iso(r.started_at),
                 "completed_at": _iso(r.completed_at),
                 "event_count": r.event_count,
@@ -127,7 +129,7 @@ async def build_bundle(
     days, source = effective_retention(org)
     kid, _ = await signing.active_key(db)
     manifest = {
-        "format": FORMAT,
+        "format": FORMAT_V2 if any(run.chain_version == 2 for run in runs) else FORMAT,
         "generated_at": datetime.utcnow().isoformat() + "Z",
         "org": {"id": org.id, "name": org.name, "tier": org.tier},
         "scope": {"from": from_.isoformat(), "to": to.isoformat(), "project": project, "agent_name": agent_name},

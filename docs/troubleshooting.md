@@ -56,6 +56,9 @@ A stream that closes before the provider finishes the message raises `ProviderEr
 **Root cause:** The Merkle chain stored server-side does not match what the SDK sent. This can happen due to:
 - Data corruption in transit (rare with HTTPS)
 - A bug that modified events after they were hashed but before they were shipped
+- Events that never arrived: the run recorded more events than are stored
+- An SDK at 0.5.1 or earlier running one `Agent` several times: it sent every earlier run's events again, so the second run failed. Upgrade the SDK
+- An SDK newer than the server: a server at 0.5.1 or earlier cannot verify v2 chains. Upgrade the server first
 - Tampering (the audit trail is designed to detect this)
 
 **Resolution steps:**
@@ -65,11 +68,11 @@ A stream that closes before the provider finishes the message raises `ProviderEr
    curl -H "Authorization: Bearer $AGENTKIT_API_KEY" \
      $AGENTKIT_BASE_URL/v1/audit/runs/{run_id}/verify
    ```
-   The response includes `broken_at_seq` — the sequence number of the first invalid event.
+   The response includes `reason` and `broken_at_seq` — the sequence number of the first invalid or missing event.
 
 2. **Compare with the local audit chain:**
    ```python
-   # If audit_enabled=True, the SDK holds the chain in memory during the run
+   # If audit_enabled=True, agent.audit holds the latest run's chain in memory
    result = await agent.run(...)
    chain_valid = agent.audit.verify()
    print(f"Local chain valid: {chain_valid}")
@@ -79,8 +82,9 @@ A stream that closes before the provider finishes the message raises `ProviderEr
 3. **Re-import from JSONL export.** If you exported the chain after the run, you can verify it offline:
    ```python
    from agent_kit.audit import AuditChain
-   chain = AuditChain.from_jsonl(open("audit.jsonl").read())
-   print(chain.verify())
+   # Raises AuditVerificationError if any field changed or any event is missing
+   chain = AuditChain.from_jsonl(open("audit.jsonl").read(), expected_root=result.audit_root_hash)
+   print(chain.version)  # 1 = written by agent-kit <= 0.5.1: tool names and event ids are not covered
    ```
 
 4. **Alert behaviour.** `audit_integrity_failure` alerts **never auto-resolve** — they require manual investigation and acknowledgement. This is by design: a tampered audit trail should not silently clear.

@@ -104,14 +104,20 @@ Runs asynchronously after ingest. Replicates `AuditChain.verify()` server-side:
 
 ```
 For each event in seq order:
-  expected_leaf = sha256(prev_root + event_type + payload_hash + timestamp.isoformat())
+  v2: expected_leaf = sha256(json([prev_root, event_id, event_type, actor, payload_hash, timestamp.isoformat()]))
+  v1: expected_leaf = sha256(prev_root + event_type + payload_hash + timestamp.isoformat())
   if expected_leaf != stored leaf_hash:
     mark run integrity = "failed"
     emit alert: AuditIntegrityFailure (if alerting configured)
     stop
   prev_root = leaf_hash
+Fail as well if there are no events, a seq is missing, the count differs from the flush's event_count,
+or the last leaf_hash differs from its final_root_hash.
 Mark run integrity = "verified"
 ```
+
+The genesis root (the first event's `prev_root`) names the format: `sha256("agentkit-audit-chain/2")` for v2,
+64 zeros for v1 (SDK <= 0.5.1). v1 leaves out `actor` and `event_id`, so v1 runs verify with `chain_version: 1`.
 
 A `"failed"` integrity status is immutable — it cannot be reset. The record is preserved for forensic purposes.
 

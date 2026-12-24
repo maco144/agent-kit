@@ -46,6 +46,7 @@ class RunCheckpoint(BaseModel):
     last_prompt_tokens: int
     last_prompt_chars: int
     audit_events: list[AuditEventRecord]
+    audit_root_hash: str | None = None  # None on checkpoints written by agent-kit <= 0.5.1
     pending: PendingTurn | None = None
     result: dict[str, Any] | None = None
     error: str | None = None
