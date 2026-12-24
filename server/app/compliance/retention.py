@@ -56,8 +56,8 @@ async def purge_expired(db: AsyncSession, now: datetime | None = None, batch_siz
             total += await _purge_org(org, db, current, batch_size)
             await db.commit()
         except Exception:
+            logger.exception("Audit purge failed for org %s", org_id)  # first: the rollback can fail too
             await db.rollback()
-            logger.exception("Audit purge failed for org %s", org_id)
     return total
 
 
