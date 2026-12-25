@@ -288,16 +288,22 @@ async def test_budgets_require_auth():
         assert (await anon.get("/v1/budgets")).status_code == 401
 
 
-@pytest.mark.parametrize("cost", ["Infinity", "-Infinity", "NaN", "1e999", '"inf"'])
-async def test_a_cost_that_is_not_finite_is_skipped(client, cost):
+@pytest.mark.parametrize("field, value", [
+    *(("cost_usd", cost) for cost in ("Infinity", "-Infinity", "NaN", "1e999", '"inf"', "-1.0")),
+    ("input_tokens", "-1"),
+    ("output_tokens", "-1"),
+])
+async def test_a_turn_with_an_impossible_number_is_skipped(client, field, value):
     await client.post("/v1/budgets", json={"name": "b", "period": "monthly", "limit_usd": 5.0})
-    run_id, agent = str(uuid.uuid4()), "odd-cost-agent"
-    good, bad = (make_turn_complete(run_id, agent=agent, cost_usd=c) for c in (1.5, -12345))
+    run_id, agent = str(uuid.uuid4()), "odd-number-agent"
+    good, bad = (make_turn_complete(run_id, agent=agent, **{"cost_usd": 1.5, field: n}) for n in (3, -12345))
     events = make_run_start(run_id, agent=agent), bad, good, make_run_complete(run_id, agent=agent)
     lines = "\n".join(json.dumps(e) for e in events)
-    resp = await client.post("/v1/events", content=lines.replace("-12345", cost).encode())
+    resp = await client.post("/v1/events", content=lines.replace("-12345", value).encode())
     assert (resp.status_code, resp.json()["accepted"]) == (202, 3)
 
-    assert (await client.get("/v1/metrics/summary")).json()["total_cost_usd"] == 1.5
+    summary = (await client.get("/v1/metrics/summary")).json()
+    expected = {"cost_usd": 1.5, "input_tokens": 100, "output_tokens": 50, field: 3}
+    assert {name: summary[f"total_{name}"] for name in expected} == expected
     (budget,) = (await client.get("/v1/budgets")).json()["budgets"]
-    assert (budget["spent_usd"], budget["tripped"]) == (1.5, False)
+    assert (budget["spent_usd"], budget["tripped"]) == (expected["cost_usd"], False)
