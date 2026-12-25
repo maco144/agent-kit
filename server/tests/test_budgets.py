@@ -224,6 +224,19 @@ async def test_ingest_trips_budget_and_patch_closes_it(client, db, org_and_key):
     assert firing.state == "resolved"
 
 
+async def test_a_run_longer_than_an_hour_keeps_its_budget_tripped(client):
+    run_id, agent = str(uuid.uuid4()), "long-agent"
+    await client.post("/v1/budgets", json={"name": "b", "period": "monthly", "limit_usd": 1.0, "agent_name": agent})
+    start = make_run_start(run_id, agent=agent)
+    start["occurred_at"] = (datetime.utcnow() - timedelta(hours=2)).isoformat()
+
+    await client.post("/v1/events", content=ndjson_body([start, make_turn_complete(run_id, agent=agent, cost_usd=1.25)]),
+                      headers=_headers())
+
+    (status,) = (await client.get("/v1/budgets")).json()["budgets"]
+    assert (status["spent_usd"], status["tripped"]) == (1.25, True)
+
+
 @pytest.mark.parametrize(("finish", "turns_field"), [(make_run_complete, "total_turns"), (make_run_error, "turn_count")])
 async def test_a_run_resumed_after_an_error_adds_its_new_turns(client, db, org_and_key, finish, turns_field):
     org, _ = org_and_key
