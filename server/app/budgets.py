@@ -3,8 +3,12 @@ Fleet budgets: calendar-period spend ceilings for matching agents.
 
 Spend = metric snapshots in the current UTC period + cost of unfinished runs active in it,
 so a runaway run counts before it finishes and a silent one keeps counting: its money is
-spent. evaluate_budgets() reconciles each budget's
-tripped state and fires / resolves budget_exceeded alerts on transitions only.
+spent. A run that goes on after a reset counts there only with what it spent since.
+evaluate_budgets() reconciles each budget's tripped state and fires / resolves
+budget_exceeded alerts on transitions only.
+
+A transition is committed for every rule before anything is sent. A firing that still owes its message
+is "pending" (then "firing") or "resolving" (then "resolved"); the worker retries only those.
 """
 
 from __future__ import annotations
@@ -17,12 +21,13 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import set_committed_value
 
-from app.models import ActiveRunCache, AgentMetricSnapshot, AlertRule, Budget
+from app.models import ActiveRunCache, AgentMetricSnapshot, AlertChannel, AlertFiring, AlertRule, Budget
 from app.runs import active_since
 
 logger = logging.getLogger("agentkit.cloud.budgets")
 
 PERIODS = ("daily", "weekly", "monthly")
+UNSENT = ("pending", "resolving")
 
 
 def period_start(period: str, now: datetime) -> datetime:
@@ -63,11 +68,12 @@ class BudgetStatus:
 async def budget_status(budget: Budget, db: AsyncSession, now: datetime) -> BudgetStatus:
     start = period_start(budget.period, now)
 
-    snapshots = select(func.coalesce(func.sum(AgentMetricSnapshot.cost_usd), 0.0)).where(
+    finished_cost = AgentMetricSnapshot.cost_usd + AgentMetricSnapshot.budget_shift_usd
+    snapshots = select(func.coalesce(func.sum(finished_cost), 0.0)).where(
         AgentMetricSnapshot.org_id == budget.org_id,
         AgentMetricSnapshot.bucket >= start,
     )
-    in_flight = select(func.coalesce(func.sum(ActiveRunCache.cost_so_far_usd), 0.0)).where(
+    in_flight = select(func.coalesce(func.sum(ActiveRunCache.unbooked_cost_usd), 0.0)).where(
         ActiveRunCache.org_id == budget.org_id,
         active_since(start),
     )
@@ -78,7 +84,9 @@ async def budget_status(budget: Budget, db: AsyncSession, now: datetime) -> Budg
         snapshots = snapshots.where(AgentMetricSnapshot.agent_name == budget.agent_name)
         in_flight = in_flight.where(ActiveRunCache.agent_name == budget.agent_name)
 
-    spent = float((await db.execute(snapshots)).scalar_one()) + float((await db.execute(in_flight)).scalar_one())
+    # One statement sees one moment: between two, a run that finishes would be in neither sum.
+    total = select(snapshots.scalar_subquery() + in_flight.scalar_subquery())
+    spent = float((await db.execute(total)).scalar_one())
     return BudgetStatus(
         budget=budget,
         spent_usd=spent,
@@ -92,20 +100,22 @@ async def budget_status(budget: Budget, db: AsyncSession, now: datetime) -> Budg
 async def evaluate_budgets(
     org_id: str, db: AsyncSession, now: datetime | None = None
 ) -> list[BudgetStatus]:
-    """Compute live status for every budget in the org and reconcile trip state + alerts."""
+    """Compute live status for every budget in the org and reconcile trip state + alerts. Commits."""
     current = now or datetime.utcnow()
     budgets = (await db.execute(select(Budget).where(Budget.org_id == org_id).order_by(Budget.created_at))).scalars().all()
     statuses = [await budget_status(b, db, current) for b in budgets]
 
+    unsent: list[AlertFiring] = []
     for status in statuses:
         budget = status.budget
         stale_trip = budget.tripped_at is not None and budget.tripped_at < status.period_start
         if status.tripped and (budget.tripped_at is None or stale_trip):
             if await _claim(budget, current, db):
-                await _fire(status, db)
+                unsent += await _record_trip(status, db)
         elif not status.tripped and budget.tripped_at is not None:
             if await _claim(budget, None, db):
-                await resolve_budget_alerts(org_id, budget.id, db, any_tripped=any(s.tripped for s in statuses))
+                unsent += await _record_close(org_id, budget.id, db, any_tripped=any(s.tripped for s in statuses))
+    await _commit_and_send(unsent, db)
     return statuses
 
 
@@ -131,14 +141,8 @@ async def _claim(budget: Budget, tripped_at: datetime | None, db: AsyncSession) 
 async def resolve_budget_alerts(
     org_id: str, budget_id: str, db: AsyncSession, any_tripped: bool = False
 ) -> None:
-    """Resolve alerts for one budget; wildcard rules resolve only when no budget is tripped."""
-    from app.alerting.evaluator import resolve_active_firings, rule_savepoint
-
-    for rule in await _rules(org_id, db):
-        target = rule.config.get("budget_id")
-        if target == budget_id or (target == "*" and not any_tripped):
-            async with rule_savepoint(rule, db):
-                await resolve_active_firings(rule, db)
+    """Resolve alerts for one budget; wildcard rules resolve only when no budget is tripped. Commits."""
+    await _commit_and_send(await _record_close(org_id, budget_id, db, any_tripped), db)
 
 
 async def evaluate_all_budgets(db: AsyncSession, now: datetime | None = None) -> None:
@@ -146,17 +150,21 @@ async def evaluate_all_budgets(db: AsyncSession, now: datetime | None = None) ->
     org_ids = (await db.execute(select(Budget.org_id).distinct())).scalars().all()
     for org_id in org_ids:
         try:
-            async with db.begin_nested():  # one org's failure rolls back only that org
-                await evaluate_budgets(org_id, db, now)
+            await evaluate_budgets(org_id, db, now)
         except Exception as exc:
+            await db.rollback()  # only this org: the others are committed
             logger.warning("Budget evaluation failed for org %s: %s", org_id, exc)
 
 
-async def _fire(status: BudgetStatus, db: AsyncSession) -> None:
-    from app.alerting.evaluator import _create_firing, rule_savepoint
+async def retry_unsent_alerts(db: AsyncSession) -> None:
+    """Background worker entry point: send the budget alerts that failed, oldest first."""
+    unsent = select(AlertFiring.id).where(AlertFiring.state.in_(UNSENT)).order_by(AlertFiring.fired_at)
+    for firing_id in (await db.scalars(unsent)).all():
+        await _send(firing_id, db)
 
+
+async def _record_trip(status: BudgetStatus, db: AsyncSession) -> list[AlertFiring]:
     budget = status.budget
-    now = datetime.utcnow()
     context = {
         "budget_id": budget.id,
         "budget_name": budget.name,
@@ -168,12 +176,90 @@ async def _fire(status: BudgetStatus, db: AsyncSession) -> None:
         "resets_at": status.resets_at.isoformat(),
         "type": "budget_exceeded",
     }
-    for rule in await _rules(budget.org_id, db):
-        if rule.config.get("budget_id") in (budget.id, "*"):
-            if rule.muted_until and rule.muted_until > now:
-                continue
-            async with rule_savepoint(rule, db):
-                await _create_firing(rule, context, db)
+    await _drop_pending(budget.org_id, budget.id, db)  # from the previous period
+    firings = [AlertFiring(rule_id=rule.id, org_id=rule.org_id, state="pending", context=context)
+               for rule in await _rules(budget.org_id, db) if _notifies(rule, budget.id)]
+    db.add_all(firings)
+    return firings
+
+
+async def _record_close(org_id: str, budget_id: str, db: AsyncSession, any_tripped: bool) -> list[AlertFiring]:
+    from app.alerting.evaluator import _active_firings
+
+    await _drop_pending(org_id, budget_id, db)  # never announced, so there is nothing to resolve
+    firings: list[AlertFiring] = []
+    for rule in await _rules(org_id, db):
+        target = rule.config.get("budget_id")
+        if target == budget_id or (target == "*" and not any_tripped):
+            firings += await _active_firings(rule.id, db)
+    for firing in firings:
+        firing.state = "resolving"
+        firing.resolved_at = datetime.utcnow()
+    return firings
+
+
+async def _drop_pending(org_id: str, budget_id: str, db: AsyncSession) -> None:
+    # Locked: a firing that is being sent right now is no longer pending once the lock is free
+    pending = await db.scalars(
+        select(AlertFiring)
+        .where(AlertFiring.org_id == org_id, AlertFiring.state == "pending")
+        .order_by(AlertFiring.id)
+        .with_for_update()
+    )
+    for firing in pending.all():
+        if firing.context["budget_id"] == budget_id:
+            await db.delete(firing)
+
+
+async def _commit_and_send(firings: list[AlertFiring], db: AsyncSession) -> None:
+    await db.commit()  # if this fails, nothing was sent and the whole transition can be repeated
+    for firing_id in [f.id for f in firings]:
+        await _send(firing_id, db)
+
+
+async def _send(firing_id: str, db: AsyncSession) -> None:
+    """
+    Send what a firing still owes. If its rule fails, nothing was sent and the firing stays unsent.
+    The new state is committed first: a crash right after it can lose the message, but never repeats it.
+    """
+    from app.alerting.dispatch import notify, rule_channels
+    from app.alerting.evaluator import _get_active_firing, rule_savepoint
+
+    # Locked and read again: another process may have sent it or closed the budget
+    row = (await db.execute(
+        select(AlertRule, AlertFiring)
+        .join(AlertFiring, AlertFiring.rule_id == AlertRule.id)
+        .where(AlertFiring.id == firing_id, AlertFiring.state.in_(UNSENT))
+        .with_for_update(of=AlertFiring)
+        .execution_options(populate_existing=True)
+    )).one_or_none()
+    if row is None:
+        return
+    rule, firing = row
+    channels: list[AlertChannel] = []
+    async with rule_savepoint(rule, db):
+        if firing.state == "resolving":
+            firing.state = event = "resolved"
+            channels = await rule_channels(rule, db) if rule.enabled else []
+        elif not _notifies(rule, firing.context["budget_id"]) or await _get_active_firing(rule.id, db):
+            await db.delete(firing)  # muted or changed since, or another budget already set off this rule
+        elif not await _owes_resolved(rule.id, db):  # else it waits: the older message goes first
+            firing.state = event = "firing"
+            channels = await rule_channels(rule, db)
+    await db.commit()
+    if channels:
+        await notify(channels, rule, firing, f"alert.{event}", db)
+        await db.commit()
+
+
+async def _owes_resolved(rule_id: str, db: AsyncSession) -> bool:
+    resolving = select(AlertFiring.id).where(AlertFiring.rule_id == rule_id, AlertFiring.state == "resolving")
+    return (await db.scalars(resolving.limit(1))).first() is not None
+
+
+def _notifies(rule: AlertRule, budget_id: str) -> bool:
+    muted = rule.muted_until is not None and rule.muted_until > datetime.utcnow()
+    return rule.enabled and not muted and rule.config.get("budget_id") in (budget_id, "*")
 
 
 async def _rules(org_id: str, db: AsyncSession) -> list[AlertRule]:

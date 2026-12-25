@@ -168,6 +168,7 @@ async def _build_metrics(
     result = await db.execute(
         select(AgentMetricSnapshot).where(
             AgentMetricSnapshot.org_id == org_id,
+            AgentMetricSnapshot.runs_total > 0,  # other rows are for budgets only
             AgentMetricSnapshot.bucket >= since,
             AgentMetricSnapshot.bucket <= now,
         )
@@ -303,6 +304,7 @@ async def _build_agents(
     result = await db.execute(
         select(AgentMetricSnapshot).where(
             AgentMetricSnapshot.org_id == org_id,
+            AgentMetricSnapshot.runs_total > 0,  # other rows are for budgets only
             AgentMetricSnapshot.bucket >= since,
         )
     )

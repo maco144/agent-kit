@@ -5,12 +5,12 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
-from app.models import MAX_CALL_TOKENS, ActiveRunCache, AuditEvent, AuditRun, CloudEventLog
-from app.otlp.assembler import IDLE_TIMEOUT, run_id_for_trace
-from app.otlp.decode import JSON, PROTOBUF
+from app.models import MAX_CALL_TOKENS, ActiveRunCache, AgentMetricSnapshot, AuditEvent, AuditRun, CloudEventLog
+from app.otlp.assembler import IDLE_TIMEOUT, assemble, run_id_for_trace
+from app.otlp.decode import JSON, PROTOBUF, decode_request
 from tests.otlp_helpers import SpanSpec, json_body, new_trace_id, protobuf_body, recent_ns
 
 RESOURCE = {"service.name": "support-svc", "agentkit.project": "otlp"}
@@ -191,6 +191,33 @@ async def test_idle_runs_are_finalized_on_a_later_request(client, db):
     await db.refresh(run)
     assert run.completed_at is not None and run.integrity == "verified"
     assert (await audit_types(db, trace_id))[-1] == "agent_complete"
+
+
+async def test_spend_before_midnight_stays_on_its_day_under_the_final_agent_name(client, db):
+    trace_id = new_trace_id()
+    _, agent, chat1, tool, _ = agent_trace(trace_id)
+    await post(client, [chat1])
+    cache = (await db.execute(select(ActiveRunCache).where(ActiveRunCache.run_id == run_id_for_trace(trace_id)))).scalar_one()
+    midnight = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    cache.last_event_at = midnight - timedelta(minutes=1)
+
+    batch = decode_request(protobuf_body([tool], RESOURCE), PROTOBUF)
+    await assemble(batch.spans, cache.org_id, db, midnight + timedelta(minutes=1))
+
+    assert cache.cost_so_far_usd > 0
+    assert (cache.booked_cost_usd, cache.unbooked_cost_usd) == (cache.cost_so_far_usd, 0.0)
+
+    async def booked() -> dict[str, float]:
+        snap = AgentMetricSnapshot
+        rows = await db.execute(select(snap.agent_name, func.sum(snap.budget_shift_usd)).where(
+            snap.org_id == cache.org_id, snap.bucket >= midnight - timedelta(days=1), snap.bucket < midnight,
+        ).group_by(snap.agent_name))
+        return dict(map(tuple, rows))
+
+    assert await booked() == {"support-svc": cache.cost_so_far_usd}
+    batch = decode_request(protobuf_body([agent], RESOURCE), PROTOBUF)  # names the run
+    await assemble(batch.spans, cache.org_id, db, midnight + timedelta(minutes=2))
+    assert await booked() == {"support-svc": 0.0, "support": cache.cost_so_far_usd}
 
 
 async def test_late_span_extends_the_chain_but_not_metrics(client, db):

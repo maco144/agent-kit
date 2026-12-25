@@ -6,7 +6,7 @@ import gzip
 import json
 import logging
 import math
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit_chain import chain_version, verify_run
 from app.auth import get_current_org
-from app.budgets import evaluate_after_ingest
+from app.budgets import evaluate_after_ingest, period_start
 from app.database import Base, get_db
 from app.models import (
     MAX_CALL_TOKENS,
@@ -38,7 +38,7 @@ logger = logging.getLogger("agentkit.cloud.ingest")
 # Counted even without a readable payload. An audit log or breaker state is not: an empty one would raise a
 # false tamper alert or hide an open breaker.
 RUN_EVENTS = ("run_start", "turn_complete", "run_complete", "run_error")
-MAX_INT32 = 2**31 - 1  # total_duration_ms and total_turns are 32-bit columns
+MAX_INT32 = 2**31 - 1  # the most turns, or milliseconds, one run may add to the 64-bit totals
 
 
 @router.post("", response_model=IngestResponse, status_code=status.HTTP_202_ACCEPTED)
@@ -81,14 +81,14 @@ async def ingest_events(
         try:
             # A savepoint per event: a failed flush rolls back only that event, not the whole batch
             async with db.begin_nested():
-                await _process_event(raw, org.id, db)
+                holds_metric_row = await _process_event(raw, org.id, db)
             accepted += 1
             if raw.get("event_type") == "audit_flush":
                 audit_run_ids.add(raw.get("run_id", ""))
         except Exception:
             logger.warning("Skipped malformed %s event %s", raw.get("event_type"), raw.get("event_id"), exc_info=True)
             continue
-        if raw.get("event_type") in ("run_complete", "run_error"):
+        if holds_metric_row:
             # Release the metric row now: batches finishing the same agents in another order would deadlock
             await db.commit()
 
@@ -129,14 +129,14 @@ def _finite_json(value: Any) -> Any:
 
 
 def _turn_count(value: object) -> int:
-    """A reported number of turns; 0 for anything that is not a non-negative whole number the column can hold."""
+    """A reported number of turns; 0 for anything that is not a non-negative whole number up to MAX_INT32."""
     if isinstance(value, float) and value.is_integer():  # never true for Infinity and NaN
         value = int(value)
     return value if type(value) is int and 0 <= value <= MAX_INT32 else 0  # type(): a bool is an int too
 
 
-async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> None:
-    """Store a single event and handle type-specific processing."""
+async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> bool:
+    """Store a single event and handle type-specific processing. True if it wrote to a metric row."""
     event_type = raw.get("event_type", "")
     if event_type in RUN_EVENTS and not isinstance(raw.get("payload", {}), dict):
         logger.warning("Payload of %s event %s is not an object: using an empty one", event_type, raw.get("event_id"))
@@ -159,7 +159,7 @@ async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> None:
     if existing.scalar_one_or_none() is not None:
         # A repeat must not count twice; a repeated audit_flush may still fill in missing audit events
         if event_id and event_type != "audit_flush":
-            return
+            return False
     else:
         db.add(CloudEventLog(
             event_id=event_id,
@@ -179,15 +179,18 @@ async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> None:
         await _handle_run_start(raw, org_id, occurred_at, db)
     elif event_type == "run_complete":
         await _handle_run_complete(raw, org_id, occurred_at, db)
+        return True
     elif event_type == "turn_complete":
         # As sent: an infinite cost must be refused, not read as a missing one
-        await _handle_turn_complete({**raw, "payload": sent_payload}, org_id, occurred_at, db)
+        return await _handle_turn_complete({**raw, "payload": sent_payload}, org_id, occurred_at, db)
     elif event_type == "run_error":
         await _handle_run_error(raw, org_id, occurred_at, db)
+        return True
     elif event_type == "circuit_state_change":
         await _handle_circuit_state_change(raw, org_id, occurred_at, db)
     elif event_type == "tool_output_flagged":
         await _handle_tool_output_flagged(raw, org_id, db)
+    return False
 
 
 async def _ensure_active_run(raw: dict, org_id: str, started_at: datetime, db: AsyncSession) -> ActiveRunCache:
@@ -294,23 +297,70 @@ async def _handle_run_complete(
     await _upsert_metric_snapshot(run_id, org_id, occurred_at, total_turns, success=True, db=db)
 
 
-async def _handle_turn_complete(raw: dict, org_id: str, occurred_at: datetime, db: AsyncSession) -> None:
+async def _handle_turn_complete(raw: dict, org_id: str, occurred_at: datetime, db: AsyncSession) -> bool:
     payload = raw.get("payload", {})
     cost_usd = float(payload.get("cost_usd") or 0.0)
     input_tokens = int(payload.get("input_tokens") or 0)
     output_tokens = int(payload.get("output_tokens") or 0)
-    # An infinite cost would stay in every total it is added to; a negative number would lower them
-    if (not math.isfinite(cost_usd) or min(cost_usd, input_tokens, output_tokens) < 0
+    # An infinite cost would stay in every total it is added to; a negative number would lower them. Only the
+    # SDK's reconciliation turn may: it corrects the run's cost to the lower total its harness reported.
+    if (not math.isfinite(cost_usd) or (cost_usd < 0 and payload.get("reconciliation") is not True)
+            or min(input_tokens, output_tokens) < 0
             or max(input_tokens, output_tokens) > MAX_CALL_TOKENS):
         raise ValueError(f"impossible cost or token count: {cost_usd}, {input_tokens}, {output_tokens}")
     # A run resumed after run_error sends no new run_start. Its new row starts at 0: the earlier
     # cost is already in a metric snapshot, and the next snapshot adds only the new turns.
     cache = await _ensure_active_run(raw, org_id, occurred_at, db)
+    booked = await record_activity(cache, datetime.utcnow(), db)
     cache.turns_so_far += 1
     cache.input_tokens += input_tokens
     cache.output_tokens += output_tokens
-    cache.cost_so_far_usd += cost_usd
-    cache.last_event_at = datetime.utcnow()  # fleet budgets count the run in this period
+    cache.cost_so_far_usd = max(0.0, cache.cost_so_far_usd + cost_usd)  # a correction cannot lower other runs' cost
+    return booked
+
+
+async def record_activity(cache: ActiveRunCache, now: datetime, db: AsyncSession) -> bool:
+    """Set the run's last activity: fleet budgets count it in this period. True if it wrote to a metric row."""
+    booked = await book_earlier_days(cache, now, db)
+    cache.last_event_at = now
+    return booked
+
+
+async def book_earlier_days(cache: ActiveRunCache, now: datetime, db: AsyncSession) -> bool:
+    """On a run's first activity of a new day, record its spend so far in the minute of its last turn, for budgets
+    only. Every budget period starts at the start of a day. True if it wrote to a metric row."""
+    today = period_start("daily", now)
+    if (cache.last_event_at or cache.started_at) >= today:
+        return False
+    # Reload it: a parallel request may have just done this
+    await find_active_run(cache.org_id, cache.run_id, db, lock=True)
+    last_active = cache.last_event_at or cache.started_at  # release 0.5.2 did not record SDK turns' time
+    if last_active >= today:
+        return False
+    spent = cache.unbooked_cost_usd
+    cache.booked_cost_usd = cache.cost_so_far_usd
+    if spent:
+        await _add_to_snapshot(cache.org_id, cache.project, cache.agent_name, cache.model, last_active,
+                               {"budget_shift_usd": spent}, db)
+    return spent > 0
+
+
+async def rename_run(cache: ActiveRunCache, agent_name: str, db: AsyncSession) -> bool:
+    """Give an unfinished run another agent name, and move its booked spend to that name's budgets. That spend
+    counts on the day before the last activity, also when the run began earlier. True if it wrote to metric rows."""
+    if agent_name == cache.agent_name:
+        return False
+    await find_active_run(cache.org_id, cache.run_id, db, lock=True)
+    booked, old_name = cache.booked_cost_usd, cache.agent_name
+    cache.agent_name = agent_name
+    if not booked or cache.last_event_at is None or agent_name == old_name:
+        return False
+    day_before = period_start("daily", cache.last_event_at) - timedelta(minutes=1)
+    # In name order: two requests locking the same two rows in another order would deadlock
+    for name, shift in sorted({old_name: -booked, agent_name: booked}.items()):
+        await _add_to_snapshot(cache.org_id, cache.project, name, cache.model, day_before,
+                               {"budget_shift_usd": shift}, db)
+    return True
 
 
 async def _handle_run_error(
@@ -380,7 +430,9 @@ async def _upsert_metric_snapshot(
 ) -> None:
     """Aggregate run metrics into the minute bucket and clean up ActiveRunCache."""
     # Read accumulated data from ActiveRunCache
-    cache = await find_active_run(org_id, run_id, db)
+    cache = await find_active_run(org_id, run_id, db, lock=True)
+    if cache is not None:
+        await book_earlier_days(cache, occurred_at, db)
 
     project = cache.project if cache else "default"
     agent_name = cache.agent_name if cache else ""
@@ -393,30 +445,35 @@ async def _upsert_metric_snapshot(
     if not 0 <= duration_ms <= MAX_INT32:  # e.g. one of the two is an arrival time: count the run without it
         duration_ms = 0
 
-    # Bucket = current minute
-    bucket = occurred_at.replace(second=0, microsecond=0)
-
-    # One atomic statement: concurrent requests add to the same row without losing runs
-    key = {"org_id": org_id, "project": project, "agent_name": agent_name, "model": model, "bucket": bucket}
-    added = {
+    await _add_to_snapshot(org_id, project, agent_name, model, occurred_at, {
         "runs_total": 1,
         "runs_success": int(success),
         "runs_error": int(not success),
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "cost_usd": cost_usd,
+        "budget_shift_usd": cache.unbooked_cost_usd - cost_usd if cache else 0.0,
         "total_turns": total_turns,
         "total_duration_ms": duration_ms,
-    }
+    }, db)
+
+    # Remove from active cache
+    if cache is not None:
+        await db.delete(cache)
+
+
+async def _add_to_snapshot(
+    org_id: str, project: str, agent_name: str, model: str, at: datetime, added: dict[str, float], db: AsyncSession
+) -> None:
+    """Add to the metric row of that minute, creating it when there is none."""
+    # One atomic statement: concurrent requests add to the same row without losing runs
+    key = {"org_id": org_id, "project": project, "agent_name": agent_name, "model": model,
+           "bucket": at.replace(second=0, microsecond=0)}
     stmt = _insert(AgentMetricSnapshot, db).values(**key, **added)
     await db.execute(stmt.on_conflict_do_update(
         index_elements=list(key),
         set_={name: getattr(AgentMetricSnapshot, name) + stmt.excluded[name] for name in added},
     ))
-
-    # Remove from active cache
-    if cache is not None:
-        await db.delete(cache)
 
 
 async def _handle_audit_flush(raw: dict, org_id: str, db: AsyncSession) -> None:

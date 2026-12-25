@@ -38,6 +38,9 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection):  # type: ignore[no-untyped-def]
+    if connection.dialect.name == "sqlite":
+        # Python's driver opens no transaction before DDL: a failed run would keep half of its changes
+        connection.exec_driver_sql("BEGIN")
     context.configure(connection=connection, target_metadata=target_metadata)
     with context.begin_transaction():
         context.run_migrations()

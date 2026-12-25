@@ -16,15 +16,18 @@ from sqlalchemy import (
     Integer,
     String,
     UniqueConstraint,
+    case,
 )
+from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.types import JSON
 
 from app.database import Base
 
 # The most tokens one model call may report. The 64-bit totals hold 4 billion such calls.
 MAX_CALL_TOKENS = 2**31 - 1
-TOKEN_TOTAL = BigInteger().with_variant(Integer, "sqlite")  # SQLite's INTEGER already holds 64 bits
+BIG_TOTAL = BigInteger().with_variant(Integer, "sqlite")  # SQLite's INTEGER already holds 64 bits
 
 
 def _uuid() -> str:
@@ -180,11 +183,24 @@ class ActiveRunCache(Base):
     started_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     prompt_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     turns_so_far: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    input_tokens: Mapped[int] = mapped_column(TOKEN_TOTAL, nullable=False, default=0)
-    output_tokens: Mapped[int] = mapped_column(TOKEN_TOTAL, nullable=False, default=0)
+    input_tokens: Mapped[int] = mapped_column(BIG_TOTAL, nullable=False, default=0)
+    output_tokens: Mapped[int] = mapped_column(BIG_TOTAL, nullable=False, default=0)
     cost_so_far_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    # The part of cost_so_far_usd spent before the day of the last turn: budgets count it on those days
+    booked_cost_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     last_event_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     failure_message: Mapped[str | None] = mapped_column(String(500), nullable=True)
+
+    @hybrid_property
+    def unbooked_cost_usd(self) -> float:
+        """What the run spent on the day of its last turn; a correction of earlier spend cannot make it negative."""
+        return max(0.0, self.cost_so_far_usd - self.booked_cost_usd)
+
+    @unbooked_cost_usd.inplace.expression
+    @classmethod
+    def _unbooked_cost_usd(cls) -> ColumnElement[float]:
+        cost = cls.cost_so_far_usd - cls.booked_cost_usd
+        return case((cost > 0, cost), else_=0.0)
 
 
 class AgentMetricSnapshot(Base):
@@ -203,11 +219,14 @@ class AgentMetricSnapshot(Base):
     runs_total: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     runs_success: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     runs_error: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    input_tokens: Mapped[int] = mapped_column(TOKEN_TOTAL, nullable=False, default=0)
-    output_tokens: Mapped[int] = mapped_column(TOKEN_TOTAL, nullable=False, default=0)
+    input_tokens: Mapped[int] = mapped_column(BIG_TOTAL, nullable=False, default=0)
+    output_tokens: Mapped[int] = mapped_column(BIG_TOTAL, nullable=False, default=0)
     cost_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
-    total_turns: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    total_duration_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # Budgets count cost_usd plus this: a run's whole cost is in the bucket it ended in, and this moves the
+    # part spent on earlier days to those days
+    budget_shift_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    total_turns: Mapped[int] = mapped_column(BIG_TOTAL, nullable=False, default=0)
+    total_duration_ms: Mapped[int] = mapped_column(BIG_TOTAL, nullable=False, default=0)
 
     __table_args__ = (
         UniqueConstraint(
@@ -291,7 +310,7 @@ class AlertFiring(Base):
     rule_id: Mapped[str] = mapped_column(String(36), ForeignKey("alert_rules.id"), nullable=False)
     org_id: Mapped[str] = mapped_column(String(36), nullable=False)
     state: Mapped[str] = mapped_column(String(16), nullable=False, default="firing")
-    # firing | resolved | acked
+    # firing | resolved | acked; a budget alert whose message is not sent yet: pending | resolving
     fired_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=_now)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     acked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
