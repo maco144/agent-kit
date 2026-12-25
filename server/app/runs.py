@@ -27,3 +27,8 @@ async def find_active_run(org_id: str, run_id: str, db: AsyncSession) -> ActiveR
         select(ActiveRunCache).where(ActiveRunCache.org_id == org_id, ActiveRunCache.run_id == run_id)
     )
     return result.scalar_one_or_none()
+
+
+def active_since(cutoff: datetime) -> ColumnElement[bool]:
+    """In-progress runs whose last turn, or start when there is none yet, is at or after the cutoff."""
+    return func.coalesce(ActiveRunCache.last_event_at, ActiveRunCache.started_at) >= cutoff

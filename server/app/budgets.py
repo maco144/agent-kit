@@ -1,8 +1,9 @@
 """
 Fleet budgets: calendar-period spend ceilings for matching agents.
 
-Spend = metric snapshots in the current UTC period + cost of in-flight runs, so a
-runaway run counts before it finishes. evaluate_budgets() reconciles each budget's
+Spend = metric snapshots in the current UTC period + cost of unfinished runs active in it,
+so a runaway run counts before it finishes and a silent one keeps counting: its money is
+spent. evaluate_budgets() reconciles each budget's
 tripped state and fires / resolves budget_exceeded alerts on transitions only.
 """
 
@@ -16,7 +17,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import ActiveRunCache, AgentMetricSnapshot, AlertRule, Budget
-from app.runs import is_active
+from app.runs import active_since
 
 logger = logging.getLogger("agentkit.cloud.budgets")
 
@@ -67,7 +68,7 @@ async def budget_status(budget: Budget, db: AsyncSession, now: datetime) -> Budg
     )
     in_flight = select(func.coalesce(func.sum(ActiveRunCache.cost_so_far_usd), 0.0)).where(
         ActiveRunCache.org_id == budget.org_id,
-        is_active(now),
+        active_since(start),
     )
     if budget.project != "*":
         snapshots = snapshots.where(AgentMetricSnapshot.project == budget.project)

@@ -611,7 +611,9 @@ Sets `state = "acked"`. The alert remains visible until resolved.
 
 ## Budgets
 
-Spend ceilings that stop agents. A budget covers matching agents (`project` and `agent_name`, `*` = any) over a UTC calendar period — `daily` (resets 00:00), `weekly` (Monday 00:00), or `monthly` (the 1st). Spend is the period's completed-run cost plus the cost so far of runs still in flight, so a runaway run counts before it finishes.
+Spend ceilings that stop agents. A budget covers matching agents (`project` and `agent_name`, `*` = any) over a UTC calendar period — `daily` (resets 00:00), `weekly` (Monday 00:00), or `monthly` (the 1st). Spend is the period's completed-run cost plus the cost so far of unfinished runs, so a runaway run counts before it finishes.
+
+An unfinished run counts until the period of its last turn ends, however long it is silent, for example while it waits for an approval: the money is already spent. A crashed run that never reports its end counts the same way, so **it can hold a tripped budget closed to new model calls until the period resets or you raise the limit**. A run that continues in a later period counts there with its whole cost.
 
 A budget **trips** when spend reaches `limit_usd` and stays tripped until the period resets or the limit is raised above current spend. SDKs with `AgentConfig(enforce_budgets=True)` (and the Claude / OpenAI adapters with enforcement enabled) refuse the next model call while a budget covering them is tripped; [how far spend can pass the limit](cloud-quickstart.md#stop-runaway-spend) is stated in the quickstart. Budgets are re-evaluated after every ingest batch, on reads and edits, and every 60 seconds by the alert worker.
 
