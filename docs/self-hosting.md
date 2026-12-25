@@ -62,7 +62,14 @@ Interactive API docs at `http://localhost:8000/docs`. For the alert worker in th
 
 ### Upgrading
 
-Back up the database, then run `alembic upgrade head`. A SQLite database whose tables the server created itself (no
+Back up the database, stop the API and worker, then run `alembic upgrade head` and start them again. A server that keeps
+running while a migration changes its tables can lose events. With Docker Compose, in `server/`:
+
+```bash
+docker compose build && docker compose stop api worker && docker compose up -d
+```
+
+A SQLite database whose tables the server created itself (no
 `alembic upgrade` before) first has to be marked with the version it was made by; for 0.5.1 that is:
 
 ```bash
@@ -256,6 +263,8 @@ Migration history:
 | `005` | OTLP ingest: `audit_runs.chain_origin`, `active_run_cache.last_event_at` / `failure_message` |
 | `006` | Fleet budgets: `budgets` |
 | `007` | Compliance: `signing_keys`, `legal_holds`, `deletion_receipts`, `organizations.audit_retention_days` |
+| `008` | Run and event ids unique per organization; `api_keys.scope` |
+| `009` | 64-bit token totals in `active_run_cache` and `agent_metric_snapshots` |
 
 ---
 

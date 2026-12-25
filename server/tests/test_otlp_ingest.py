@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from app.models import ActiveRunCache, AuditEvent, AuditRun, CloudEventLog
+from app.models import MAX_CALL_TOKENS, ActiveRunCache, AuditEvent, AuditRun, CloudEventLog
 from app.otlp.assembler import IDLE_TIMEOUT, run_id_for_trace
 from app.otlp.decode import JSON, PROTOBUF
 from tests.otlp_helpers import SpanSpec, json_body, new_trace_id, protobuf_body, recent_ns
@@ -227,7 +227,7 @@ async def test_retried_batches_are_idempotent(client, db):
 
 
 @pytest.mark.parametrize("field", ["input_tokens", "cache_write.input_tokens"])
-@pytest.mark.parametrize("count", [1.7e308, float("inf"), 2**31])
+@pytest.mark.parametrize("count", [1.7e308, float("inf"), MAX_CALL_TOKENS + 1])
 async def test_an_impossible_token_count_does_not_lose_the_export(client, db, field, count):
     odd, normal = agent_trace(new_trace_id()), agent_trace(new_trace_id())
     odd[2].attributes[f"gen_ai.usage.{field}"] = count

@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from app.models import MAX_CALL_TOKENS
 from app.otlp.decode import RawSpan
 
 _SEMCONV_KINDS = {
@@ -124,4 +125,4 @@ def _int(value: Any) -> int:
         count = int(value)
     except (TypeError, ValueError, OverflowError):  # OverflowError: infinity
         return 0
-    return count if 0 <= count < 2**31 else 0  # the database columns hold 32 bits
+    return count if 0 <= count <= MAX_CALL_TOKENS else 0

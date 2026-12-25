@@ -18,7 +18,7 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
-from app.models import AgentMetricSnapshot
+from app.models import MAX_CALL_TOKENS, AgentMetricSnapshot
 from app.otlp.decode import PROTOBUF
 from tests.conftest import SERVER_DIR, free_port, needs_postgres, new_org
 from tests.otlp_helpers import SpanSpec, new_trace_id, protobuf_body, recent_ns
@@ -48,8 +48,9 @@ def server_url(postgres_url, tmp_path_factory):
         server.wait(timeout=30)
 
 
-async def _recorded(server_url: str, postgres_url: str, path: str, headers: dict, bodies: list[bytes]) -> dict:
-    """Post all bodies at once; return {agent: (runs_total, runs_success, cost_usd)} as recorded."""
+async def _recorded(server_url: str, postgres_url: str, path: str, headers: dict, bodies: list[bytes],
+                    columns: tuple[str, ...] = ("runs_total", "runs_success", "cost_usd")) -> dict:
+    """Post all bodies at once; return {agent: the sum of each column} as recorded."""
     engine = create_async_engine(postgres_url)
     try:
         async with AsyncSession(engine, expire_on_commit=False) as db:
@@ -62,7 +63,7 @@ async def _recorded(server_url: str, postgres_url: str, path: str, headers: dict
         assert {r.status_code for r in responses} <= {200, 202}
 
         snap = AgentMetricSnapshot
-        totals = (select(snap.agent_name, func.sum(snap.runs_total), func.sum(snap.runs_success), func.sum(snap.cost_usd))
+        totals = (select(snap.agent_name, *(func.sum(getattr(snap, column)) for column in columns))
                   .where(snap.org_id == org.id).group_by(snap.agent_name))
         async with AsyncSession(engine) as db:
             return {agent: tuple(rest) for agent, *rest in (await db.execute(totals)).all()}
@@ -70,22 +71,24 @@ async def _recorded(server_url: str, postgres_url: str, path: str, headers: dict
         await engine.dispose()
 
 
-def _run(agent: str) -> list[dict]:
-    """The events of one finished 1 dollar run; the fixed time puts every run in one bucket."""
+def _run(agent: str, turns: int = 1, **tokens: int) -> list[dict]:
+    """The events of one finished run of 1 dollar turns; the fixed time puts every run in one bucket."""
     run_id = str(uuid.uuid4())
-    events = [make_run_start(run_id, agent=agent), make_turn_complete(run_id, agent=agent, cost_usd=1.0),
+    events = [make_run_start(run_id, agent=agent),
+              *(make_turn_complete(run_id, agent=agent, cost_usd=1.0, **tokens) for _ in range(turns)),
               make_run_complete(run_id, agent=agent)]
     return [{**event, "occurred_at": "2026-01-01T12:00:30"} for event in events]
 
 
-def _trace(agent: str, start_ns: int) -> list[SpanSpec]:
+def _trace(agent: str, start_ns: int, turns: int = 1, input_tokens: int = 200_000, output_tokens: int = 0) -> list[SpanSpec]:
     """The same as OTLP spans: claude-opus-5 input costs 5 dollars per million tokens."""
     root = SpanSpec(new_trace_id(), f"invoke_agent {agent}",
                     {"gen_ai.operation.name": "invoke_agent", "gen_ai.agent.name": agent}, start_ns=start_ns)
-    chat = SpanSpec(root.trace_id, "chat", {"gen_ai.operation.name": "chat", "gen_ai.request.model": "claude-opus-5",
-                                            "gen_ai.usage.input_tokens": 200_000},
-                    parent=root.span_id, start_ns=start_ns, duration_ms=1)
-    return [chat, root]
+    chats = [SpanSpec(root.trace_id, "chat", {"gen_ai.operation.name": "chat", "gen_ai.request.model": "claude-opus-5",
+                                              "gen_ai.usage.input_tokens": input_tokens,
+                                              "gen_ai.usage.output_tokens": output_tokens},
+                      parent=root.span_id, start_ns=start_ns, duration_ms=1) for _ in range(turns)]
+    return [*chats, root]
 
 
 async def test_every_concurrent_run_is_counted(server_url, postgres_url):
@@ -118,3 +121,18 @@ async def test_trace_exports_finishing_agents_in_opposite_order_are_counted(serv
     bodies = [protobuf_body(_trace(first, now) + _trace(second, now)) for first, second in OPPOSITE_ORDERS]
     headers = {"Content-Type": PROTOBUF}
     assert await _recorded(server_url, postgres_url, "/v1/traces", headers, bodies) == BOTH_COUNTED
+
+
+@pytest.mark.parametrize("path", ["/v1/events", "/v1/traces"])
+async def test_token_totals_above_32_bits_are_counted(server_url, postgres_url, path):
+    """Two calls at the limit in one run, and two such runs in the same minute."""
+    tokens = {"input_tokens": MAX_CALL_TOKENS, "output_tokens": MAX_CALL_TOKENS}
+    if path == "/v1/events":
+        headers, bodies = _headers(), [ndjson_body(_run("agent", turns=2, **tokens)) for _ in range(2)]
+    else:
+        now = recent_ns()
+        headers = {"Content-Type": PROTOBUF}
+        bodies = [protobuf_body(_trace("agent", now, turns=2, **tokens)) for _ in range(2)]
+    recorded = await _recorded(server_url, postgres_url, path, headers, bodies,
+                               ("runs_success", "input_tokens", "output_tokens"))
+    assert recorded == {"agent": (2, 4 * MAX_CALL_TOKENS, 4 * MAX_CALL_TOKENS)}
