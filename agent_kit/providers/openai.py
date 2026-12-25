@@ -93,8 +93,9 @@ def _usage(usage: Any) -> tuple[int, int, int]:
     if usage is None:
         return 0, 0, 0
     details = getattr(usage, "prompt_tokens_details", None)
-    cached = int(getattr(details, "cached_tokens", 0) or 0)
-    return int(usage.prompt_tokens or 0) - cached, cached, int(usage.completion_tokens or 0)
+    prompt = int(usage.prompt_tokens or 0)
+    cached = min(int(getattr(details, "cached_tokens", 0) or 0), prompt)  # some compatible endpoints report more
+    return prompt - cached, cached, int(usage.completion_tokens or 0)
 
 
 def _to_openai_tools(schemas: list[ToolSchema]) -> list[dict[str, Any]]:
