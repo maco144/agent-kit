@@ -257,8 +257,9 @@ class _Observation:
             self.flush_turn()
             if message.is_error:
                 detail = "; ".join(message.errors or []) or message.subtype
+                # The CLI can report 0 after a crash, whatever the run spent: then the estimate stays
                 self._recorder.error(
-                    self.run_id, "ResultError", detail, harness_cost_usd=message.total_cost_usd
+                    self.run_id, "ResultError", detail, harness_cost_usd=message.total_cost_usd or None
                 )
             else:
                 self._recorder.complete(
