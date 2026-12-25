@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.models import MAX_CALL_TOKENS, AgentMetricSnapshot
 from app.otlp.decode import PROTOBUF
+from app.routers.ingest import MAX_INT32
 from tests.conftest import SERVER_DIR, free_port, needs_postgres, new_org
 from tests.otlp_helpers import SpanSpec, new_trace_id, protobuf_body, recent_ns
 from tests.test_metrics import _headers, make_run_complete, make_run_start, make_turn_complete, ndjson_body
@@ -142,21 +143,21 @@ async def test_token_totals_above_32_bits_are_counted(server_url, postgres_url, 
 @pytest.mark.parametrize("path", ["/v1/events", "/v1/traces"])
 async def test_duration_and_turn_totals_above_32_bits_are_counted(server_url, postgres_url, path):
     """Two runs of 24 days that end in the same minute; events also report the most turns one run may."""
-    days, turns = timedelta(days=24), 1
+    days, turns, bodies = timedelta(days=24), 1, []
+    duration_ms = days // timedelta(milliseconds=1)
     if path == "/v1/events":
-        headers, bodies, turns = _headers(), [], 2**31 - 1
+        headers, turns = _headers(), MAX_INT32
         for _ in range(2):
             start, turn, complete = _run("agent")
             start["occurred_at"] = (datetime.fromisoformat(complete["occurred_at"]) - days).isoformat()
             complete["payload"]["total_turns"] = turns
             bodies.append(ndjson_body([start, turn, complete]))
     else:
-        headers, bodies, now = {"Content-Type": PROTOBUF}, [], recent_ns()
+        headers, started = {"Content-Type": PROTOBUF}, recent_ns() - duration_ms * 1_000_000
         for _ in range(2):
-            chat, root = _trace("agent", now)
-            root.start_ns -= (duration_ms := days // timedelta(milliseconds=1)) * 1_000_000
+            chat, root = _trace("agent", started)
             root.duration_ms = duration_ms
             bodies.append(protobuf_body([chat, root]))
     recorded = await _recorded(server_url, postgres_url, path, headers, bodies,
                                ("runs_success", "total_turns", "total_duration_ms"))
-    assert recorded == {"agent": (2, 2 * turns, 2 * days // timedelta(milliseconds=1))}
+    assert recorded == {"agent": (2, 2 * turns, 2 * duration_ms)}

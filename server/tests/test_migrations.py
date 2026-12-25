@@ -15,10 +15,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
+from app.routers.ingest import MAX_INT32
 from tests.conftest import needs_postgres
 
 SERVER = Path(__file__).parent.parent
-MAX_INT32 = 2**31 - 1
 NOW = "2026-12-01 00:00:00"
 RUN = ("INSERT INTO audit_runs (id, org_id, project, agent_name, run_id, genesis_root, final_root_hash, event_count,"
        " integrity, created_at) VALUES ('{0}', '{1}', 'p', 'a', '{2}', 'g', '{3}', 2, 'verified', '" + NOW + "')")
