@@ -121,6 +121,7 @@ def _int(value: Any) -> int:
     if isinstance(value, bool):
         return 0
     try:
-        return max(0, int(value))
-    except (TypeError, ValueError):
+        count = int(value)
+    except (TypeError, ValueError, OverflowError):  # OverflowError: infinity
         return 0
+    return count if 0 <= count < 2**31 else 0  # the database columns hold 32 bits

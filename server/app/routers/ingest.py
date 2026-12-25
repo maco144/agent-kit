@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import json
 import logging
+import math
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -27,10 +28,15 @@ from app.models import (
 )
 from app.runs import find_active_run, find_run
 from app.schemas import IngestResponse
-from app.timestamps import parse_utc
+from app.timestamps import parse_utc_or_now
 
 router = APIRouter(prefix="/v1/events", tags=["ingest"])
 logger = logging.getLogger("agentkit.cloud.ingest")
+
+# Counted even without a readable payload. An audit log or breaker state is not: an empty one would raise a
+# false tamper alert or hide an open breaker.
+RUN_EVENTS = ("run_start", "turn_complete", "run_complete", "run_error")
+MAX_DURATION_MS = 2**31 - 1  # total_duration_ms is a 32-bit column
 
 
 @router.post("", response_model=IngestResponse, status_code=status.HTTP_202_ACCEPTED)
@@ -118,9 +124,11 @@ def _parse_ndjson(body: bytes) -> tuple[list[dict], int]:
 async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> None:
     """Store a single event and handle type-specific processing."""
     event_type = raw.get("event_type", "")
+    if event_type in RUN_EVENTS and not isinstance(raw.get("payload", {}), dict):
+        logger.warning("Payload of %s event %s is not an object: using an empty one", event_type, raw.get("event_id"))
+        raw = {**raw, "payload": {}}
     run_id = raw.get("run_id", "")
-    occurred_at_str = raw.get("occurred_at")
-    occurred_at = parse_utc(occurred_at_str) if occurred_at_str else datetime.utcnow()
+    occurred_at = parse_utc_or_now(raw.get("occurred_at"))
 
     # 1. Write to raw log (idempotent on event_id)
     event_id = raw.get("event_id", "")
@@ -262,13 +270,19 @@ async def _handle_run_complete(
 
 async def _handle_turn_complete(raw: dict, org_id: str, occurred_at: datetime, db: AsyncSession) -> None:
     payload = raw.get("payload", {})
+    cost_usd = float(payload.get("cost_usd") or 0.0)
+    input_tokens = int(payload.get("input_tokens") or 0)
+    output_tokens = int(payload.get("output_tokens") or 0)
+    # An infinite cost would stay in every total it is added to; a negative number would lower them
+    if not math.isfinite(cost_usd) or min(cost_usd, input_tokens, output_tokens) < 0:
+        raise ValueError(f"impossible cost or token count: {cost_usd}, {input_tokens}, {output_tokens}")
     # A run resumed after run_error sends no new run_start. Its new row starts at 0: the earlier
     # cost is already in a metric snapshot, and the next snapshot adds only the new turns.
     cache = await _ensure_active_run(raw, org_id, occurred_at, db)
     cache.turns_so_far += 1
-    cache.input_tokens += int(payload.get("input_tokens") or 0)
-    cache.output_tokens += int(payload.get("output_tokens") or 0)
-    cache.cost_so_far_usd += float(payload.get("cost_usd") or 0.0)
+    cache.input_tokens += input_tokens
+    cache.output_tokens += output_tokens
+    cache.cost_so_far_usd += cost_usd
     cache.last_event_at = datetime.utcnow()  # keeps a run longer than an hour in the fleet budgets
 
 
@@ -348,6 +362,8 @@ async def _upsert_metric_snapshot(
     cost_usd = cache.cost_so_far_usd if cache else 0.0
     started_at = cache.started_at if cache else occurred_at
     duration_ms = int((occurred_at - started_at).total_seconds() * 1000)
+    if not 0 <= duration_ms <= MAX_DURATION_MS:  # e.g. one of the two is an arrival time: count the run without it
+        duration_ms = 0
 
     # Bucket = current minute
     bucket = occurred_at.replace(second=0, microsecond=0)
@@ -418,11 +434,6 @@ async def _handle_audit_flush(raw: dict, org_id: str, db: AsyncSession) -> None:
         if existing.scalar_one_or_none() is not None:
             continue
 
-        try:
-            ts = parse_utc(ev.get("timestamp", ""))
-        except (ValueError, TypeError, OverflowError):
-            ts = datetime.utcnow()
-
         db.add(AuditEvent(
             run_id=run_id,
             org_id=org_id,
@@ -433,7 +444,7 @@ async def _handle_audit_flush(raw: dict, org_id: str, db: AsyncSession) -> None:
             prev_root=ev.get("prev_root", ""),
             leaf_hash=ev.get("leaf_hash", ""),
             seq=idx,
-            timestamp=ts,
+            timestamp=parse_utc_or_now(ev.get("timestamp")),
             verified=False,
         ))
 
