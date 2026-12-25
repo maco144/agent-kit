@@ -7,6 +7,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 
 ### Fixed
 - **Server: an infinite cost no longer breaks an organization's totals.** A `turn_complete` with `cost_usd` `Infinity` or `1e999` was accepted; on SQLite the cost total then showed as `null` and a matching budget stayed tripped. An event whose cost is not a finite number is now skipped. In `POST /v1/traces`, a token count too large to store counts as 0, like other unreadable counts, instead of failing the export.
+- **Server: SDK runs longer than an hour stay in fleet budgets.** An hour after a run started, its spend dropped out until the run ended, so a tripped budget could reopen. A run now counts until an hour after its last turn.
 
 ## [0.5.2] — 2026-12-25
 

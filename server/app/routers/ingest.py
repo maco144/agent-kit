@@ -273,6 +273,7 @@ async def _handle_turn_complete(raw: dict, org_id: str, occurred_at: datetime, d
     cache.input_tokens += int(payload.get("input_tokens") or 0)
     cache.output_tokens += int(payload.get("output_tokens") or 0)
     cache.cost_so_far_usd += cost_usd
+    cache.last_event_at = datetime.utcnow()  # keeps a run longer than an hour in the fleet budgets
 
 
 async def _handle_run_error(
