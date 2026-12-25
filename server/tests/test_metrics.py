@@ -138,7 +138,7 @@ async def _snapshots_after(client, db, org, *events) -> list[AgentMetricSnapshot
     return list((await db.execute(select(AgentMetricSnapshot).where(AgentMetricSnapshot.org_id == org.id))).scalars())
 
 
-@pytest.mark.parametrize("odd", [None, "3", [3], True, 2.5, -1, INF, -INF, NAN], ids=str)
+@pytest.mark.parametrize("odd", [None, "3", [3], True, 2.5, -1, 2**31, 1e300, INF, -INF, NAN], ids=str)
 async def test_a_complete_run_with_an_unusable_turn_count_uses_the_turns_received(client, db, org_and_key, odd):
     run_id = str(uuid.uuid4())
     (snap,) = await _snapshots_after(client, db, org_and_key[0], make_run_start(run_id), make_turn_complete(run_id),
@@ -154,7 +154,7 @@ async def test_an_unusable_turn_count_after_a_resume_adds_only_the_new_turns(cli
     assert (sum(s.runs_total for s in snaps), sum(s.total_turns for s in snaps)) == (2, 3)
 
 
-@pytest.mark.parametrize("odd", ["3", [3], True, 2.5, INF], ids=str)
+@pytest.mark.parametrize("odd", ["3", [3], True, 2.5, 2**31, 1e300, INF], ids=str)
 async def test_a_failed_run_with_an_unusable_turn_count_counts_no_turns(client, db, org_and_key, odd):
     run_id = str(uuid.uuid4())
     (snap,) = await _snapshots_after(client, db, org_and_key[0], make_run_start(run_id), make_turn_complete(run_id),
@@ -162,7 +162,7 @@ async def test_a_failed_run_with_an_unusable_turn_count_counts_no_turns(client, 
     assert (snap.runs_total, snap.runs_error, snap.total_turns) == (1, 1, 0)
 
 
-@pytest.mark.parametrize("odd", ["3", 2.5, -1, INF], ids=str)
+@pytest.mark.parametrize("odd", ["3", 2.5, -1, 2**31, INF], ids=str)
 async def test_an_unusable_turn_count_logged_earlier_is_ignored(client, db, org_and_key, odd):
     org, run_id = org_and_key[0], str(uuid.uuid4())
     earlier = make_run_error(run_id, turn_count=odd)
@@ -190,6 +190,15 @@ async def test_numbers_that_are_not_finite_are_logged_as_null(client, db, org_an
     await _snapshots_after(client, db, org_and_key[0], error)
     logged = (await db.execute(select(CloudEventLog).where(CloudEventLog.run_id == run_id))).scalar_one()
     assert logged.payload == {**error["payload"], "details": {"rates": [1.5, None, None, None]}}
+
+
+async def test_an_open_breaker_with_an_infinite_failure_count_is_recorded(client, db, org_and_key):
+    event = make_circuit_state_change(str(uuid.uuid4()), "closed", "open")
+    event["payload"]["failure_count"] = INF
+    await _snapshots_after(client, db, org_and_key[0], event)
+    breaker = (await db.execute(
+        select(CircuitBreakerEvent).where(CircuitBreakerEvent.org_id == org_and_key[0].id))).scalar_one()
+    assert (breaker.new_state, breaker.failure_count) == ("open", 0)
 
 
 async def test_event_ids_used_by_another_org_still_count(client, db, org_and_key):

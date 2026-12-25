@@ -37,7 +37,7 @@ logger = logging.getLogger("agentkit.cloud.ingest")
 # Counted even without a readable payload. An audit log or breaker state is not: an empty one would raise a
 # false tamper alert or hide an open breaker.
 RUN_EVENTS = ("run_start", "turn_complete", "run_complete", "run_error")
-MAX_DURATION_MS = 2**31 - 1  # total_duration_ms is a 32-bit column
+MAX_INT32 = 2**31 - 1  # total_duration_ms and total_turns are 32-bit columns
 
 
 @router.post("", response_model=IngestResponse, status_code=status.HTTP_202_ACCEPTED)
@@ -128,10 +128,10 @@ def _finite_json(value: Any) -> Any:
 
 
 def _turn_count(value: object) -> int:
-    """A reported number of turns; 0 for anything that is not a finite, non-negative whole number."""
+    """A reported number of turns; 0 for anything that is not a non-negative whole number the column can hold."""
     if isinstance(value, float) and value.is_integer():  # never true for Infinity and NaN
         value = int(value)
-    return value if type(value) is int and value >= 0 else 0  # type(): a bool is an int too
+    return value if type(value) is int and 0 <= value <= MAX_INT32 else 0  # type(): a bool is an int too
 
 
 async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> None:
@@ -388,7 +388,7 @@ async def _upsert_metric_snapshot(
     cost_usd = cache.cost_so_far_usd if cache else 0.0
     started_at = cache.started_at if cache else occurred_at
     duration_ms = int((occurred_at - started_at).total_seconds() * 1000)
-    if not 0 <= duration_ms <= MAX_DURATION_MS:  # e.g. one of the two is an arrival time: count the run without it
+    if not 0 <= duration_ms <= MAX_INT32:  # e.g. one of the two is an arrival time: count the run without it
         duration_ms = 0
 
     # Bucket = current minute
