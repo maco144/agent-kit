@@ -573,6 +573,55 @@ async def test_old_acked_firings_do_not_block_a_new_alert(client, db, org_and_ke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rule_type", ["cost_anomaly", "error_rate"])
+async def test_config_change_resolves_the_old_alert(client, db, org_and_key, rule_type):
+    org, _ = org_and_key
+    rule, snap_a = await _polled_rule(client, db, org, rule_type)
+    _, snap_b = await _polled_rule(client, db, org, rule_type)  # another agent that is over the threshold
+    url, config = f"/v1/alerts/rules/{rule['id']}", rule["config"]
+
+    async def patch_rule(body: dict, status: int = 200) -> list[tuple[str, str]]:
+        """Update the rule and return the notifications that sent."""
+        with patch("app.alerting.dispatch.send_to_channel", new_callable=AsyncMock) as send:
+            assert (await client.patch(url, json=body)).status_code == status
+        return [(c.args[1], c.args[2]["agent_name"]) for c in send.await_args_list]
+
+    async def states() -> list[tuple[str, str]]:
+        await evaluate_all_rules(db)
+        await db.commit()
+        return [(f.state, f.context["agent_name"]) for f in await _firings(db, rule["id"])]
+
+    a, b = snap_a.agent_name, snap_b.agent_name
+    assert await states() == [("firing", a)]
+    [firing] = await _firings(db, rule["id"])
+    assert (await client.post(f"/v1/alerts/firing/{firing.id}/ack", json={})).status_code == 200
+
+    # Same config, or a refused update: the ack stays
+    assert await patch_rule({"name": rule["name"], "config": config}) == []
+    assert await patch_rule({"config": {**config, "agent_name": b}, "channel_ids": ["missing"]}, 404) == []
+    assert await states() == [("acked", a)]
+
+    # Another agent: the old alert resolves under its own name, and the new one goes out
+    assert await patch_rule({"config": {**config, "agent_name": b}}) == [("alert.resolved", a)]
+    db.expire_all()
+    assert await states() == [("resolved", a), ("firing", b)]
+
+
+@pytest.mark.asyncio
+async def test_config_change_keeps_alerts_of_event_driven_rules(client, db, org_and_key):
+    org, _ = org_and_key
+    ch = await _make_channel(client, "email")
+    rule = await _make_rule(client, "circuit_breaker_open", [ch["channel"]["id"]])
+    db.add(AlertFiring(rule_id=rule["id"], org_id=org.id, state="firing", fired_at=datetime.utcnow(), context={}))
+    await db.commit()
+
+    resp = await client.patch(f"/v1/alerts/rules/{rule['id']}", json={"config": {"agent_name": "another"}})
+
+    assert resp.status_code == 200
+    assert [f.state for f in await _firings(db, rule["id"])] == ["firing"]
+
+
+@pytest.mark.asyncio
 async def test_new_integrity_failure_alerts_after_ack(client, db, org_and_key):
     """An ack covers one audit failure, not the next one."""
     org, _ = org_and_key

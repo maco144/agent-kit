@@ -567,6 +567,8 @@ Update a rule. All fields are optional.
 
 Setting `muted_until` suppresses notifications until that time. The rule still evaluates and creates `AlertFiring` records, but no notifications are dispatched.
 
+Changing the `config` of a `cost_anomaly` or `error_rate` rule resolves its open alert, also an acknowledged one, so the rule can alert for the new config. Sending the same `config` again changes nothing.
+
 #### DELETE /v1/alerts/rules/{id}
 
 Delete a rule and all its associated `AlertFiring` records.

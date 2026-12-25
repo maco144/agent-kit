@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.alerting.evaluator import POLLED_TYPES, _get_unresolved_firing, _resolve_firing
 from app.auth import get_current_org
 from app.database import get_db
 from app.models import AlertChannel, AlertFiring, AlertRule, Organization
@@ -195,16 +196,25 @@ async def update_rule(
 ) -> AlertRuleSchema:
     rule = await _get_rule_or_404(rule_id, org.id, db)
 
+    if body.config is not None:
+        _validate_rule_config(rule.type, body.config)
+    for ch_id in body.channel_ids or []:
+        await _get_channel_or_404(ch_id, org.id, db)
+
+    # An alert for the old config would block the first one for the new config.
+    # Resolve it before changing the rule: the message names the old agent and goes to the old channels.
+    if rule.type in POLLED_TYPES and body.config is not None and body.config != rule.config:
+        firing = await _get_unresolved_firing(rule, db)
+        if firing is not None:
+            await _resolve_firing(rule, firing, db)
+
     if body.name is not None:
         rule.name = body.name
     if body.config is not None:
-        _validate_rule_config(rule.type, body.config)
         rule.config = body.config
     if body.enabled is not None:
         rule.enabled = body.enabled
     if body.channel_ids is not None:
-        for ch_id in body.channel_ids:
-            await _get_channel_or_404(ch_id, org.id, db)
         rule.channel_ids = body.channel_ids
     if body.muted_until is not None:
         rule.muted_until = body.muted_until
