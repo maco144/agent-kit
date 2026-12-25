@@ -38,7 +38,7 @@ logger = logging.getLogger("agentkit.cloud.ingest")
 # Counted even without a readable payload. An audit log or breaker state is not: an empty one would raise a
 # false tamper alert or hide an open breaker.
 RUN_EVENTS = ("run_start", "turn_complete", "run_complete", "run_error")
-MAX_INT32 = 2**31 - 1  # total_duration_ms and total_turns are 32-bit columns
+MAX_INT32 = 2**31 - 1  # the most turns, or milliseconds, one run may add to the 64-bit totals
 
 
 @router.post("", response_model=IngestResponse, status_code=status.HTTP_202_ACCEPTED)
@@ -129,7 +129,7 @@ def _finite_json(value: Any) -> Any:
 
 
 def _turn_count(value: object) -> int:
-    """A reported number of turns; 0 for anything that is not a non-negative whole number the column can hold."""
+    """A reported number of turns; 0 for anything that is not a non-negative whole number up to MAX_INT32."""
     if isinstance(value, float) and value.is_integer():  # never true for Infinity and NaN
         value = int(value)
     return value if type(value) is int and 0 <= value <= MAX_INT32 else 0  # type(): a bool is an int too

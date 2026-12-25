@@ -10,10 +10,8 @@ before the upgrade, or the day it started if the server was 0.5.2 or older, whic
 SDK runs. From its next turn on a later day, only the new spend counts there.
 Adding a column with a constant default does not rewrite the table on PostgreSQL 11 or later.
 
-Revision 010 is reserved for another change. Whichever is merged second continues from the other.
-
 Revision ID: 011
-Revises: 009
+Revises: 010
 Create Date: 2026-12-25
 """
 
@@ -23,7 +21,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "011"
-down_revision = "009"
+down_revision = "010"
 branch_labels = None
 depends_on = None
 

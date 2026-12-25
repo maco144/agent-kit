@@ -524,7 +524,7 @@ async def test_a_finished_run_with_an_unreadable_field_is_counted(client, db, od
 
 @pytest.mark.parametrize(
     "started, finished", [("yesterday", "2026-03-12T14:00:30"), ("2020-03-12T14:00:00", "yesterday")],
-    ids=["negative", "too-long-for-the-column"],
+    ids=["negative", "too-long"],
 )
 async def test_an_impossible_duration_counts_as_zero(client, db, started, finished):
     from app.models import AgentMetricSnapshot
