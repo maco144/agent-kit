@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from sqlalchemy import ColumnElement, and_, or_, select
+from sqlalchemy import ColumnElement, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import ActiveRunCache, AuditRun
@@ -13,12 +13,8 @@ _ACTIVE_WINDOW = timedelta(hours=1)
 
 
 def is_active(now: datetime) -> ColumnElement[bool]:
-    """SQL condition: the run had a turn within the last hour or, before its first turn, started within it."""
-    since = now - _ACTIVE_WINDOW
-    return or_(
-        ActiveRunCache.last_event_at >= since,
-        and_(ActiveRunCache.last_event_at.is_(None), ActiveRunCache.started_at >= since),
-    )
+    """In-progress runs whose last activity, or start when there is none yet, is within the last hour."""
+    return func.coalesce(ActiveRunCache.last_event_at, ActiveRunCache.started_at) >= now - _ACTIVE_WINDOW
 
 
 async def find_run(org_id: str, run_id: str, db: AsyncSession) -> AuditRun | None:

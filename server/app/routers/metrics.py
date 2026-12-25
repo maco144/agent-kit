@@ -418,8 +418,7 @@ async def get_active_runs(
     org: Organization = Depends(get_current_org),
     db: AsyncSession = Depends(get_db),
 ) -> ActiveRunsResponse:
-    now = datetime.utcnow()
-    q = select(ActiveRunCache).where(ActiveRunCache.org_id == org.id, is_active(now))
+    q = select(ActiveRunCache).where(ActiveRunCache.org_id == org.id, is_active(datetime.utcnow()))
     if project:
         q = q.where(ActiveRunCache.project == project)
     if agent_name:
@@ -428,6 +427,7 @@ async def get_active_runs(
 
     result = await db.execute(q)
     rows = list(result.scalars().all())
+    now = datetime.utcnow()
 
     active_runs = [
         ActiveRunDetail(
