@@ -24,7 +24,8 @@ from app.otlp.decode import PROTOBUF
 from app.routers.ingest import MAX_INT32
 from tests.conftest import SERVER_DIR, free_port, needs_postgres, new_org
 from tests.otlp_helpers import SpanSpec, new_trace_id, protobuf_body, recent_ns
-from tests.test_metrics import _headers, make_run_complete, make_run_start, make_turn_complete, ndjson_body
+from tests.test_budgets import OvernightRun, check_a_finish_dated_yesterday
+from tests.test_metrics import _headers, make_run_complete, make_run_error, make_run_start, make_turn_complete, ndjson_body
 
 pytestmark = needs_postgres
 
@@ -74,12 +75,11 @@ async def _recorded(server_url: str, postgres_url: str, path: str, headers: dict
 
 
 def _run(agent: str, turns: int = 1, **tokens: int) -> list[dict]:
-    """The events of one finished run of 1 dollar turns; the fixed time puts every run in one bucket."""
+    """The events of one finished run of 1 dollar turns. Runs sent in the same minute share one bucket."""
     run_id = str(uuid.uuid4())
-    events = [make_run_start(run_id, agent=agent),
-              *(make_turn_complete(run_id, agent=agent, cost_usd=1.0, **tokens) for _ in range(turns)),
-              make_run_complete(run_id, agent=agent)]
-    return [{**event, "occurred_at": "2026-01-01T12:00:30"} for event in events]
+    return [make_run_start(run_id, agent=agent),
+            *(make_turn_complete(run_id, agent=agent, cost_usd=1.0, **tokens) for _ in range(turns)),
+            make_run_complete(run_id, agent=agent)]
 
 
 def _trace(agent: str, start_ns: int, turns: int = 1, input_tokens: int = 200_000, output_tokens: int = 0) -> list[SpanSpec]:
@@ -153,6 +153,20 @@ async def test_spend_before_a_reset_is_booked_once_by_parallel_requests(server_u
             booked = (await db.execute(select(snap.agent_name, func.sum(snap.budget_shift_usd))
                                        .where(snap.org_id == org.id).group_by(snap.agent_name))).all()
         assert dict(map(tuple, booked)) == {"a": 10.0, "b": 10.0}
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize("finish", [make_run_complete, make_run_error])
+@pytest.mark.parametrize("spent_yesterday", [0.0, 5.0])
+async def test_a_slow_client_clock_does_not_move_spend_to_yesterday(server_url, postgres_url, finish, spent_yesterday):
+    engine = create_async_engine(postgres_url)
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as db:
+            org, key = await new_org(db)
+            async with httpx.AsyncClient(base_url=server_url, headers={"Authorization": f"Bearer {key}"},
+                                         timeout=60) as client:
+                await check_a_finish_dated_yesterday(OvernightRun(client, db, org.id), finish, spent_yesterday)
     finally:
         await engine.dispose()
 

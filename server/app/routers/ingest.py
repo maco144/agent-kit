@@ -432,8 +432,11 @@ async def _upsert_metric_snapshot(
     """Aggregate run metrics into the minute bucket and clean up ActiveRunCache."""
     # Read accumulated data from ActiveRunCache
     cache = await find_active_run(org_id, run_id, db, lock=True)
+    counted_at = occurred_at
     if cache is not None:
-        await book_earlier_days(cache, occurred_at, db)
+        # A client's slow clock must not move the last turn's spend to a budget period that is already over
+        counted_at = max(occurred_at, cache.last_event_at or occurred_at)
+        await book_earlier_days(cache, counted_at, db)
 
     project = cache.project if cache else "default"
     agent_name = cache.agent_name if cache else ""
@@ -446,7 +449,7 @@ async def _upsert_metric_snapshot(
     if not 0 <= duration_ms <= MAX_INT32:  # e.g. one of the two is an arrival time: count the run without it
         duration_ms = 0
 
-    await _add_to_snapshot(org_id, project, agent_name, model, occurred_at, {
+    await _add_to_snapshot(org_id, project, agent_name, model, counted_at, {
         "runs_total": 1,
         "runs_success": int(success),
         "runs_error": int(not success),
