@@ -513,6 +513,14 @@ async def _polled_rule(client, db, org, rule_type: str) -> tuple[dict, AgentMetr
     return rule, snap
 
 
+async def _cycle(db, rule: dict) -> list[dict]:
+    """Run the evaluator and return the payloads it sent for this rule."""
+    with patch("app.alerting.dispatch.send_to_channel", new_callable=AsyncMock) as send:
+        await evaluate_all_rules(db)
+        await db.commit()
+    return [c.args[2] for c in send.await_args_list if c.args[2]["rule_name"] == rule["name"]]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("rule_type", ["cost_anomaly", "error_rate"])
 async def test_acked_alert_does_not_repeat_until_it_resolves(client, db, org_and_key, rule_type):
@@ -520,12 +528,8 @@ async def test_acked_alert_does_not_repeat_until_it_resolves(client, db, org_and
     payloads: list[dict] = []
 
     async def cycle() -> list[str]:
-        """Run the evaluator and return the notifications it sent for this rule."""
         nonlocal payloads
-        with patch("app.alerting.dispatch.send_to_channel", new_callable=AsyncMock) as send:
-            await evaluate_all_rules(db)
-            await db.commit()
-        payloads = [c.args[2] for c in send.await_args_list if c.args[2]["rule_name"] == rule["name"]]
+        payloads = await _cycle(db, rule)
         return [p["event"] for p in payloads]
 
     assert await cycle() == ["alert.firing"]
@@ -552,6 +556,50 @@ async def test_acked_alert_does_not_repeat_until_it_resolves(client, db, org_and
     await db.commit()
     assert await cycle() == ["alert.firing"]
     assert [f.state for f in await _firings(db, rule["id"])] == ["resolved", "firing"]
+
+
+@pytest.mark.parametrize("rule_type", ["cost_anomaly", "error_rate"])
+@pytest.mark.parametrize(("steps", "sent_after_mute", "states"), [
+    # The alert was sent before the mute
+    ("met mute unmute", [], ["firing"]),
+    ("met mute clear unmute", [("alert.resolved", 0)], ["resolved"]),
+    ("met mute clear met unmute", [("alert.resolved", 0), ("alert.firing", 1)], ["resolved", "firing"]),
+    ("met mute ack clear met unmute", [("alert.resolved", 0), ("alert.firing", 1)], ["resolved", "firing"]),
+    ("met mute clear met clear unmute", [("alert.resolved", 0)], ["resolved", "resolved"]),
+    # The problem began during the mute
+    ("clear mute met unmute", [("alert.firing", 0)], ["firing"]),
+    ("clear mute met clear unmute", [], ["resolved"]),
+    ("clear mute met ack unmute", [], ["acked"]),
+    ("clear mute met ack unmute clear", [], ["resolved"]),
+])
+async def test_muted_rule_records_and_sends_what_is_left_after_the_mute(
+    client, db, org_and_key, rule_type, steps, sent_after_mute, states
+):
+    rule, snap = await _polled_rule(client, db, org_and_key[0], rule_type)
+    row = await db.get(AlertRule, rule["id"])
+    before, _, during_and_after = steps.partition(" mute")
+
+    async def step(name: str) -> list[dict]:
+        if name in ("met", "clear"):
+            snap.cost_usd, snap.runs_error = (5.0, 8) if name == "met" else (0.0, 0)
+        elif name == "ack":
+            newest = (await _firings(db, rule["id"]))[-1]
+            assert (await client.post(f"/v1/alerts/firing/{newest.id}/ack", json={})).status_code == 200
+        else:
+            row.muted_until = datetime.utcnow() + timedelta(hours=1 if name == "mute" else -1)
+        await db.commit()
+        # Twice: the second check must not repeat anything
+        return await _cycle(db, rule) + await _cycle(db, rule)
+
+    assert [p["event"] for p in await step(before)] == (["alert.firing"] if before == "met" else [])
+    during, _, after = f"mute{during_and_after}".partition(" unmute")
+    for name in during.split():
+        assert await step(name) == [], name
+
+    sent = [p for name in ["unmute", *after.split()] for p in await step(name)]
+    firings = await _firings(db, rule["id"])
+    assert [f.state for f in firings] == states
+    assert [(p["event"], p["alert_id"]) for p in sent] == [(event, firings[i].id) for event, i in sent_after_mute]
 
 
 @pytest.mark.asyncio

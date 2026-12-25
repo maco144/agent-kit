@@ -32,16 +32,14 @@ async def evaluate_all_rules(db: AsyncSession) -> None:
     Evaluate all polled alert rules (cost_anomaly, error_rate).
     Called by the background worker every 60 seconds.
     circuit_breaker_open and audit_integrity_failure are event-driven.
+    A muted rule is checked and recorded too; _notify holds its messages back.
     """
-    now = datetime.utcnow()
     result = await db.execute(
         select(AlertRule).where(AlertRule.enabled == True)  # noqa: E712
     )
     rules = list(result.scalars().all())
 
     for rule in rules:
-        if rule.muted_until and rule.muted_until > now:
-            continue
         async with rule_savepoint(rule, db):
             if rule.type == "cost_anomaly":
                 await _eval_cost_anomaly(rule, db)
@@ -257,11 +255,40 @@ async def _eval_error_rate(rule: AlertRule, db: AsyncSession) -> None:
 async def _update_firing_state(
     rule: AlertRule, condition_met: bool, context: dict, db: AsyncSession
 ) -> None:
+    for firing in await _held_resolved(rule.id, db):  # first, so it does not follow the rule's next alert
+        await _notify(rule, firing, "alert.resolved", db)
+
     existing = await _get_unresolved_firing(rule, db)
     if condition_met and existing is None:
         await _create_firing(rule, context, db)
+    elif condition_met and existing.held_event and existing.state == "firing":  # an acked one needs no alert
+        await _notify(rule, existing, existing.held_event, db)
     elif not condition_met and existing is not None:
         await _resolve_firing(rule, existing, db)
+
+
+async def _notify(rule: AlertRule, firing: AlertFiring, event: str, db: AsyncSession) -> None:
+    """Send the event. While a polled rule is muted, hold it instead: the first check after the mute sends it."""
+    from app.alerting.dispatch import dispatch_alert
+
+    if event == "alert.resolved" and firing.held_event == "alert.firing":
+        firing.held_event = None  # nobody was told about the alert
+    elif rule.type in POLLED_TYPES and rule.muted_until and rule.muted_until > datetime.utcnow():
+        firing.held_event = event
+    else:
+        firing.held_event = None
+        await dispatch_alert(rule, firing, event=event, db=db)
+
+
+async def _held_resolved(rule_id: str, db: AsyncSession) -> list[AlertFiring]:
+    result = await db.execute(
+        select(AlertFiring).where(
+            AlertFiring.rule_id == rule_id,
+            AlertFiring.state == "resolved",
+            AlertFiring.held_event.is_not(None),
+        )
+    )
+    return list(result.scalars().all())
 
 
 async def _create_firing(
@@ -272,7 +299,6 @@ async def _create_firing(
     if existing is not None:
         return None  # deduplicated
 
-    from app.alerting.dispatch import dispatch_alert
     firing = AlertFiring(
         rule_id=rule.id,
         org_id=rule.org_id,
@@ -282,7 +308,7 @@ async def _create_firing(
     )
     db.add(firing)
     await db.flush()  # assign ID before dispatch
-    await dispatch_alert(rule, firing, event="alert.firing", db=db)
+    await _notify(rule, firing, "alert.firing", db)
     return firing
 
 
@@ -293,10 +319,9 @@ async def _resolve_firing(
     if rule.type in ("audit_integrity_failure", "tool_output_flagged"):
         return
 
-    from app.alerting.dispatch import dispatch_alert
     firing.state = "resolved"
     firing.resolved_at = datetime.utcnow()
-    await dispatch_alert(rule, firing, event="alert.resolved", db=db)
+    await _notify(rule, firing, "alert.resolved", db)
 
 
 async def _get_unresolved_firing(rule: AlertRule, db: AsyncSession) -> AlertFiring | None:

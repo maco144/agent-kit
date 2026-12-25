@@ -317,6 +317,8 @@ class AlertFiring(Base):
     acked_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
     context: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     notifications_sent: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # alert.firing | alert.resolved: the message a muted cost_anomaly or error_rate rule still has to send
+    held_event: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     __table_args__ = (
         Index("ix_alert_firings_rule_state", "rule_id", "state"),
