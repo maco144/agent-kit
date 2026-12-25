@@ -24,6 +24,7 @@ from app.database import Base
 
 # The most tokens one model call may report. The 64-bit totals hold 4 billion such calls.
 MAX_CALL_TOKENS = 2**31 - 1
+TOKEN_TOTAL = BigInteger().with_variant(Integer, "sqlite")  # SQLite's INTEGER already holds 64 bits
 
 
 def _uuid() -> str:
@@ -179,8 +180,8 @@ class ActiveRunCache(Base):
     started_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     prompt_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     turns_so_far: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    input_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
-    output_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    input_tokens: Mapped[int] = mapped_column(TOKEN_TOTAL, nullable=False, default=0)
+    output_tokens: Mapped[int] = mapped_column(TOKEN_TOTAL, nullable=False, default=0)
     cost_so_far_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     last_event_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     failure_message: Mapped[str | None] = mapped_column(String(500), nullable=True)
@@ -202,8 +203,8 @@ class AgentMetricSnapshot(Base):
     runs_total: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     runs_success: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     runs_error: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    input_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
-    output_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    input_tokens: Mapped[int] = mapped_column(TOKEN_TOTAL, nullable=False, default=0)
+    output_tokens: Mapped[int] = mapped_column(TOKEN_TOTAL, nullable=False, default=0)
     cost_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     total_turns: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     total_duration_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

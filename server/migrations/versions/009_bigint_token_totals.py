@@ -2,6 +2,7 @@
 
 Existing rows keep their values. PostgreSQL rewrites both tables and blocks reads and writes on them until the
 migration commits: measured at 0.5 s for 100,000 rows in agent_metric_snapshots and 5 s for 1 million (530 MB).
+Stop the API and worker first: a running one can lose an event or deadlock with the migration.
 SQLite integers already hold 64 bits, so nothing changes there.
 
 Revision ID: 009
@@ -20,7 +21,7 @@ depends_on = None
 
 
 def _set_type(sql_type: str) -> None:
-    if op.get_bind().dialect.name != "postgresql":
+    if op.get_context().dialect.name != "postgresql":
         return
     for table in ("active_run_cache", "agent_metric_snapshots"):
         # One statement for both columns: alter_column twice would rewrite the table twice

@@ -5,7 +5,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 
 ## [Unreleased]
 
-**Upgrading:** migration 009 rewrites `active_run_cache` and `agent_metric_snapshots` on Postgres and blocks both until it is done: about 5 seconds per million rows in `agent_metric_snapshots` in our test, longer on slow disks. It needs free disk space for a second copy of the tables. Existing rows keep their values.
+**Upgrading:** on Postgres, stop the API and worker before migration 009; an API that keeps running can lose events (see [Upgrading](docs/self-hosting.md#upgrading)). The migration rewrites `active_run_cache` and `agent_metric_snapshots` and blocks both until it is done: about 5 seconds per million rows in `agent_metric_snapshots` in our test, longer on slow disks. It needs free disk space for a second copy of the tables. Existing rows keep their values.
 
 ### Fixed
 - **Server: token totals above 2147483647 are stored.** On Postgres such a total did not fit: `POST /v1/traces` answered `500` and lost the run, and `POST /v1/events` skipped the turn with its cost. Totals are now 64-bit. One call may still report at most 2147483647 input and as many output tokens: above that, `/v1/events` skips the turn on SQLite too, and `/v1/traces` counts 0 as before.
