@@ -438,7 +438,7 @@ Circuit breaker event history grouped by (agent, resource).
 
 ### GET /v1/metrics/active
 
-Live view of in-progress agent runs (1-hour stale cutoff).
+Live view of in-progress agent runs. A run is listed until an hour after its last turn, or after its start if it has had no turn yet. `active_runs` in `/v1/metrics/summary` and `/v1/support/context` counts the same runs.
 
 **Response** `200 OK`
 

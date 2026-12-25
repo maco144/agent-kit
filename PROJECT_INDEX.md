@@ -37,7 +37,7 @@ agent-kit/
 │   │   ├── cli.py              # `agentkit-server`: create-org, list-orgs, create-key, list-keys, revoke-key
 │   │   ├── worker.py           # `python -m app.worker`: alerts + budgets + retention, 60s cadence
 │   │   ├── audit_chain.py      # server-side chain verify + append_event
-│   │   ├── runs.py             # find_run / find_active_run, always by org + run id
+│   │   ├── runs.py             # find_run / find_active_run, always by org + run id; is_active
 │   │   ├── timestamps.py       # naive_utc / parse_utc / parse_utc_or_now: outside timestamps become UTC without a timezone
 │   │   ├── budgets.py          # periods, spend (incl. in-flight), trip/close
 │   │   ├── routers/            # ingest, otlp, metrics, audit, alerts, support, budgets, compliance (9 routers, 39 routes)

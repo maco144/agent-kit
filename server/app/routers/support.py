@@ -20,6 +20,7 @@ from app.models import (
     CircuitBreakerEvent,
     Organization,
 )
+from app.runs import is_active
 from app.schemas import (
     AgentStatusRow,
     AlertStatusSummary,
@@ -181,12 +182,8 @@ async def _build_metrics(
     output_tok = sum(s.output_tokens for s in snaps)
     agents = {(s.agent_name, s.project) for s in snaps}
 
-    stale_cutoff = now - timedelta(hours=1)
     active_result = await db.execute(
-        select(ActiveRunCache).where(
-            ActiveRunCache.org_id == org_id,
-            ActiveRunCache.started_at >= stale_cutoff,
-        )
+        select(ActiveRunCache).where(ActiveRunCache.org_id == org_id, is_active(now))
     )
     active_count = len(list(active_result.scalars().all()))
 
