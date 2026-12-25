@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 import pytest
 from sqlalchemy import select
 
-from app.budgets import evaluate_budgets, period_end, period_start
+from app.budgets import budget_status, evaluate_budgets, period_end, period_start
 from app.models import ActiveRunCache, AgentMetricSnapshot, AlertFiring, AlertRule, Budget
 from tests.test_metrics import _headers, make_run_complete, make_run_error, make_run_start, make_turn_complete, ndjson_body
 
@@ -60,7 +60,7 @@ async def test_spend_counts_period_snapshots_and_in_flight_runs(db, org_and_key)
         snapshot(org.id, 2.0, NOW - timedelta(days=1)),                # previous period
         snapshot(org.id, 4.0, NOW.replace(hour=2), project="staging"), # other project
         active(org.id, 1.5, NOW - timedelta(minutes=10)),              # in flight
-        active(org.id, 9.0, NOW - timedelta(hours=3)),                 # stale, no activity
+        active(org.id, 9.0, NOW - timedelta(days=1)),                  # silent since the previous period
         active(org.id, 0.5, NOW - timedelta(hours=3), last_event_at=NOW - timedelta(minutes=5)),  # long but active
     ])
     other_org = snapshot(str(uuid.uuid4()), 100.0, NOW.replace(hour=1))
@@ -235,6 +235,36 @@ async def test_a_run_longer_than_an_hour_keeps_its_budget_tripped(client):
 
     (status,) = (await client.get("/v1/budgets")).json()["budgets"]
     assert (status["spent_usd"], status["tripped"]) == (1.25, True)
+
+
+@pytest.mark.parametrize("finish", [make_run_complete, make_run_error])
+async def test_a_silent_run_counts_until_the_period_resets_and_once_when_it_finishes(client, db, org_and_key, finish):
+    org, _ = org_and_key
+    run_id, agent = str(uuid.uuid4()), "silent-agent"
+    budget = await make_budget(db, org.id, agent_name=agent, limit_usd=1.0)
+
+    async def send(*events):
+        resp = await client.post("/v1/events", content=ndjson_body(list(events)), headers=_headers())
+        assert resp.json()["accepted"] == len(events)
+
+    async def spent(now):
+        status = await budget_status(budget, db, now)
+        return status.spent_usd, status.tripped
+
+    await send(make_run_start(run_id, agent=agent), make_turn_complete(run_id, agent=agent, cost_usd=1.25))
+    run = (await db.execute(select(ActiveRunCache).where(ActiveRunCache.run_id == run_id))).scalar_one()
+    today = period_start("daily", datetime.utcnow())
+    run.started_at, run.last_event_at = today - timedelta(hours=1), today  # silent since the period's first moment
+    await db.commit()
+
+    reset = today + timedelta(days=1)
+    assert await spent(reset - timedelta(seconds=1)) == (1.25, True)
+    assert await spent(reset) == (0.0, False)
+
+    finished = finish(run_id, agent=agent)
+    finished["occurred_at"] = (today + timedelta(hours=23)).isoformat()
+    await send(finished)
+    assert await spent(reset - timedelta(seconds=1)) == (1.25, True)
 
 
 @pytest.mark.parametrize(("finish", "turns_field"), [(make_run_complete, "total_turns"), (make_run_error, "turn_count")])

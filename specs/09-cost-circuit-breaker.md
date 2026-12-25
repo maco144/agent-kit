@@ -60,9 +60,10 @@ Scope matching uses the alerting wildcard rule: `"*"` matches anything, otherwis
 `spend(budget, now)` =
 - Σ `agent_metric_snapshots.cost_usd` for the org with `bucket >= period_start(now)` and matching
   project / agent, **plus**
-- Σ `active_run_cache.cost_so_far_usd` for matching in-flight runs active within the last hour
-  (`last_event_at`, else `started_at`) — so a runaway run counts before it finishes. A run's cost
-  moves from the cache to a snapshot on completion, so nothing is counted twice.
+- Σ `active_run_cache.cost_so_far_usd` for matching unfinished runs last active in this period
+  (`last_event_at`, else `started_at`, `>= period_start(now)`) — so a runaway run counts before it
+  finishes, and a run that goes silent (waiting for an approval, or crashed) counts until the period
+  resets. A run's cost moves from the cache to a snapshot on completion, so it is not counted twice.
 
 `resets_at = period_start(now) + period`. `tripped = enabled and spend >= limit_usd`.
 

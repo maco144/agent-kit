@@ -161,8 +161,9 @@ class AuditEvent(Base):
 class ActiveRunCache(Base):
     """
     In-progress runs. Populated on run_start (or the first turn after a failed run
-    is resumed), updated on turn_complete, deleted on run_complete / run_error. Stale rows (abandoned runs) are
-    excluded: from fleet budgets 1 hour after last_event_at, from /v1/metrics/active 1 hour after started_at.
+    is resumed), updated on turn_complete, deleted on run_complete / run_error. The row of a run that never
+    ends stays: fleet budgets count it until the period of its last turn ends, /v1/metrics/active shows it
+    for 1 hour after started_at.
     """
     __tablename__ = "active_run_cache"
 
