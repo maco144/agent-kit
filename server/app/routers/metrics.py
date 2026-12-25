@@ -82,6 +82,7 @@ async def get_summary(
 
     q = select(AgentMetricSnapshot).where(
         AgentMetricSnapshot.org_id == org.id,
+        AgentMetricSnapshot.runs_total > 0,  # other rows are for budgets only
         AgentMetricSnapshot.bucket >= start,
         AgentMetricSnapshot.bucket <= end,
     )
@@ -148,6 +149,7 @@ async def get_cost(
 
     q = select(AgentMetricSnapshot).where(
         AgentMetricSnapshot.org_id == org.id,
+        AgentMetricSnapshot.runs_total > 0,  # other rows are for budgets only
         AgentMetricSnapshot.bucket >= start,
         AgentMetricSnapshot.bucket <= end,
     )
@@ -214,6 +216,7 @@ async def get_runs(
 
     q = select(AgentMetricSnapshot).where(
         AgentMetricSnapshot.org_id == org.id,
+        AgentMetricSnapshot.runs_total > 0,  # other rows are for budgets only
         AgentMetricSnapshot.bucket >= start,
         AgentMetricSnapshot.bucket <= end,
     )
@@ -277,6 +280,7 @@ async def get_agents(
 
     q = select(AgentMetricSnapshot).where(
         AgentMetricSnapshot.org_id == org.id,
+        AgentMetricSnapshot.runs_total > 0,  # other rows are for budgets only
         AgentMetricSnapshot.bucket >= start,
         AgentMetricSnapshot.bucket <= end,
     )

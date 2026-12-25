@@ -7,7 +7,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 
 **Upgrading:** on Postgres, stop the API and worker before migration 009; an API that keeps running can lose events (see [Upgrading](docs/self-hosting.md#upgrading)). The migration rewrites `active_run_cache` and `agent_metric_snapshots` and blocks both until it is done: about 5 seconds per million rows in `agent_metric_snapshots` in our test, longer on slow disks. It needs free disk space for a second copy of the tables. Existing rows keep their values.
 
+Migration 011 adds two columns and does not rewrite a table. For a run under way during the upgrade, all it spent so far counts in fleet budgets on the day of its last turn before the upgrade, or, for SDK runs from 0.5.2 or older, the day it started.
+
+### Changed
+- **Server: a run that continues after a budget reset counts only its new spend.** A run that spent 5 dollars on Monday and 1 cent on Tuesday counted 5.01 on Tuesday, so if it then crashed, it could hold Tuesday's budget closed all day. It now counts 5.00 on Monday and 0.01 on Tuesday, also after it ends. Weekly and monthly budgets do the same at their resets. Metrics and `cost_anomaly` alerts still count the whole cost when the run ends.
+
 ### Fixed
+- **Server: a failed migration on SQLite is rolled back completely.** Part of its changes stayed, so it could not be run again.
 - **Server: token totals above 2147483647 are stored.** On Postgres such a total did not fit: `POST /v1/traces` answered `500` and lost the run, and `POST /v1/events` skipped the turn with its cost. Totals are now 64-bit. One call may still report at most 2147483647 input and as many output tokens: above that, `/v1/events` skips the turn on SQLite too, and `/v1/traces` counts 0 as before.
 - **Server: a finished run is counted even if its payload or time is unreadable.** `run_complete` and `run_error` were skipped when `payload` was not an object or `occurred_at` could not be parsed. Such a payload now counts as empty, and the arrival time is used instead.
 - **Server: a finished run is counted even if other fields are odd.** A `total_turns` or `turn_count` sent as text or too large, a `null` `project` or `agent_name`, and, on Postgres, `Infinity` or `NaN` anywhere in the payload made the server skip the event. An unusable `total_turns` is now replaced by the turns received, an unusable `turn_count` counts as 0, `null` names are read as missing, and such numbers are stored as `null`. A circuit breaker event with an infinite `failure_count` is kept with a count of 0. A `turn_complete` with an infinite, `NaN` or negative cost is still skipped, except for the negative corrections described below.

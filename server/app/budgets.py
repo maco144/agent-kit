@@ -3,8 +3,9 @@ Fleet budgets: calendar-period spend ceilings for matching agents.
 
 Spend = metric snapshots in the current UTC period + cost of unfinished runs active in it,
 so a runaway run counts before it finishes and a silent one keeps counting: its money is
-spent. evaluate_budgets() reconciles each budget's
-tripped state and fires / resolves budget_exceeded alerts on transitions only.
+spent. A run that goes on after a reset counts there only with what it spent since.
+evaluate_budgets() reconciles each budget's tripped state and fires / resolves
+budget_exceeded alerts on transitions only.
 """
 
 from __future__ import annotations
@@ -62,11 +63,12 @@ class BudgetStatus:
 async def budget_status(budget: Budget, db: AsyncSession, now: datetime) -> BudgetStatus:
     start = period_start(budget.period, now)
 
-    snapshots = select(func.coalesce(func.sum(AgentMetricSnapshot.cost_usd), 0.0)).where(
+    finished_cost = AgentMetricSnapshot.cost_usd + AgentMetricSnapshot.budget_shift_usd
+    snapshots = select(func.coalesce(func.sum(finished_cost), 0.0)).where(
         AgentMetricSnapshot.org_id == budget.org_id,
         AgentMetricSnapshot.bucket >= start,
     )
-    in_flight = select(func.coalesce(func.sum(ActiveRunCache.cost_so_far_usd), 0.0)).where(
+    in_flight = select(func.coalesce(func.sum(ActiveRunCache.unbooked_cost_usd), 0.0)).where(
         ActiveRunCache.org_id == budget.org_id,
         active_since(start),
     )
