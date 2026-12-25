@@ -5,7 +5,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 
 ## [Unreleased]
 
+**Upgrading:** migration 009 rewrites `active_run_cache` and `agent_metric_snapshots` on Postgres and blocks both until it is done: about 5 seconds per million rows in `agent_metric_snapshots` in our test, longer on slow disks. It needs free disk space for a second copy of the tables. Existing rows keep their values.
+
 ### Fixed
+- **Server: token totals above 2147483647 are stored.** On Postgres such a total did not fit: `POST /v1/traces` answered `500` and lost the run, and `POST /v1/events` skipped the turn with its cost. Totals are now 64-bit. One call may still report at most 2147483647 input and as many output tokens: above that, `/v1/events` skips the turn on SQLite too, and `/v1/traces` counts 0 as before.
 - **Server: a finished run is counted even if its payload or time is unreadable.** `run_complete` and `run_error` were skipped when `payload` was not an object or `occurred_at` could not be parsed. Such a payload now counts as empty, and the arrival time is used instead.
 - **Server: an infinite or negative cost no longer breaks an organization's totals.** A `turn_complete` with `cost_usd` `Infinity` or `1e999` was accepted; on SQLite the cost total then showed as `null` and a matching budget stayed tripped. A negative cost or token count lowered the totals, so a budget could reopen. An event with such a cost, `NaN` or a negative token count is now skipped. In `POST /v1/traces`, a token count too large to store counts as 0, like other unreadable counts, instead of failing the export; a JSON span with an infinite integer is rejected on its own.
 - **OpenAI provider: input tokens are never negative.** An OpenAI-compatible endpoint that reports more cached than prompt tokens gave a negative count, which the server now refuses. Cached tokens are now capped at the prompt tokens.

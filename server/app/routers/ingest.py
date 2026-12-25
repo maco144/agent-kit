@@ -18,6 +18,7 @@ from app.auth import get_current_org
 from app.budgets import evaluate_after_ingest
 from app.database import Base, get_db
 from app.models import (
+    MAX_CALL_TOKENS,
     ActiveRunCache,
     AgentMetricSnapshot,
     AuditEvent,
@@ -274,7 +275,8 @@ async def _handle_turn_complete(raw: dict, org_id: str, occurred_at: datetime, d
     input_tokens = int(payload.get("input_tokens") or 0)
     output_tokens = int(payload.get("output_tokens") or 0)
     # An infinite cost would stay in every total it is added to; a negative number would lower them
-    if not math.isfinite(cost_usd) or min(cost_usd, input_tokens, output_tokens) < 0:
+    if (not math.isfinite(cost_usd) or min(cost_usd, input_tokens, output_tokens) < 0
+            or max(input_tokens, output_tokens) > MAX_CALL_TOKENS):
         raise ValueError(f"impossible cost or token count: {cost_usd}, {input_tokens}, {output_tokens}")
     # A run resumed after run_error sends no new run_start. Its new row starts at 0: the earlier
     # cost is already in a metric snapshot, and the next snapshot adds only the new turns.
