@@ -112,14 +112,13 @@ async def resolve_budget_alerts(
     org_id: str, budget_id: str, db: AsyncSession, any_tripped: bool = False
 ) -> None:
     """Resolve alerts for one budget; wildcard rules resolve only when no budget is tripped."""
-    from app.alerting.evaluator import _get_active_firing, _resolve_firing
+    from app.alerting.evaluator import resolve_active_firings, rule_savepoint
 
     for rule in await _rules(org_id, db):
         target = rule.config.get("budget_id")
         if target == budget_id or (target == "*" and not any_tripped):
-            firing = await _get_active_firing(rule.id, db)
-            if firing is not None:
-                await _resolve_firing(rule, firing, db)
+            async with rule_savepoint(rule, db):
+                await resolve_active_firings(rule, db)
 
 
 async def evaluate_all_budgets(db: AsyncSession, now: datetime | None = None) -> None:
@@ -134,7 +133,7 @@ async def evaluate_all_budgets(db: AsyncSession, now: datetime | None = None) ->
 
 
 async def _fire(status: BudgetStatus, db: AsyncSession) -> None:
-    from app.alerting.evaluator import _create_firing
+    from app.alerting.evaluator import _create_firing, rule_savepoint
 
     budget = status.budget
     now = datetime.utcnow()
@@ -153,7 +152,8 @@ async def _fire(status: BudgetStatus, db: AsyncSession) -> None:
         if rule.config.get("budget_id") in (budget.id, "*"):
             if rule.muted_until and rule.muted_until > now:
                 continue
-            await _create_firing(rule, context, db)
+            async with rule_savepoint(rule, db):
+                await _create_firing(rule, context, db)
 
 
 async def _rules(org_id: str, db: AsyncSession) -> list[AlertRule]:
