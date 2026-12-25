@@ -112,7 +112,7 @@ async def evaluate_budgets(
 async def _claim(budget: Budget, tripped_at: datetime | None, db: AsyncSession) -> bool:
     """Set tripped_at, unless another request changed it since this one read it: then that one alerts.
 
-    Do not commit before the alerts are recorded: a failure must undo the claim too, or the alert is lost.
+    Do not commit before the alerts are recorded: a failed evaluation must undo the claim too, or they are lost.
     On Postgres, a second request waits here until the first commits or rolls back.
     """
     claimed = await db.scalar(
