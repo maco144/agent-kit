@@ -497,6 +497,43 @@ async def test_a_run_with_a_timezone_is_counted_in_utc(client, db, suffix, compl
     assert run.completed_at == datetime(2026, 3, 12, completed, 0, 30)
 
 
+@pytest.mark.parametrize("event_type, failed", [("run_complete", 0), ("run_error", 1)])
+@pytest.mark.parametrize(
+    "odd", [{"payload": None}, {"payload": [1]}, {"occurred_at": 1_773_324_000}, {"occurred_at": "yesterday"}],
+    ids=["null-payload", "list-payload", "unix-time", "not-a-time"],
+)
+async def test_a_finished_run_with_an_unreadable_field_is_counted(client, db, odd, event_type, failed):
+    from app.models import AgentMetricSnapshot
+    from tests.test_metrics import make_run_complete
+
+    run_id, agent = str(uuid.uuid4()), f"agent-{uuid.uuid4()}"
+    finish = {**make_run_complete(run_id, agent=agent), "event_type": event_type, **odd}
+    before = datetime.utcnow()
+    body = ndjson_body([make_run_start_event(run_id, agent), finish])
+    resp = await client.post("/v1/events", content=body, headers={"Content-Encoding": "gzip"})
+    assert resp.json()["accepted"] == 2
+
+    snap = (await db.execute(select(AgentMetricSnapshot).where(AgentMetricSnapshot.agent_name == agent))).scalar_one()
+    assert (snap.runs_total, snap.runs_error) == (1, failed)
+    logged = (await db.execute(select(CloudEventLog).where(CloudEventLog.event_id == finish["event_id"]))).scalar_one()
+    if "payload" in odd:
+        assert logged.payload == {}
+    else:
+        assert before <= logged.occurred_at <= datetime.utcnow()  # the arrival time
+
+
+async def test_an_unreadable_start_time_does_not_make_a_negative_duration(client, db):
+    from app.models import AgentMetricSnapshot
+    from tests.test_metrics import make_run_complete
+
+    run_id, agent = str(uuid.uuid4()), f"agent-{uuid.uuid4()}"
+    start = {**make_run_start_event(run_id, agent), "occurred_at": "yesterday"}
+    complete = {**make_run_complete(run_id, agent=agent), "occurred_at": "2026-03-12T14:00:30"}
+    await client.post("/v1/events", content=ndjson_body([start, complete]), headers={"Content-Encoding": "gzip"})
+    snap = (await db.execute(select(AgentMetricSnapshot).where(AgentMetricSnapshot.agent_name == agent))).scalar_one()
+    assert (snap.runs_total, snap.total_duration_ms) == (1, 0)
+
+
 @pytest.mark.parametrize(
     "bad", [b"[1, 2]", b"null", b'"text"', b"not json", b'{"event_id": "\xff"}', b"[" * 100_000],
     ids=["array", "null", "string", "not-json", "not-utf8", "too-deep"],

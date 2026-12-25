@@ -27,7 +27,7 @@ from app.models import (
 )
 from app.runs import find_active_run, find_run
 from app.schemas import IngestResponse
-from app.timestamps import parse_utc
+from app.timestamps import parse_utc_or_now
 
 router = APIRouter(prefix="/v1/events", tags=["ingest"])
 logger = logging.getLogger("agentkit.cloud.ingest")
@@ -117,10 +117,12 @@ def _parse_ndjson(body: bytes) -> tuple[list[dict], int]:
 
 async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> None:
     """Store a single event and handle type-specific processing."""
+    # An unreadable payload or time must not lose the event: a finished run still has to be counted
+    if not isinstance(raw.get("payload"), dict):
+        raw = {**raw, "payload": {}}
     event_type = raw.get("event_type", "")
     run_id = raw.get("run_id", "")
-    occurred_at_str = raw.get("occurred_at")
-    occurred_at = parse_utc(occurred_at_str) if occurred_at_str else datetime.utcnow()
+    occurred_at = parse_utc_or_now(raw.get("occurred_at"))
 
     # 1. Write to raw log (idempotent on event_id)
     event_id = raw.get("event_id", "")
@@ -139,7 +141,7 @@ async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> None:
             agent_name=raw.get("agent_name", ""),
             project=raw.get("project", "default"),
             event_type=event_type,
-            payload=raw.get("payload", {}),
+            payload=raw["payload"],
             occurred_at=occurred_at,
         ))
 
@@ -346,7 +348,8 @@ async def _upsert_metric_snapshot(
     output_tokens = cache.output_tokens if cache else 0
     cost_usd = cache.cost_so_far_usd if cache else 0.0
     started_at = cache.started_at if cache else occurred_at
-    duration_ms = int((occurred_at - started_at).total_seconds() * 1000)
+    # Not below 0: an arrival time used for an unreadable start can be later than the reported end
+    duration_ms = max(0, int((occurred_at - started_at).total_seconds() * 1000))
 
     # Bucket = current minute
     bucket = occurred_at.replace(second=0, microsecond=0)
@@ -417,11 +420,6 @@ async def _handle_audit_flush(raw: dict, org_id: str, db: AsyncSession) -> None:
         if existing.scalar_one_or_none() is not None:
             continue
 
-        try:
-            ts = parse_utc(ev.get("timestamp", ""))
-        except (ValueError, TypeError, OverflowError):
-            ts = datetime.utcnow()
-
         db.add(AuditEvent(
             run_id=run_id,
             org_id=org_id,
@@ -432,7 +430,7 @@ async def _handle_audit_flush(raw: dict, org_id: str, db: AsyncSession) -> None:
             prev_root=ev.get("prev_root", ""),
             leaf_hash=ev.get("leaf_hash", ""),
             seq=idx,
-            timestamp=ts,
+            timestamp=parse_utc_or_now(ev.get("timestamp")),
             verified=False,
         ))
 
