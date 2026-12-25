@@ -59,7 +59,7 @@ AgentMetricSnapshot
   input_tokens        bigint
   output_tokens       bigint
   cost_usd            numeric(12,6)
-  total_turns         int
+  total_turns         bigint
   total_duration_ms   bigint
   avg_turns           numeric(6,2)       -- computed on rollup
   avg_duration_ms     int                -- computed on rollup

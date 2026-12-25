@@ -1,4 +1,4 @@
-"""Migrations 008 and 009 keep existing rows. MIGRATION_TEST_DATABASE_URL runs 008 on an empty PostgreSQL database."""
+"""Migrations 008 to 011 keep existing rows. MIGRATION_TEST_DATABASE_URL runs 008 on an empty PostgreSQL database."""
 
 from __future__ import annotations
 
@@ -12,10 +12,10 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
-from app.models import MAX_CALL_TOKENS
+from app.routers.ingest import MAX_INT32
 from tests.conftest import needs_postgres
 
 SERVER = Path(__file__).parent.parent
@@ -28,6 +28,7 @@ LOG = ("INSERT INTO cloud_event_log (id, event_id, org_id, run_id, agent_name, p
        " received_at) VALUES ('{0}', '{1}', '{2}', 'r1', 'a', 'p', 't', '{{}}', '" + NOW + "', '" + NOW + "')")
 ACTIVE = "INSERT INTO active_run_cache (run_id, org_id, project, agent_name, started_at) VALUES ('r1', '{0}', 'p', 'a', '" + NOW + "')"
 TABLES = ("organizations", "api_keys", "audit_runs", "audit_events", "cloud_event_log", "active_run_cache")
+ADDED_LATER = ("scope", "booked_cost_usd")  # columns that are not in 007
 
 
 def _alembic(url: str, *args: str) -> subprocess.CompletedProcess[str]:
@@ -48,7 +49,7 @@ async def test_org_scoping_keeps_existing_rows(tmp_path):
 
     async def dump() -> dict[str, set]:
         async with engine.connect() as conn:
-            return {t: {tuple(sorted((k, str(v)) for k, v in row.items() if k != "scope"))
+            return {t: {tuple(sorted((k, str(v)) for k, v in row.items() if k not in ADDED_LATER))
                         for row in (await conn.execute(text(f"SELECT * FROM {t}"))).mappings()} for t in TABLES}
 
     old = alembic("upgrade", "007")
@@ -95,48 +96,82 @@ async def test_org_scoping_keeps_existing_rows(tmp_path):
     await engine.dispose()
 
 
-@needs_postgres
-async def test_64_bit_token_totals_keep_existing_rows(postgres_url):
+async def _create_database(postgres_url: str, name: str) -> str:
     admin = create_async_engine(postgres_url, isolation_level="AUTOCOMMIT")
     async with admin.connect() as conn:
-        await conn.execute(text("CREATE DATABASE bigint_migration"))
+        await conn.execute(text(f"CREATE DATABASE {name}"))
     await admin.dispose()
-    url = make_url(postgres_url).set(database="bigint_migration").render_as_string(hide_password=False)
+    return make_url(postgres_url).set(database=name).render_as_string(hide_password=False)
+
+
+async def _run_rows(engine: AsyncEngine) -> list[list[dict]]:
+    async with engine.connect() as conn:
+        return [[dict(r) for r in (await conn.execute(text(f"SELECT * FROM {t} ORDER BY org_id"))).mappings()]
+                for t in ("active_run_cache", "agent_metric_snapshots")]
+
+
+@pytest.mark.parametrize("database", ["sqlite", pytest.param("postgres", marks=needs_postgres)])
+async def test_budget_day_split_keeps_existing_rows(database, tmp_path, request):
+    url = f"sqlite+aiosqlite:///{tmp_path / 'm.db'}"
+    if database == "postgres":
+        url = await _create_database(request.getfixturevalue("postgres_url"), "day_split_migration")
     engine = create_async_engine(url, poolclass=NullPool)
-
-    async def rows() -> list[list[dict]]:
-        async with engine.connect() as conn:
-            return [[dict(r) for r in (await conn.execute(text(f"SELECT * FROM {t} ORDER BY org_id"))).mappings()]
-                    for t in ("active_run_cache", "agent_metric_snapshots")]
-
-    async def add_tokens(count: int) -> None:
-        async with engine.begin() as conn:
-            for table in ("active_run_cache", "agent_metric_snapshots"):
-                await conn.execute(text(f"UPDATE {table} SET input_tokens = input_tokens + {count},"
-                                        f" output_tokens = output_tokens + {count} WHERE org_id = 'B'"))
-
-    assert (old := _alembic(url, "upgrade", "008")).returncode == 0, old.stderr
+    assert (old := _alembic(url, "upgrade", "009")).returncode == 0, old.stderr
     async with engine.begin() as conn:
-        for org, tokens in (("A", MAX_CALL_TOKENS), ("B", 7)):
+        await conn.execute(text(ACTIVE.format("A")))
+        await conn.execute(text(f"UPDATE active_run_cache SET cost_so_far_usd = 5, last_event_at = '{NOW}'"))
+        await conn.execute(text("INSERT INTO agent_metric_snapshots (id, org_id, project, agent_name, bucket, cost_usd)"
+                                f" VALUES ('1', 'A', 'p', 'a', '{NOW}', 1.5)"))
+    before = await _run_rows(engine)
+
+    assert (new := _alembic(url, "upgrade", "011")).returncode == 0, new.stderr
+    (run,), (snapshot,) = before
+    assert await _run_rows(engine) == [[{**run, "booked_cost_usd": 0.0}], [{**snapshot, "budget_shift_usd": 0.0}]]
+
+    assert (back := _alembic(url, "downgrade", "009")).returncode == 0, back.stderr
+    assert await _run_rows(engine) == before
+    await engine.dispose()
+
+
+@needs_postgres
+@pytest.mark.parametrize("old, new, tables, columns", [
+    ("008", "009", ("active_run_cache", "agent_metric_snapshots"), ("input_tokens", "output_tokens")),
+    ("009", "010", ("agent_metric_snapshots",), ("total_turns", "total_duration_ms")),
+])
+async def test_64_bit_totals_keep_existing_rows(postgres_url, old, new, tables, columns):
+    first, second = columns
+    url = await _create_database(postgres_url, f"bigint_migration_{new}")
+    engine = create_async_engine(url, poolclass=NullPool)
+    rows = partial(_run_rows, engine)
+
+    async def add(count: int) -> None:
+        async with engine.begin() as conn:
+            for table in tables:
+                await conn.execute(text(f"UPDATE {table} SET {first} = {first} + {count},"
+                                        f" {second} = {second} + {count} WHERE org_id = 'B'"))
+
+    assert (start := _alembic(url, "upgrade", old)).returncode == 0, start.stderr
+    async with engine.begin() as conn:
+        for org, total in (("A", MAX_INT32), ("B", 7)):
             await conn.execute(text(ACTIVE.format(org)))
             await conn.execute(text(
                 "INSERT INTO agent_metric_snapshots (id, org_id, project, agent_name, bucket, runs_total, cost_usd)"
                 f" VALUES ('{org}', '{org}', 'p', 'a', '{NOW}', 3, 1.5)"))
-            for table in ("active_run_cache", "agent_metric_snapshots"):
-                await conn.execute(text(f"UPDATE {table} SET input_tokens = {tokens}, output_tokens = {tokens - 1}"
+            for table in tables:
+                await conn.execute(text(f"UPDATE {table} SET {first} = {total}, {second} = {total - 1}"
                                         f" WHERE org_id = '{org}'"))
     before = await rows()
 
-    assert (new := _alembic(url, "upgrade", "009")).returncode == 0, new.stderr
+    assert (up := _alembic(url, "upgrade", new)).returncode == 0, up.stderr
     assert await rows() == before
-    await add_tokens(MAX_CALL_TOKENS)  # did not fit before
+    await add(MAX_INT32)  # did not fit before
     large = await rows()
 
-    refused = _alembic(url, "downgrade", "008")
+    refused = _alembic(url, "downgrade", old)
     assert refused.returncode != 0 and "integer out of range" in refused.stderr
     assert await rows() == large
 
-    await add_tokens(-MAX_CALL_TOKENS)
-    assert (back := _alembic(url, "downgrade", "008")).returncode == 0, back.stderr
+    await add(-MAX_INT32)
+    assert (back := _alembic(url, "downgrade", old)).returncode == 0, back.stderr
     assert await rows() == before
     await engine.dispose()

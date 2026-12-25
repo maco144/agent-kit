@@ -267,6 +267,87 @@ async def test_a_silent_run_counts_until_the_period_resets_and_once_when_it_fini
     assert await spent(reset - timedelta(seconds=1)) == (1.25, True)
 
 
+class OvernightRun:
+    """A run that spent money yesterday, in a daily budget and in one that also covers yesterday."""
+
+    def __init__(self, client, db, org_id):
+        self.client, self.db, self.org_id = client, db, org_id
+        self.run_id, self.agent = str(uuid.uuid4()), "overnight-agent"
+        self.today = period_start("daily", datetime.utcnow())
+        self.last_turn = self.today - timedelta(hours=7)
+
+    async def send(self, *events):
+        resp = await self.client.post("/v1/events", content=ndjson_body(list(events)), headers=_headers())
+        assert resp.json()["accepted"] == len(events)
+
+    async def turn(self, cost):
+        await self.send(make_turn_complete(self.run_id, agent=self.agent, cost_usd=cost))
+
+    async def row(self):
+        query = select(ActiveRunCache).where(ActiveRunCache.run_id == self.run_id)
+        return (await self.db.execute(query.execution_options(populate_existing=True))).scalar_one()
+
+    async def start_yesterday(self, cost, **row_values):
+        self.daily = await make_budget(self.db, self.org_id, agent_name=self.agent, limit_usd=1.0)
+        await self.send(make_run_start(self.run_id, agent=self.agent))
+        await self.turn(cost)
+        row = await self.row()
+        row.started_at = row.last_event_at = self.last_turn
+        for name, value in row_values.items():
+            setattr(row, name, value)
+        await self.db.commit()
+
+    async def spent(self):
+        """Since today's reset, whether that trips the budget, and since yesterday's reset."""
+        today, both = [await budget_status(self.daily, self.db, day) for day in (self.today, self.last_turn)]
+        return pytest.approx(today.spent_usd), today.tripped, pytest.approx(both.spent_usd)
+
+
+@pytest.fixture
+def overnight(client, db, org_and_key):
+    return OvernightRun(client, db, org_and_key[0].id)
+
+
+@pytest.mark.parametrize("row_values", [{}, {"last_event_at": None}])  # None: a row release 0.5.2 wrote
+async def test_a_run_that_goes_on_after_a_reset_counts_only_its_new_spend(overnight, row_values):
+    await overnight.start_yesterday(5.0, **row_values)
+    assert await overnight.spent() == (0.0, False, 5.0)
+    await overnight.turn(0.01)
+    # A crashed run never reports its end: the budget stays like this until the next reset
+    assert await overnight.spent() == (0.01, False, 5.01)
+    await overnight.turn(0.02)
+    assert await overnight.spent() == (0.03, False, 5.03)
+
+
+@pytest.mark.parametrize("finish", [make_run_complete, make_run_error])
+@pytest.mark.parametrize("new_turns", [[], [0.01]])
+async def test_a_run_that_ends_after_a_reset_counts_once_on_the_days_it_spent(overnight, finish, new_turns):
+    await overnight.start_yesterday(5.0)
+    for cost in new_turns:
+        await overnight.turn(cost)
+    await overnight.send(finish(overnight.run_id, agent=overnight.agent))
+    assert await overnight.spent() == (sum(new_turns), False, 5.0 + sum(new_turns))
+
+    # Metrics and cost alerts still see the whole cost when the run ends
+    snaps = (await overnight.db.execute(select(AgentMetricSnapshot).where(
+        AgentMetricSnapshot.org_id == overnight.org_id).order_by(AgentMetricSnapshot.bucket))).scalars().all()
+    assert [(s.runs_total, s.cost_usd) for s in snaps] == [(0, 0.0), (1, pytest.approx(5.0 + sum(new_turns)))]
+    since = {"from": overnight.last_turn.isoformat()}
+    (series,) = (await overnight.client.get("/v1/metrics/runs", params=since)).json()["series"]
+    assert [point["runs_total"] for point in series["data"]] == [1]
+
+
+async def test_a_correction_does_not_push_the_new_periods_spend_below_zero(overnight):
+    await overnight.start_yesterday(5.0)
+    await overnight.turn(0.01)
+    row = await overnight.row()
+    row.cost_so_far_usd -= 0.5  # a harness reports less than was estimated yesterday
+    await overnight.db.commit()
+    assert await overnight.spent() == (0.0, False, 5.0)
+    await overnight.send(make_run_complete(overnight.run_id, agent=overnight.agent))
+    assert await overnight.spent() == (0.0, False, 5.0)
+
+
 @pytest.mark.parametrize(("finish", "turns_field"), [(make_run_complete, "total_turns"), (make_run_error, "turn_count")])
 async def test_a_run_resumed_after_an_error_adds_its_new_turns(client, db, org_and_key, finish, turns_field):
     org, _ = org_and_key
@@ -318,14 +399,22 @@ async def test_budgets_require_auth():
         assert (await anon.get("/v1/budgets")).status_code == 401
 
 
-@pytest.mark.parametrize("field, value", [
-    *(("cost_usd", cost) for cost in ("Infinity", "-Infinity", "NaN", "1e999", '"inf"', "-1.0")),
+IMPOSSIBLE = [
+    *(("cost_usd", cost) for cost in ("Infinity", "-Infinity", "NaN", "1e999", '"inf"')),
     *((field, count) for field in ("input_tokens", "output_tokens") for count in ("-1", str(MAX_CALL_TOKENS + 1))),
+]
+
+
+@pytest.mark.parametrize("field, value, reconciliation", [
+    *((field, value, flag) for field, value in IMPOSSIBLE for flag in (None, True)),
+    *(("cost_usd", "-1.0", flag) for flag in (None, False, "true", 1)),  # only a correction may be negative
 ])
-async def test_a_turn_with_an_impossible_number_is_skipped(client, field, value):
+async def test_a_turn_with_an_impossible_number_is_skipped(client, field, value, reconciliation):
     await client.post("/v1/budgets", json={"name": "b", "period": "monthly", "limit_usd": 5.0})
     run_id, agent = str(uuid.uuid4()), "odd-number-agent"
     good, bad = (make_turn_complete(run_id, agent=agent, **{"cost_usd": 1.5, field: n}) for n in (3, -12345))
+    if reconciliation is not None:
+        bad["payload"]["reconciliation"] = reconciliation
     events = make_run_start(run_id, agent=agent), bad, good, make_run_complete(run_id, agent=agent)
     lines = "\n".join(json.dumps(e) for e in events)
     resp = await client.post("/v1/events", content=lines.replace("-12345", value).encode())
@@ -336,3 +425,24 @@ async def test_a_turn_with_an_impossible_number_is_skipped(client, field, value)
     assert {name: summary[f"total_{name}"] for name in expected} == expected
     (budget,) = (await client.get("/v1/budgets")).json()["budgets"]
     assert (budget["spent_usd"], budget["tripped"]) == (expected["cost_usd"], False)
+
+
+@pytest.mark.parametrize("correction, corrected", [(-1.0, 0.5), (-4.0, 0.0)])
+async def test_a_negative_correction_lowers_only_its_own_run(client, correction, corrected):
+    await client.post("/v1/budgets", json={"name": "b", "period": "monthly", "limit_usd": 3.0})
+    other, run_id = str(uuid.uuid4()), str(uuid.uuid4())
+    fix = make_turn_complete(run_id, input_tokens=0, output_tokens=0, cost_usd=correction)
+    fix["payload"]["reconciliation"] = True  # as RunRecorder.complete sends it
+
+    async def spent_after(*events):
+        resp = await client.post("/v1/events", content=ndjson_body(list(events)), headers=_headers())
+        assert resp.json()["accepted"] == len(events)
+        (budget,) = (await client.get("/v1/budgets")).json()["budgets"]
+        return budget["spent_usd"], budget["tripped"]
+
+    assert await spent_after(make_run_start(other), make_turn_complete(other, cost_usd=2.0),
+                             make_run_start(run_id), make_turn_complete(run_id, cost_usd=1.5)) == (3.5, True)
+    assert await spent_after(fix) == (2.0 + corrected, False)
+    assert await spent_after(fix) == (2.0 + corrected, False)  # a resent event does not count again
+    assert await spent_after(make_run_complete(run_id), make_run_complete(other)) == (2.0 + corrected, False)
+    assert (await client.get("/v1/metrics/summary")).json()["total_cost_usd"] == 2.0 + corrected
