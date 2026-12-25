@@ -43,14 +43,24 @@ def receipt_fields(receipt: DeletionReceipt) -> dict[str, Any]:
     return values
 
 
+async def lock_org(org_id: str, db: AsyncSession) -> Organization | None:
+    """Re-read the org and lock its row until the transaction ends.
+
+    A purge and a new legal hold both do this first, so one always sees what the other did.
+    key_share makes it FOR NO KEY UPDATE: rows that reference the org, such as arriving runs, need not wait.
+    """
+    return await db.get(Organization, org_id, populate_existing=True, with_for_update={"key_share": True})
+
+
 async def purge_expired(db: AsyncSession, now: datetime | None = None, batch_size: int = 500) -> int:
     """Delete expired, unheld audit runs org by org; one transaction per org batch."""
     current = now or datetime.utcnow()
     total = 0
     # Plain ids: a rollback expires every loaded object, so an org held across one can't be read
-    for org_id in (await db.execute(select(Organization.id))).scalars().all():
+    with_limit = select(Organization.id).where(Organization.audit_retention_days.is_not(None))
+    for org_id in (await db.execute(with_limit)).scalars().all():
         try:
-            org = await db.get(Organization, org_id)
+            org = await lock_org(org_id, db)  # before the limit and the holds are read
             if org is None:  # deleted since the ids were read
                 continue
             total += await _purge_org(org, db, current, batch_size)

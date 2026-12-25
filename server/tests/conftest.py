@@ -7,6 +7,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 
@@ -110,12 +111,20 @@ async def other_client(db) -> AsyncClient:
         yield c
 
 
+SERVER_DIR = Path(__file__).parents[1]
+
+
 def _postgres_bin() -> Path | None:
     initdb = shutil.which("initdb") or max(Path("/usr/lib/postgresql").glob("*/bin/initdb"), default=None)
     return Path(initdb).parent if initdb else None
 
 
 PG_BIN = _postgres_bin()
+# CI must run these tests, so a runner without Postgres fails there instead of skipping.
+needs_postgres = pytest.mark.skipif(
+    (PG_BIN is None or os.geteuid() == 0) and not os.environ.get("CI"),
+    reason="Postgres is not installed, or refuses to run as root",
+)
 
 
 def free_port() -> int:
@@ -124,12 +133,9 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="session")
 def postgres_url(tmp_path_factory):
-    """A throwaway cluster from the installed Postgres binaries (preinstalled on GitHub's Ubuntu runners)."""
-    # CI must run these tests, so a runner without Postgres fails there instead of skipping.
-    if (PG_BIN is None or os.geteuid() == 0) and not os.environ.get("CI"):
-        pytest.skip("Postgres is not installed, or refuses to run as root")
+    """A migrated throwaway cluster from the installed Postgres binaries (preinstalled on GitHub's Ubuntu runners)."""
     assert PG_BIN is not None, "Postgres is not installed"
     tmp = tmp_path_factory.mktemp("postgres")
     data, port = tmp / "data", free_port()
@@ -139,7 +145,10 @@ def postgres_url(tmp_path_factory):
     subprocess.run([PG_BIN / "pg_ctl", "-D", data, "-l", tmp / "log", "-o", options, "-w", "start"],
                    check=True, stdout=subprocess.DEVNULL)
     try:
-        yield f"postgresql+asyncpg://agentkit@127.0.0.1:{port}/postgres"
+        url = f"postgresql+asyncpg://agentkit@127.0.0.1:{port}/postgres"
+        subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"],
+                       cwd=SERVER_DIR, env={**os.environ, "DATABASE_URL": url}, check=True, capture_output=True)
+        yield url
     finally:
         subprocess.run([PG_BIN / "pg_ctl", "-D", data, "-m", "immediate", "stop"],
                        check=True, stdout=subprocess.DEVNULL)

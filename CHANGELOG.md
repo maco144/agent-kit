@@ -11,6 +11,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 - **OpenAI provider: input tokens are never negative.** An OpenAI-compatible endpoint that reports more cached than prompt tokens gave a negative count, which the server now refuses. Cached tokens are now capped at the prompt tokens.
 - **Server: SDK runs longer than an hour stay in fleet budgets.** An hour after a run started, its spend dropped out until the run ended, so a tripped budget could reopen. A run now counts until an hour after its last turn.
 - **Server: a failed purge or budget check no longer repeats alerts.** On Postgres, the worker then also lost the record of alerts it had just sent, so the same alert could go out every minute.
+- **Server: a run on legal hold is no longer deleted by a purge running at that moment.** A purge read the holds once and then deleted up to 500 runs, so a hold created in between was accepted and its run still deleted. On Postgres the two now wait for each other: the hold is respected, or, if the run is already gone, the request gets a `404`. A project hold protects the runs that still exist when it is accepted. SQLite, for local development only, has no such lock.
 
 ## [0.5.2] — 2026-12-25
 

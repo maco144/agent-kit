@@ -62,7 +62,7 @@ These are load-bearing. Breaking them breaks something downstream:
 - `pytest-asyncio` runs in `asyncio_mode = "auto"` in both suites — do not add `@pytest.mark.asyncio`.
 - SDK: test provider adapters by injecting a fake client that records request kwargs — see `tests/test_provider_requests.py` — and assert the exact payload the SDK would send. Don't use `respx` for Anthropic: `anthropic>=1.0` uses `httpx2`, which respx doesn't intercept, so requests silently reach the network. Agent-loop behaviour can use `MockProvider` from `tests/conftest.py`.
 - Server: tests run against a real in-process SQLite database via `aiosqlite`. Do not mock the DB layer.
-- Server on Postgres: the `postgres_url` fixture starts a throwaway Postgres, for behaviour SQLite hides. `test_ingest_postgres.py` adds four server processes for concurrency. These tests need the Postgres binaries (`apt install postgresql`); without them they are skipped locally and fail in CI.
+- Server concurrency: the `server/tests/test_*_postgres.py` files share a throwaway Postgres (`postgres_url` in `conftest.py`); the ingest tests also start four server processes. They need the Postgres binaries (`apt install postgresql`); without them they are skipped locally and fail in CI.
 - Fixtures live in `tests/conftest.py` and `server/tests/conftest.py`.
 
 ## Changing a server dependency

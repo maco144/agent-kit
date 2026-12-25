@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app import worker
 from app.database import Base
 from app.models import AlertChannel, AlertRule, Budget
-from tests.conftest import new_org
+from tests.conftest import needs_postgres, new_org
 from tests.test_compliance import add_runs, audit_run
 
 
@@ -105,6 +105,7 @@ async def test_a_rule_that_fails_to_flush_does_not_stop_the_cycle(monkeypatch, d
     assert "healthy" in evaluated and f"budgets:{org_b}" in evaluated
 
 
+@needs_postgres
 @pytest.mark.parametrize("failing_step, alerts", [
     ("app.budgets.evaluate_all_budgets", ["cost"]),
     ("app.compliance.signing.sign", ["cost", "budget"]),  # the purge

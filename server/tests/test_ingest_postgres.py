@@ -1,6 +1,7 @@
 """Concurrent ingest against a real Postgres and four server processes, as deployed.
 
-SQLite serializes writers, so only Postgres shows lost updates between requests.
+SQLite serializes writers, so only Postgres shows lost updates between requests. See `postgres_url`
+in conftest.py.
 """
 
 from __future__ import annotations
@@ -11,7 +12,6 @@ import subprocess
 import sys
 import time
 import uuid
-from pathlib import Path
 
 import httpx
 import pytest
@@ -20,18 +20,16 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.models import AgentMetricSnapshot
 from app.otlp.decode import PROTOBUF
-from tests.conftest import free_port, new_org
+from tests.conftest import SERVER_DIR, free_port, needs_postgres, new_org
 from tests.otlp_helpers import SpanSpec, new_trace_id, protobuf_body, recent_ns
 from tests.test_metrics import _headers, make_run_complete, make_run_start, make_turn_complete, ndjson_body
 
-SERVER_DIR = Path(__file__).parents[1]
+pytestmark = needs_postgres
 
 
 @pytest.fixture(scope="module")
 def server_url(postgres_url, tmp_path_factory):
     env = {**os.environ, "DATABASE_URL": postgres_url}
-    subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"],
-                   cwd=SERVER_DIR, env=env, check=True, capture_output=True)
     url = f"http://127.0.0.1:{(port := free_port())}"
     log = tmp_path_factory.mktemp("server") / "log"
     with log.open("w") as out:
