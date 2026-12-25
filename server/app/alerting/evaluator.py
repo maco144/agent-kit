@@ -17,6 +17,10 @@ logger = logging.getLogger("agentkit.cloud.alerts")
 # Mirrors agent_kit.types.SEVERITY_ORDER (the server does not import the SDK)
 SEVERITY_ORDER = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 
+# Their condition is checked every cycle, so an acknowledged alert stays active until it clears.
+# The other types fire once per event or budget trip: a new one must alert even after an ack.
+POLLED_TYPES = ("cost_anomaly", "error_rate")
+
 
 # ---------------------------------------------------------------------------
 # Background worker entry point
@@ -253,7 +257,7 @@ async def _eval_error_rate(rule: AlertRule, db: AsyncSession) -> None:
 async def _update_firing_state(
     rule: AlertRule, condition_met: bool, context: dict, db: AsyncSession
 ) -> None:
-    existing = await _get_active_firing(rule.id, db)
+    existing = await _get_unresolved_firing(rule, db)
     if condition_met and existing is None:
         await _create_firing(rule, context, db)
     elif not condition_met and existing is not None:
@@ -264,7 +268,7 @@ async def _create_firing(
     rule: AlertRule, context: dict, db: AsyncSession
 ) -> AlertFiring | None:
     """Create a new AlertFiring if none already active (deduplication)."""
-    existing = await _get_active_firing(rule.id, db)
+    existing = await _get_unresolved_firing(rule, db)
     if existing is not None:
         return None  # deduplicated
 
@@ -293,6 +297,21 @@ async def _resolve_firing(
     firing.state = "resolved"
     firing.resolved_at = datetime.utcnow()
     await dispatch_alert(rule, firing, event="alert.resolved", db=db)
+
+
+async def _get_unresolved_firing(rule: AlertRule, db: AsyncSession) -> AlertFiring | None:
+    """The firing that stops a new one. For polled rules, an acknowledged firing counts too."""
+    if rule.type not in POLLED_TYPES:
+        return await _get_active_firing(rule.id, db)
+    # Only the newest: before acks counted here, each ack left an older row that never got a resolved_at
+    result = await db.execute(
+        select(AlertFiring)
+        .where(AlertFiring.rule_id == rule.id)
+        .order_by(AlertFiring.fired_at.desc())
+        .limit(1)
+    )
+    newest = result.scalar_one_or_none()
+    return newest if newest is not None and newest.resolved_at is None else None
 
 
 async def resolve_active_firings(rule: AlertRule, db: AsyncSession) -> None:

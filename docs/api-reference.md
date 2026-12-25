@@ -607,6 +607,8 @@ Acknowledge a firing alert.
 
 Sets `state = "acked"`. The alert remains visible until resolved.
 
+An acknowledged `cost_anomaly` or `error_rate` alert does not repeat while its condition holds. When the condition clears, it resolves, and the rule can fire again. For the other types, a new event alerts even after an acknowledgement.
+
 ---
 
 ## Budgets
