@@ -6,6 +6,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 ## [Unreleased]
 
 ### Fixed
+- **Server: a finished run is counted even if its payload or time is unreadable.** `run_complete` and `run_error` were skipped when `payload` was not an object or `occurred_at` could not be parsed. Such a payload now counts as empty, and the arrival time is used instead.
 - **Server: an infinite or negative cost no longer breaks an organization's totals.** A `turn_complete` with `cost_usd` `Infinity` or `1e999` was accepted; on SQLite the cost total then showed as `null` and a matching budget stayed tripped. A negative cost or token count lowered the totals, so a budget could reopen. An event with such a cost, `NaN` or a negative token count is now skipped. In `POST /v1/traces`, a token count too large to store counts as 0, like other unreadable counts, instead of failing the export; a JSON span with an infinite integer is rejected on its own.
 - **OpenAI provider: input tokens are never negative.** An OpenAI-compatible endpoint that reports more cached than prompt tokens gave a negative count, which the server now refuses. Cached tokens are now capped at the prompt tokens.
 - **Server: SDK runs longer than an hour stay in fleet budgets.** An hour after a run started, its spend dropped out until the run ended, so a tripped budget could reopen. A run now counts until an hour after its last turn.

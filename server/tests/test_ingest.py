@@ -497,6 +497,54 @@ async def test_a_run_with_a_timezone_is_counted_in_utc(client, db, suffix, compl
     assert run.completed_at == datetime(2026, 3, 12, completed, 0, 30)
 
 
+@pytest.mark.parametrize("event_type, failed", [("run_complete", 0), ("run_error", 1)])
+@pytest.mark.parametrize(
+    "odd", [{"payload": None}, {"payload": [1]}, {"occurred_at": 1_773_324_000}, {"occurred_at": "yesterday"}],
+    ids=["null-payload", "list-payload", "unix-time", "not-a-time"],
+)
+async def test_a_finished_run_with_an_unreadable_field_is_counted(client, db, odd, event_type, failed):
+    from app.models import AgentMetricSnapshot
+    from tests.test_metrics import make_run_complete
+
+    run_id, agent = str(uuid.uuid4()), f"agent-{uuid.uuid4()}"
+    finish = {**make_run_complete(run_id, agent=agent), "event_type": event_type, **odd}
+    before = datetime.utcnow()
+    body = ndjson_body([make_run_start_event(run_id, agent), finish])
+    resp = await client.post("/v1/events", content=body, headers={"Content-Encoding": "gzip"})
+    assert resp.json()["accepted"] == 2
+
+    snap = (await db.execute(select(AgentMetricSnapshot).where(AgentMetricSnapshot.agent_name == agent))).scalar_one()
+    assert (snap.runs_total, snap.runs_error) == (1, failed)
+    logged = (await db.execute(select(CloudEventLog).where(CloudEventLog.event_id == finish["event_id"]))).scalar_one()
+    if "payload" in odd:
+        assert logged.payload == {}
+    else:
+        assert before <= logged.occurred_at <= datetime.utcnow()  # the arrival time
+
+
+@pytest.mark.parametrize(
+    "started, finished", [("yesterday", "2026-03-12T14:00:30"), ("2020-03-12T14:00:00", "yesterday")],
+    ids=["negative", "too-long-for-the-column"],
+)
+async def test_an_impossible_duration_counts_as_zero(client, db, started, finished):
+    from app.models import AgentMetricSnapshot
+    from tests.test_metrics import make_run_complete
+
+    run_id, agent = str(uuid.uuid4()), f"agent-{uuid.uuid4()}"
+    start = {**make_run_start_event(run_id, agent), "occurred_at": started}
+    complete = {**make_run_complete(run_id, agent=agent), "occurred_at": finished}
+    await client.post("/v1/events", content=ndjson_body([start, complete]), headers={"Content-Encoding": "gzip"})
+    snap = (await db.execute(select(AgentMetricSnapshot).where(AgentMetricSnapshot.agent_name == agent))).scalar_one()
+    assert (snap.runs_total, snap.total_duration_ms) == (1, 0)
+
+
+@pytest.mark.parametrize("event_type", ["audit_flush", "circuit_state_change"])
+async def test_an_unreadable_audit_log_or_breaker_state_is_skipped(client, event_type):
+    event = {**make_audit_flush_event(str(uuid.uuid4()), []), "event_type": event_type, "payload": None}
+    resp = await client.post("/v1/events", content=ndjson_body([event]), headers={"Content-Encoding": "gzip"})
+    assert resp.json()["accepted"] == 0
+
+
 @pytest.mark.parametrize(
     "bad", [b"[1, 2]", b"null", b'"text"', b"not json", b'{"event_id": "\xff"}', b"[" * 100_000],
     ids=["array", "null", "string", "not-json", "not-utf8", "too-deep"],
