@@ -202,6 +202,7 @@ AlertFiring
   acked_by        text, nullable         -- user email
   context         jsonb                  -- snapshot of triggering data
   notifications_sent  int, default 0
+  held_event      text, nullable         -- message held back while the rule is muted
 
 INDEX: (rule_id, state)
 INDEX: (org_id, state, fired_at DESC)
@@ -216,7 +217,7 @@ A background worker process runs the evaluation loop.
 **Loop cadence:** Every 60 seconds.
 
 **Per rule:**
-1. Skip if `enabled = false` or `muted_until > now()`.
+1. Skip if `enabled = false`. While `muted_until > now()`, do the steps below but send nothing: keep the message in `held_event`. The first check after the mute sends it, unless it no longer applies.
 2. Query the metrics / event store for the relevant window.
 3. Evaluate condition against threshold.
 4. Check if the rule's newest `AlertFiring` is unresolved: in `firing` state, or `acked` without `resolved_at`.

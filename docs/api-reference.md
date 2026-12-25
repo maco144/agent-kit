@@ -565,9 +565,12 @@ Update a rule. All fields are optional.
 }
 ```
 
-Setting `muted_until` suppresses notifications until that time. The rule still evaluates and creates `AlertFiring` records, but no notifications are dispatched.
+Setting `muted_until` suppresses notifications until that time.
 
-Changing the `config` of a `cost_anomaly` or `error_rate` rule resolves its open alert, also an acknowledged one, so the rule can alert for the new config. The `alert.resolved` message goes out unless the rule is muted. Sending the same `config` again changes nothing.
+- `cost_anomaly` and `error_rate`: the rule is still checked, and its alerts are recorded and resolved, but nothing is sent. The first check after the mute sends what is left: "resolved" for an alert that was sent before the mute and cleared during it, and an alert for a problem that began during the mute and is still going on, unless you acknowledged it. A problem that began and cleared during the mute is only recorded. A disabled rule sends nothing until it is enabled again.
+- Other types: something that would set off the rule during the mute is not recorded and sends no alert, also not later. The "resolved" message of a `budget_exceeded` alert is still sent during the mute.
+
+Changing the `config` of a `cost_anomaly` or `error_rate` rule resolves its open alert, also an acknowledged one, so the rule can alert for the new config. The `alert.resolved` message goes out at once, or after the mute if the rule is muted. Sending the same `config` again changes nothing.
 
 #### DELETE /v1/alerts/rules/{id}
 
