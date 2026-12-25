@@ -12,6 +12,7 @@ from sqlalchemy import select
 
 from app.budgets import evaluate_budgets, period_end, period_start
 from app.models import ActiveRunCache, AgentMetricSnapshot, AlertFiring, AlertRule, Budget
+from tests.test_metrics import _headers, make_run_complete, make_run_error, make_run_start, make_turn_complete, ndjson_body
 
 
 NOW = datetime(2026, 9, 16, 15, 30)  # a Wednesday
@@ -221,6 +222,34 @@ async def test_ingest_trips_budget_and_patch_closes_it(client, db, org_and_key):
     assert patched["tripped"] is False
     await db.refresh(firing)
     assert firing.state == "resolved"
+
+
+@pytest.mark.parametrize(("finish", "turns_field"), [(make_run_complete, "total_turns"), (make_run_error, "turn_count")])
+async def test_a_run_resumed_after_an_error_adds_its_new_turns(client, db, org_and_key, finish, turns_field):
+    org, _ = org_and_key
+    run_id, agent = str(uuid.uuid4()), "resumed-agent"
+    await client.post("/v1/budgets", json={"name": "b", "period": "monthly", "limit_usd": 3.5,
+                                           "project": "test", "agent_name": agent})
+
+    async def spent_after(*events):
+        for _ in range(2):  # a resent batch must not count again
+            resp = await client.post("/v1/events", content=ndjson_body(list(events)), headers=_headers())
+            assert resp.json()["accepted"] == len(events)
+        (status,) = (await client.get("/v1/budgets")).json()["budgets"]
+        return status["spent_usd"], status["tripped"]
+
+    assert await spent_after(make_run_start(run_id, agent=agent), make_turn_complete(run_id, agent=agent, cost_usd=1.0),
+                             make_run_error(run_id, agent=agent)) == (1.0, False)
+    # Resumed: turns arrive without a new run_start
+    assert await spent_after(make_turn_complete(run_id, agent=agent, cost_usd=2.0)) == (3.0, False)
+    assert await spent_after(make_turn_complete(run_id, agent=agent, cost_usd=4.0)) == (7.0, True)
+    assert await spent_after(finish(run_id, agent=agent, **{turns_field: 3})) == (7.0, True)
+
+    assert (await db.execute(select(ActiveRunCache).where(ActiveRunCache.org_id == org.id))).first() is None
+    snaps = (await db.execute(select(AgentMetricSnapshot).where(AgentMetricSnapshot.org_id == org.id))).scalars().all()
+    assert {(s.project, s.agent_name, s.model) for s in snaps} == {("test", agent, "claude-sonnet-4-6")}
+    assert sum(s.cost_usd for s in snaps) == pytest.approx(7.0)
+    assert sum(s.total_turns for s in snaps) == 3  # the SDK reports the whole run's turns each time
 
 
 async def test_delete_resolves_active_alerts(client, db):
