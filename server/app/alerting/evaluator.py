@@ -92,11 +92,12 @@ async def fire_circuit_breaker_open(
 async def resolve_circuit_breaker(
     org_id: str,
     agent_name: str,
+    project: str,
     resource: str,
     db: AsyncSession,
 ) -> None:
     """Resolve circuit_breaker_open alerts when CB transitions to closed."""
-    rules = await _matching_cb_rules(org_id, agent_name, project=None, resource=resource, db=db)
+    rules = await _matching_cb_rules(org_id, agent_name, project, resource, db)
     for rule in rules:
         await resolve_active_firings(rule, db)
 
@@ -317,7 +318,10 @@ async def _create_firing(
 async def _resolve_firing(
     rule: AlertRule, firing: AlertFiring, db: AsyncSession
 ) -> None:
-    """Mark a firing as resolved. audit_integrity_failure and tool_output_flagged never auto-resolve."""
+    """
+    Mark a firing as resolved; a muted cost or error-rate rule sends the message after the mute.
+    audit_integrity_failure and tool_output_flagged never auto-resolve.
+    """
     if rule.type in ("audit_integrity_failure", "tool_output_flagged"):
         return
 
@@ -365,7 +369,7 @@ async def _get_active_firing(rule_id: str, db: AsyncSession) -> AlertFiring | No
 async def _matching_cb_rules(
     org_id: str,
     agent_name: str,
-    project: str | None,
+    project: str,
     resource: str,
     db: AsyncSession,
 ) -> list[AlertRule]:
@@ -385,7 +389,7 @@ async def _matching_cb_rules(
         cfg = rule.config
         if not _matches_wildcard(cfg.get("agent_name", "*"), agent_name):
             continue
-        if project and cfg.get("project") and not _matches_wildcard(cfg["project"], project):
+        if cfg.get("project") and not _matches_wildcard(cfg["project"], project):
             continue
         if cfg.get("resource") and not _matches_wildcard(cfg["resource"], resource):
             continue
