@@ -429,6 +429,32 @@ async def test_active_runs_are_those_with_a_turn_or_a_start_in_the_last_hour(cli
     assert (await client.get("/v1/support/context")).json()["metrics"]["active_runs"] == 2
 
 
+async def test_summary_counts_the_active_runs_the_live_view_lists_for_the_same_filters(client, db, org_and_key):
+    org, _ = org_and_key
+    db.add_all([
+        ActiveRunCache(run_id=run_id, org_id=org.id, project=project, agent_name=agent_name,
+                       started_at=datetime.utcnow())
+        for run_id, project, agent_name in [
+            ("prod-billing-1", "prod", "billing"),
+            ("prod-billing-2", "prod", "billing"),
+            ("prod-search", "prod", "search"),
+            ("staging-billing", "staging", "billing"),
+        ]
+    ])
+    await db.commit()
+
+    for params, expected in [
+        ({}, 4),
+        ({"project": "prod"}, 3),
+        ({"agent_name": "billing"}, 3),
+        ({"project": "prod", "agent_name": "billing"}, 2),
+        ({"project": "none"}, 0),
+    ]:
+        summary = (await client.get("/v1/metrics/summary", params=params)).json()
+        live = (await client.get("/v1/metrics/active", params=params)).json()
+        assert (summary["active_runs"], live["count"]) == (expected, expected), params
+
+
 @pytest.mark.asyncio
 async def test_cost_endpoint_returns_series(client, db):
     agent = f"cost-agent-{uuid.uuid4().hex[:6]}"

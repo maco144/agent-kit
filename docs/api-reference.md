@@ -51,14 +51,14 @@ Payload shapes by `event_type`:
 | `event_type` | Payload fields |
 |---|---|
 | `run_start` | `model`, `prompt_hash` |
-| `turn_complete` | `turn_index`, `input_tokens`, `output_tokens`, `cost_usd`, `duration_ms`, `tool_names` |
+| `turn_complete` | `turn_index`, `input_tokens`, `output_tokens`, `cost_usd`, `duration_ms`, `tool_names`, optional `reconciliation` |
 | `run_complete` | `total_cost_usd`, `total_tokens`, `total_turns`, `audit_root_hash` |
 | `run_error` | `error_type`, `error_message`, `turn_count` |
 | `circuit_state_change` | `resource`, `prev_state`, `new_state`, `failure_count` |
 | `audit_flush` | `final_root_hash`, `event_count`, `events[]` |
 | `tool_output_flagged` | `call_id`, `tool_name`, `action` (`allowed` / `wrapped` / `blocked` / `stopped`), `max_severity`, `findings[]` (`scanner`, `rule`, `severity`, `location`, `indicator`) — never tool output |
 
-`occurred_at` is ISO 8601. `Z` and offsets are converted to UTC; without either it is taken as UTC. If it is missing or unreadable, the arrival time is used. In `run_*` and `turn_complete` events, a `payload` that is not an object is treated as `{}`. A `project` that is `null` is read as `default`, and an `agent_name` that is `null` as empty. `Infinity` and `NaN` in a `payload` are stored as `null`. A `total_turns` or `turn_count` that is not a whole number from 0 to 2147483647 is ignored. Without a usable `total_turns`, or if it is 0, `run_complete` counts the turns received since the run started or was resumed; `run_error` without a usable `turn_count` counts none. Send the timestamps inside `audit_flush` events as UTC without `Z` or an offset: their hashes cover that text, so any other form fails verification.
+`occurred_at` is ISO 8601. `Z` and offsets are converted to UTC; without either it is taken as UTC. If it is missing or unreadable, the arrival time is used. In `run_*` and `turn_complete` events, a `payload` that is not an object is treated as `{}`. A `project` that is `null` is read as `default`, and an `agent_name` that is `null` as empty. `Infinity` and `NaN` in a `payload` are stored as `null`. A `turn_complete` with `"reconciliation": true` corrects the run's cost: only then may `cost_usd` be negative, and the run's cost never goes below 0. A `total_turns` or `turn_count` that is not a whole number from 0 to 2147483647 is ignored. Without a usable `total_turns`, or if it is 0, `run_complete` counts the turns received since the run started or was resumed; `run_error` without a usable `turn_count` counts none. Send the timestamps inside `audit_flush` events as UTC without `Z` or an offset: their hashes cover that text, so any other form fails verification.
 
 **Response** `202 Accepted`
 
@@ -66,7 +66,7 @@ Payload shapes by `event_type`:
 {"accepted": 5, "message": "ok"}
 ```
 
-A line that is not a JSON object, or an event that cannot be stored (such as a `turn_complete` whose `cost_usd` is infinite, `NaN` or negative, or with a token count that is negative or above 2147483647), is skipped and logged on the server; the rest of the batch is kept and `accepted` counts it. `message` says how many lines were skipped. If no line is a JSON object the answer is `400`.
+A line that is not a JSON object, or an event that cannot be stored (such as a `turn_complete` whose `cost_usd` is infinite, `NaN` or, without `reconciliation`, negative, or with a token count that is negative or above 2147483647), is skipped and logged on the server; the rest of the batch is kept and `accepted` counts it. `message` says how many lines were skipped. If no line is a JSON object the answer is `400`.
 
 ---
 
@@ -438,7 +438,7 @@ Circuit breaker event history grouped by (agent, resource).
 
 ### GET /v1/metrics/active
 
-Live view of in-progress agent runs. An unfinished run is listed until an hour after its last activity, or after its start if it has had none yet. `active_runs` in `/v1/metrics/summary` and `/v1/support/context` uses the same rule for the whole organization.
+Live view of in-progress agent runs. An unfinished run is listed until an hour after its last activity, or after its start if it has had none yet. `active_runs` in `/v1/metrics/summary` counts the same runs with the same `project` and `agent_name` filters, whatever `from` and `to` are; `active_runs` in `/v1/support/context` uses the same rule for the whole organization.
 
 **Response** `200 OK`
 
@@ -615,9 +615,9 @@ An acknowledged `cost_anomaly` or `error_rate` alert does not repeat while its c
 
 ## Budgets
 
-Spend ceilings that stop agents. A budget covers matching agents (`project` and `agent_name`, `*` = any) over a UTC calendar period — `daily` (resets 00:00), `weekly` (Monday 00:00), or `monthly` (the 1st). Spend is the period's completed-run cost plus the cost so far of unfinished runs, so a runaway run counts before it finishes.
+Spend ceilings that stop agents. A budget covers matching agents (`project` and `agent_name`, `*` = any) over a UTC calendar period — `daily` (resets 00:00), `weekly` (Monday 00:00), or `monthly` (the 1st). Spend is what completed and unfinished runs spent in the period, so a runaway run counts before it finishes.
 
-An unfinished run counts until the period of its last turn ends, however long it is silent, for example while it waits for an approval: the money is already spent. A crashed run that never reports its end counts the same way, so **it can hold a tripped budget closed to new model calls until the period resets or you raise the limit**. A run that continues in a later period counts there with its whole cost.
+An unfinished run counts until the period of its last turn ends, however long it is silent, for example while it waits for an approval: the money is already spent. A crashed run that never reports its end counts the same way, so **it can hold a tripped budget closed to new model calls until the period resets or you raise the limit**. A run that continues in a later period counts there only with what it spent since the reset: 5 dollars on Monday and 1 cent on Tuesday count as 5.00 on Monday and 0.01 on Tuesday. A turn counts on the UTC day the server receives it; when the run ends, the spend since the last reset counts at the time its end event reports. Metrics and `cost_anomaly` alerts still count a run's whole cost when it ends.
 
 A budget **trips** when spend reaches `limit_usd` and stays tripped until the period resets or the limit is raised above current spend. SDKs with `AgentConfig(enforce_budgets=True)` (and the Claude / OpenAI adapters with enforcement enabled) refuse the next model call while a budget covering them is tripped; [how far spend can pass the limit](cloud-quickstart.md#stop-runaway-spend) is stated in the quickstart. Budgets are re-evaluated after every ingest batch, on reads and edits, and every 60 seconds by the alert worker.
 

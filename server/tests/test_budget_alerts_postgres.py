@@ -1,6 +1,6 @@
-"""One broken budget alert rule next to healthy ones, on a real Postgres.
+"""Budget alerts on a real Postgres: one broken rule next to healthy ones, and a run that finishes during a check.
 
-SQLite keeps the alert records despite the rollback, which hides the bug.
+SQLite hides both: it keeps the alert records despite the rollback, and the tests share one connection.
 """
 
 from __future__ import annotations
@@ -9,12 +9,14 @@ from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import select, text
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app import budgets, worker
+from app.budgets import evaluate_budgets
 from app.database import Base
 from app.models import AlertChannel, AlertFiring, AlertRule, Budget
 from tests.conftest import needs_postgres, new_org
+from tests.test_budgets import NOW, active, snapshot
 
 pytestmark = needs_postgres
 
@@ -113,6 +115,42 @@ async def test_a_rule_with_two_active_firings_still_works(sessions, sent):
         await db.commit()
         await worker.run_cycle()
         assert sorted(sent) == [("double", "firing"), ("first", "firing"), ("last", "firing")]
+
+
+async def test_a_run_that_finishes_during_the_check_is_still_counted(sessions, sent, monkeypatch):
+    async with sessions() as db:
+        budget, _ = await add_tripped_budget(db, "rule")
+        budget.limit_usd = 1.0
+        run = active(budget.org_id, 1.25, NOW)
+        db.add(run)
+        await db.commit()
+
+    async def check() -> list[tuple[float, bool]]:
+        async with sessions() as db:
+            statuses = await evaluate_budgets(budget.org_id, db, NOW)
+            await db.commit()
+        return [(status.spent_usd, status.tripped) for status in statuses]
+
+    assert await check() == [(1.25, True)]
+
+    execute = AsyncSession.execute
+    finished = []
+
+    async def finish_after_first_spend_query(self, statement, *args, **kwargs):
+        result = await execute(self, statement, *args, **kwargs)
+        if not finished and "agent_metric_snapshots" in str(statement):
+            finished.append(run.run_id)
+            async with sessions() as other:  # as ingest does: both changes in one commit
+                other.add(snapshot(budget.org_id, 1.25, NOW))
+                await other.delete(run)
+                await other.commit()
+        return result
+
+    monkeypatch.setattr(AsyncSession, "execute", finish_after_first_spend_query)
+    assert await check() == [(1.25, True)]
+    assert finished == [run.run_id]
+    assert await check() == [(1.25, True)]
+    assert sent == [("rule", "firing")]
 
 
 async def cycle(db, sent, *changes: tuple) -> list[tuple[str, str]]:
