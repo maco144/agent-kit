@@ -318,14 +318,22 @@ async def test_budgets_require_auth():
         assert (await anon.get("/v1/budgets")).status_code == 401
 
 
-@pytest.mark.parametrize("field, value", [
-    *(("cost_usd", cost) for cost in ("Infinity", "-Infinity", "NaN", "1e999", '"inf"', "-1.0")),
+IMPOSSIBLE = [
+    *(("cost_usd", cost) for cost in ("Infinity", "-Infinity", "NaN", "1e999", '"inf"')),
     *((field, count) for field in ("input_tokens", "output_tokens") for count in ("-1", str(MAX_CALL_TOKENS + 1))),
+]
+
+
+@pytest.mark.parametrize("field, value, reconciliation", [
+    *((field, value, flag) for field, value in IMPOSSIBLE for flag in (None, True)),
+    *(("cost_usd", "-1.0", flag) for flag in (None, False, "true", 1)),  # only a correction may be negative
 ])
-async def test_a_turn_with_an_impossible_number_is_skipped(client, field, value):
+async def test_a_turn_with_an_impossible_number_is_skipped(client, field, value, reconciliation):
     await client.post("/v1/budgets", json={"name": "b", "period": "monthly", "limit_usd": 5.0})
     run_id, agent = str(uuid.uuid4()), "odd-number-agent"
     good, bad = (make_turn_complete(run_id, agent=agent, **{"cost_usd": 1.5, field: n}) for n in (3, -12345))
+    if reconciliation is not None:
+        bad["payload"]["reconciliation"] = reconciliation
     events = make_run_start(run_id, agent=agent), bad, good, make_run_complete(run_id, agent=agent)
     lines = "\n".join(json.dumps(e) for e in events)
     resp = await client.post("/v1/events", content=lines.replace("-12345", value).encode())
@@ -336,3 +344,24 @@ async def test_a_turn_with_an_impossible_number_is_skipped(client, field, value)
     assert {name: summary[f"total_{name}"] for name in expected} == expected
     (budget,) = (await client.get("/v1/budgets")).json()["budgets"]
     assert (budget["spent_usd"], budget["tripped"]) == (expected["cost_usd"], False)
+
+
+@pytest.mark.parametrize("correction, corrected", [(-1.0, 0.5), (-4.0, 0.0)])
+async def test_a_negative_correction_lowers_only_its_own_run(client, correction, corrected):
+    await client.post("/v1/budgets", json={"name": "b", "period": "monthly", "limit_usd": 3.0})
+    other, run_id = str(uuid.uuid4()), str(uuid.uuid4())
+    fix = make_turn_complete(run_id, input_tokens=0, output_tokens=0, cost_usd=correction)
+    fix["payload"]["reconciliation"] = True  # as RunRecorder.complete sends it
+
+    async def spent_after(*events):
+        resp = await client.post("/v1/events", content=ndjson_body(list(events)), headers=_headers())
+        assert resp.json()["accepted"] == len(events)
+        (budget,) = (await client.get("/v1/budgets")).json()["budgets"]
+        return budget["spent_usd"], budget["tripped"]
+
+    assert await spent_after(make_run_start(other), make_turn_complete(other, cost_usd=2.0),
+                             make_run_start(run_id), make_turn_complete(run_id, cost_usd=1.5)) == (3.5, True)
+    assert await spent_after(fix) == (2.0 + corrected, False)
+    assert await spent_after(fix) == (2.0 + corrected, False)  # a resent event does not count again
+    assert await spent_after(make_run_complete(run_id), make_run_complete(other)) == (2.0 + corrected, False)
+    assert (await client.get("/v1/metrics/summary")).json()["total_cost_usd"] == 2.0 + corrected
