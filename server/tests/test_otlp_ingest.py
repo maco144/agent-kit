@@ -226,6 +226,17 @@ async def test_retried_batches_are_idempotent(client, db):
     assert await audit_types(db, trace_id) == ["agent_start", "llm_complete", "tool_call", "llm_complete"]
 
 
+@pytest.mark.parametrize("field", ["input_tokens", "cache_write.input_tokens"])
+@pytest.mark.parametrize("count", [1.7e308, float("inf"), 2**31])
+async def test_an_impossible_token_count_does_not_lose_the_export(client, db, field, count):
+    odd, normal = agent_trace(new_trace_id()), agent_trace(new_trace_id())
+    odd[2].attributes[f"gen_ai.usage.{field}"] = count
+    assert (await post(client, odd + normal)).status_code == 200
+    for spans in (odd, normal):
+        run = await get_run(db, spans[0].trace_id)
+        assert (run.integrity, run.completed_at is not None) == ("verified", True)
+
+
 async def test_write_conflict_returns_503(client, monkeypatch):
     async def conflict(*args, **kwargs):
         raise IntegrityError("insert", {}, Exception("duplicate seq"))
