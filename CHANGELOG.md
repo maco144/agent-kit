@@ -14,6 +14,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 
 ### Changed
 - **The library is now Apache-2.0.** This covers the `agent-kit-ai` package and everything else outside `server/`. The old license required commercial users to keep a Nous integration that the code does not contain. `server/` stays under the Rising Sun License v1.0, now in `server/LICENSE`. Releases up to 0.5.1 keep the license they shipped with.
+- **Server: rebuilding the image no longer changes package versions.** `docker compose build` took the newest version of every package that day. They are now pinned with hashes in `server/requirements.txt`, each at least 7 days old when pinned, and so is the build backend. `server/lock.sh` refreshes them; see [Package versions](docs/self-hosting.md#package-versions).
 - **Server: audit data is kept until you set a limit.** The worker deleted runs after 7, 90 or 365 days depending on the tier, so a self-hosted org, free by default, lost its audit trail after a week, and the guide did not say so. Now nothing is deleted unless the org sets `audit_retention_days`, which every tier can do with an admin key. Without a limit the API and the bundle manifest report `null` with `source: "default"`.
 
 ### Fixed

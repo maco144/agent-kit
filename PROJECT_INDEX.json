@@ -644,6 +644,10 @@
       "server/Dockerfile",
       "server/docker-entrypoint.sh",
       "server/docker-compose.yml",
+      "server/requirements.txt",
+      "server/requirements-build.txt",
+      "server/requirements-dev.txt",
+      "server/lock.sh",
       "server/.env.example"
     ],
     "services": [

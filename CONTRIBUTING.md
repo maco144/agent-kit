@@ -11,7 +11,7 @@ Two independently deployable components, each with its own `pyproject.toml`, tes
 | Path | What it is | Install |
 |---|---|---|
 | `agent_kit/` | The SDK — the pip package | `pip install -e ".[dev]"` |
-| `server/` | agent-kit Cloud backend (FastAPI) | `cd server && pip install -e ".[dev]"` |
+| `server/` | agent-kit Cloud backend (FastAPI) | see [Setup](#setup) |
 
 `PROJECT_INDEX.md` is a 3KB map of the whole repo. Read it before going file-hunting.
 
@@ -20,7 +20,10 @@ Two independently deployable components, each with its own `pyproject.toml`, tes
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev,openai,otel]"    # SDK
-pip install -e "./server[dev]"         # Cloud server
+
+# Cloud server, on its pinned versions
+pip install -r server/requirements-dev.txt
+pip install --no-deps --no-build-isolation -e ./server
 ```
 
 ## The checks that must pass
@@ -61,6 +64,10 @@ These are load-bearing. Breaking them breaks something downstream:
 - Server: tests run against a real in-process SQLite database via `aiosqlite`. Do not mock the DB layer.
 - Server concurrency: `server/tests/test_ingest_postgres.py` starts its own throwaway Postgres and four server processes. It needs the Postgres binaries (`apt install postgresql`); without them it is skipped locally and fails in CI.
 - Fixtures live in `tests/conftest.py` and `server/tests/conftest.py`.
+
+## Changing a server dependency
+
+Edit `server/pyproject.toml`, run `server/lock.sh`, and commit the three `requirements*.txt` files with it. See [Package versions](docs/self-hosting.md#package-versions).
 
 ## Adding a provider
 
