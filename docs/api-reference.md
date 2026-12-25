@@ -537,7 +537,7 @@ Rule types and their `config` fields:
 
 | Type | Config fields | Trigger |
 |---|---|---|
-| `circuit_breaker_open` | `agent_name` (glob, `*` = any), `resource` (optional) | Event-driven, immediate |
+| `circuit_breaker_open` | `agent_name`, `project`, `resource` (each optional, exact or `*`) | Event-driven: fires when a matching breaker opens, resolves when one closes |
 | `audit_integrity_failure` | `agent_name` (optional) | Event-driven, immediate |
 | `cost_anomaly` | `threshold_usd` (float), `window_hours` (int) | Polled every 60s |
 | `error_rate` | `threshold_pct` (float), `window_hours` (int), `min_runs` (int) | Polled every 60s |

@@ -31,13 +31,13 @@ def _ingest_headers() -> dict:
     return {"Content-Encoding": "gzip", "Content-Type": "application/x-ndjson"}
 
 
-def _cb_event(run_id: str, prev: str, new: str, agent: str = "test-agent") -> dict:
+def _cb_event(run_id: str, prev: str, new: str, agent: str = "test-agent", project: str = "prod") -> dict:
     return {
         "event_id": str(uuid.uuid4()),
         "event_type": "circuit_state_change",
         "run_id": run_id,
         "agent_name": agent,
-        "project": "prod",
+        "project": project,
         "occurred_at": datetime.utcnow().isoformat(),
         "payload": {"resource": "anthropic", "prev_state": prev, "new_state": new, "failure_count": 5},
     }
@@ -293,6 +293,28 @@ async def test_cb_close_resolves_alert(client, db, org_and_key):
     )
     firings = list(firings_result.scalars().all())
     assert [f.state for f in firings] == ["resolved", "resolved"]
+
+
+async def test_cb_close_in_another_project_keeps_alert(client, db):
+    """Only a breaker that closes in the rule's own project resolves its alert."""
+    ch = await _make_channel(client, "email")
+    agent = f"cb-project-{uuid.uuid4().hex[:6]}"
+    rule = await _make_rule(client, "circuit_breaker_open", [ch["channel"]["id"]],
+                            config={"agent_name": agent, "project": "prod"})
+
+    for prev, new, project, expected in [
+        ("closed", "open", "prod", "firing"),
+        ("open", "closed", "staging", "firing"),
+        ("open", "closed", "", "firing"),
+        ("open", "closed", "prod", "resolved"),
+    ]:
+        await client.post(
+            "/v1/events",
+            content=ndjson_body([_cb_event(str(uuid.uuid4()), prev, new, agent=agent, project=project)]),
+            headers=_ingest_headers(),
+        )
+        states = await db.execute(select(AlertFiring.state).where(AlertFiring.rule_id == rule["id"]))
+        assert list(states.scalars()) == [expected], f"{new} in project {project!r}"
 
 
 @pytest.mark.asyncio

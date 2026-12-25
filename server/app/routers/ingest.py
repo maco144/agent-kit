@@ -410,6 +410,7 @@ async def _handle_circuit_state_change(
             await resolve_circuit_breaker(
                 org_id=org_id,
                 agent_name=agent_name,
+                project=project,
                 resource=resource,
                 db=db,
             )
