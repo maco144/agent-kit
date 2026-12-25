@@ -45,6 +45,7 @@ agent-kit/
 │   │   ├── alerting/           # evaluator.py, dispatch.py
 │   │   └── compliance/         # signing.py (Ed25519 + rotation), bundle.py, retention.py (holds, purge, receipts)
 │   ├── Dockerfile · docker-entrypoint.sh · docker-compose.yml · .env.example   # api + worker + postgres
+│   ├── requirements{,-build,-dev}.txt · lock.sh   # pinned versions and the script that writes them
 │   ├── migrations/versions/    # 001–008
 │   └── tests/                  # 16 test files + conftest + otlp_helpers
 ├── tests/                      # 25 SDK test files + conftest + injection_fixtures.py (the only home of injection payloads) + fixtures/mcp_fixture_server.py
@@ -179,6 +180,6 @@ Both: `asyncio_mode = "auto"`.
 
 ```bash
 pip install -e ".[dev]" && pytest                                   # SDK
-cd server && pip install -e ".[dev]" && pytest                      # server
+cd server && pip install -r requirements-dev.txt && pip install --no-deps --no-build-isolation -e . && pytest   # server
 DATABASE_URL=sqlite+aiosqlite:///./dev.db uvicorn app.main:app --reload
 ```

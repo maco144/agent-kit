@@ -179,7 +179,8 @@ command exits `2` with an install hint.
 ## Failure handling
 
 - Export and purge queries are always org-scoped.
-- A purge batch that fails rolls back entirely — no run deleted without its receipt.
+- A purge batch that fails rolls back entirely — no run deleted without its receipt. The error is logged and
+  the next org is still purged.
 - Missing `AGENTKIT_SIGNING_KEY` never blocks exports; the generated key is persisted (its seed stored
   in the database) so bundles stay verifiable across restarts. Anyone with database access can sign
   with a generated key — production deployments set the env var.

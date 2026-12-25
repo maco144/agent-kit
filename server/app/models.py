@@ -160,8 +160,8 @@ class AuditEvent(Base):
 
 class ActiveRunCache(Base):
     """
-    In-progress runs. Populated on run_start, updated on turn_complete,
-    deleted on run_complete / run_error. TTL: rows older than 1 hour are
+    In-progress runs. Populated on run_start (or the first turn after a failed run
+    is resumed), updated on turn_complete, deleted on run_complete / run_error. TTL: rows older than 1 hour are
     considered stale (abandoned runs) and excluded from /v1/metrics/active.
     """
     __tablename__ = "active_run_cache"

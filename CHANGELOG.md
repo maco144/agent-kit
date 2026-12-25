@@ -14,12 +14,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 
 ### Changed
 - **The library is now Apache-2.0.** This covers the `agent-kit-ai` package and everything else outside `server/`. The old license required commercial users to keep a Nous integration that the code does not contain. `server/` stays under the Rising Sun License v1.0, now in `server/LICENSE`. Releases up to 0.5.1 keep the license they shipped with.
+- **Server: rebuilding the image no longer changes package versions.** `docker compose build` took the newest version of every package that day. They are now pinned with hashes in `server/requirements.txt`, each at least 7 days old when pinned, and so is the build backend. `server/lock.sh` refreshes them; see [Package versions](docs/self-hosting.md#package-versions).
 - **Server: audit data is kept until you set a limit.** The worker deleted runs after 7, 90 or 365 days depending on the tier, so a self-hosted org, free by default, lost its audit trail after a week, and the guide did not say so. Now nothing is deleted unless the org sets `audit_retention_days`, which every tier can do with an admin key. Without a limit the API and the bundle manifest report `null` with `source: "default"`.
 
 ### Fixed
 - **Organizations are kept apart on ingest.** Run and event ids were unique across the whole server and looked up without the organization. They now belong to one organization (migration 008): another organization's events cannot change a run, and two organizations can use the same ids or send the same trace. An alert rule can only notify its own organization's channels.
 - **An ordinary API key can no longer change the plan, audit retention or legal holds.** These answer `403` without an admin key. Reading them works with any key. A repeated audit flush can no longer move a run to another project, which took it out of a project's legal hold.
 - **Audit retention counts from the later of a run's completion and its arrival.** A sender could report an old completion time and have a run deleted early.
+- **One organization's failed purge no longer stops the others.** The worker's error handler failed too, so the real error was not logged and every later organization kept its expired audit data.
 - **Fewer server errors.** An `audit_flush` without a payload failed the request after its batch was saved, and a failed `last_used_at` update failed the request.
 - **Server: odd input no longer loses runs.** A finished run whose timestamps ended in `Z` or an offset was never counted; they are now converted to UTC. One line in a batch that was not a JSON object failed the whole batch; it is now skipped, and only a batch without any usable line gets a `400`.
 - **Denying a rewritten MCP tool works.** Unsafe characters in MCP tool names are replaced and long names shortened, and `deny_tools` / `require_approval` only compared the result, so `deny_tools("db.drop")` let `shell__db_drop` run. Both now also match the server's own name, at any length. Hooks can read it as `ctx.source_name`. `allowed_tools` and `allow_only` still match exactly.
@@ -34,6 +36,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 - **A sub-agent on an unpriced model stops a capped run.** The lead saw `UnpricedModelError` as a tool error and could keep delegating at an unknown cost.
 - **A failed run's checkpoint keeps the cost of rejected and cut-off answers,** so resuming it can't pass the cap by that much. `ResponseTruncatedError` is never retried, whatever `retryable_on` says: each attempt would be billed.
 - **A run that ends during its tools reports its last turn.** Its cost never reached Cloud.
+- **Server: a run resumed after it failed counts toward fleet budgets.** Its new turns were ignored, so its later spend never reached budgets or cost metrics.
 
 ## [0.5.1] — 2026-09-21
 

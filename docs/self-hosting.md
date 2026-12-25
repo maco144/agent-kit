@@ -49,7 +49,8 @@ proxy in front of it to reach it from anywhere else (see [Put it behind TLS](#pu
 
 ```bash
 cd server
-pip install -e ".[dev]"
+pip install -r requirements-dev.txt
+pip install --no-deps --no-build-isolation -e .
 
 export DATABASE_URL="sqlite+aiosqlite:///./agentkit.db"   # or a postgresql+asyncpg:// URL
 alembic upgrade head
@@ -147,6 +148,30 @@ docker build -t agentkit-server server/
 Environment contract for the compose stack: `POSTGRES_PASSWORD` (required), `API_PORT` (default 8020),
 `AGENTKIT_SIGNING_KEY`, and any `SMTP_*` settings. `RUN_MIGRATIONS=0` skips migrations for a container (the
 worker uses this so only the API migrates).
+
+### Package versions
+
+Every Python package in the image is pinned with its hash in `server/requirements.txt`, so a rebuild installs the
+same versions. `requirements-build.txt` pins the build backend, and `requirements-dev.txt` adds the test tools to
+the same versions. The base images (`python:3.12-slim`, `postgres:16-alpine`) are not pinned, so a rebuild still
+picks up their security updates.
+
+`lock.sh` writes all three files from `pyproject.toml` and only accepts versions that have been on PyPI for at least
+7 days. It needs [uv](https://docs.astral.sh/uv/) 0.13 or later:
+
+```bash
+cd server
+./lock.sh             # after a change in pyproject.toml; other pins stay
+./lock.sh --upgrade   # move every pin to the newest allowed version
+```
+
+Then install `requirements-dev.txt`, run the server checks in [CONTRIBUTING](../CONTRIBUTING.md), and commit the
+three files together. After a build, the image should match the file:
+
+```bash
+docker compose build
+docker compose run --rm --no-deps --entrypoint pip api freeze   # requirements.txt plus agentkit-cloud-server
+```
 
 ### Put it behind TLS
 

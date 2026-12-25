@@ -47,13 +47,17 @@ async def purge_expired(db: AsyncSession, now: datetime | None = None, batch_siz
     """Delete expired, unheld audit runs org by org; one transaction per org batch."""
     current = now or datetime.utcnow()
     total = 0
-    for org in (await db.execute(select(Organization))).scalars().all():
+    # Plain ids: a rollback expires every loaded object, so an org held across one can't be read
+    for org_id in (await db.execute(select(Organization.id))).scalars().all():
         try:
+            org = await db.get(Organization, org_id)
+            if org is None:  # deleted since the ids were read
+                continue
             total += await _purge_org(org, db, current, batch_size)
             await db.commit()
         except Exception:
+            logger.exception("Audit purge failed for org %s", org_id)  # first: the rollback can fail too
             await db.rollback()
-            logger.exception("Audit purge failed for org %s", org.id)
     return total
 
 
