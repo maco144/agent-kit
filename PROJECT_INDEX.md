@@ -46,7 +46,7 @@ agent-kit/
 │   │   └── compliance/         # signing.py (Ed25519 + rotation), bundle.py, retention.py (holds, purge, receipts)
 │   ├── Dockerfile · docker-entrypoint.sh · docker-compose.yml · .env.example   # api + worker + postgres
 │   ├── requirements{,-build,-dev}.txt · lock.sh   # pinned versions and the script that writes them
-│   ├── migrations/versions/    # 001–008
+│   ├── migrations/versions/    # 001–009
 │   └── tests/                  # 16 test files + conftest + otlp_helpers
 ├── tests/                      # 25 SDK test files + conftest + injection_fixtures.py (the only home of injection payloads) + fixtures/mcp_fixture_server.py
 ├── examples/                   # 15 runnable scripts + README
@@ -133,6 +133,7 @@ Cloud wire `EventType`: `run_start`, `turn_complete`, `run_complete`, `run_error
 | 006 | `budgets` |
 | 007 | `organizations.audit_retention_days`, `signing_keys`, `legal_holds`, `deletion_receipts` |
 | 008 | Run and event ids unique per org; `api_keys.scope` (`ingest`, `admin`) |
+| 009 | 64-bit token totals in `active_run_cache` and `agent_metric_snapshots` |
 
 ## 🔧 Configuration
 

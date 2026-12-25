@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy import select
 
 from app.budgets import budget_status, evaluate_budgets, period_end, period_start
-from app.models import ActiveRunCache, AgentMetricSnapshot, AlertFiring, AlertRule, Budget
+from app.models import MAX_CALL_TOKENS, ActiveRunCache, AgentMetricSnapshot, AlertFiring, AlertRule, Budget
 from tests.test_metrics import _headers, make_run_complete, make_run_error, make_run_start, make_turn_complete, ndjson_body
 
 
@@ -320,8 +320,7 @@ async def test_budgets_require_auth():
 
 @pytest.mark.parametrize("field, value", [
     *(("cost_usd", cost) for cost in ("Infinity", "-Infinity", "NaN", "1e999", '"inf"', "-1.0")),
-    ("input_tokens", "-1"),
-    ("output_tokens", "-1"),
+    *((field, count) for field in ("input_tokens", "output_tokens") for count in ("-1", str(MAX_CALL_TOKENS + 1))),
 ])
 async def test_a_turn_with_an_impossible_number_is_skipped(client, field, value):
     await client.post("/v1/budgets", json={"name": "b", "period": "monthly", "limit_usd": 5.0})

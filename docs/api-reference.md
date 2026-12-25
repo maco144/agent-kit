@@ -58,7 +58,7 @@ Payload shapes by `event_type`:
 | `audit_flush` | `final_root_hash`, `event_count`, `events[]` |
 | `tool_output_flagged` | `call_id`, `tool_name`, `action` (`allowed` / `wrapped` / `blocked` / `stopped`), `max_severity`, `findings[]` (`scanner`, `rule`, `severity`, `location`, `indicator`) — never tool output |
 
-`occurred_at` is ISO 8601. `Z` and offsets are converted to UTC; without either it is taken as UTC. If it is missing or unreadable, the arrival time is used. In `run_*` and `turn_complete` events, a `payload` that is not an object is treated as `{}`. Send the timestamps inside `audit_flush` events as UTC without `Z` or an offset: their hashes cover that text, so any other form fails verification.
+`occurred_at` is ISO 8601. `Z` and offsets are converted to UTC; without either it is taken as UTC. If it is missing or unreadable, the arrival time is used. In `run_*` and `turn_complete` events, a `payload` that is not an object is treated as `{}`. A `project` that is `null` is read as `default`, and an `agent_name` that is `null` as empty. `Infinity` and `NaN` in a `payload` are stored as `null`. A `total_turns` or `turn_count` that is not a whole number from 0 to 2147483647 is ignored. Without a usable `total_turns`, or if it is 0, `run_complete` counts the turns received since the run started or was resumed; `run_error` without a usable `turn_count` counts none. Send the timestamps inside `audit_flush` events as UTC without `Z` or an offset: their hashes cover that text, so any other form fails verification.
 
 **Response** `202 Accepted`
 
@@ -66,7 +66,7 @@ Payload shapes by `event_type`:
 {"accepted": 5, "message": "ok"}
 ```
 
-A line that is not a JSON object, or an event that cannot be stored (such as a `turn_complete` whose `cost_usd` is infinite, `NaN` or negative, or with a negative token count), is skipped and logged on the server; the rest of the batch is kept and `accepted` counts it. `message` says how many lines were skipped. If no line is a JSON object the answer is `400`.
+A line that is not a JSON object, or an event that cannot be stored (such as a `turn_complete` whose `cost_usd` is infinite, `NaN` or negative, or with a token count that is negative or above 2147483647), is skipped and logged on the server; the rest of the batch is kept and `accepted` counts it. `message` says how many lines were skipped. If no line is a JSON object the answer is `400`.
 
 ---
 
