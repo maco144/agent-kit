@@ -121,7 +121,7 @@ Runs in scope: org's `audit_runs` with `started_at` (else `created_at`) in `[fro
 - `purge_expired(db, now, batch_size=500) -> int`: for each org, runs whose `completed_at` and
   `created_at` (when the server received them) are both `< now - days`, excluding runs under an active hold (`run_id` match, or `project`
   match). For each: create and sign a receipt, delete its `audit_events`, delete the run — in one
-  transaction per batch. Called by the background worker each cycle, so automatic disposal requires
+  transaction per batch. It locks the org's row first, as creating a hold does, so neither misses the other. Called by the background worker each cycle, so automatic disposal requires
   `ENABLE_ALERT_WORKER=1` on exactly one server process (as for alerting).
 
 ### API — `app/routers/compliance.py`

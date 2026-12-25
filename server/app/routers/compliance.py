@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth import get_admin_org, get_current_org
 from app.compliance import signing
 from app.compliance.bundle import BundleTooLarge, build_bundle
-from app.compliance.retention import MAX_RETENTION_DAYS, effective_retention
+from app.compliance.retention import MAX_RETENTION_DAYS, effective_retention, lock_org
 from app.database import get_db
 from app.models import DeletionReceipt, LegalHold, Organization
 from app.runs import find_run
@@ -76,6 +76,7 @@ async def create_hold(
 ) -> HoldOut:
     if bool(body.project) == bool(body.run_id):
         raise HTTPException(status_code=400, detail="Set exactly one of project or run_id.")
+    await lock_org(org.id, db)  # wait for a running purge, which may be deleting this run
     if body.run_id and await find_run(org.id, body.run_id, db) is None:
         raise HTTPException(status_code=404, detail="Audit run not found")
     hold = LegalHold(org_id=org.id, project=body.project, run_id=body.run_id, reason=body.reason)
