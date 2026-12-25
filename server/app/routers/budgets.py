@@ -107,9 +107,9 @@ async def delete_budget(
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     budget = await _get_budget(budget_id, org.id, db)
-    await db.delete(budget)
-    await db.flush()
-    remaining = await evaluate_budgets(org.id, db, datetime.utcnow())
-    await resolve_budget_alerts(org.id, budget_id, db, any_tripped=any(s.tripped for s in remaining))
-    await db.commit()
+    statuses = await _evaluate(org.id, db)
+    await db.delete(budget)  # committed together with the closing of its alerts
+    await resolve_budget_alerts(
+        org.id, budget_id, db, any_tripped=any(s.tripped for s in statuses if s.budget.id != budget_id)
+    )
     return Response(status_code=status.HTTP_204_NO_CONTENT)

@@ -31,7 +31,7 @@ async def run_cycle() -> None:
         await db.commit()
         await evaluate_all_budgets(db)
         await db.commit()
-        await retry_unsent_alerts(db)  # commits per alert
+        await retry_unsent_alerts(db)  # commits around each message
         await purge_expired(db)  # commits per org
 
 

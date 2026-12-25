@@ -597,6 +597,8 @@ List currently-firing alerts.
 ]
 ```
 
+`state` is `firing`, `resolved` or `acked`. A `budget_exceeded` firing whose message is not sent yet is [`pending` or `resolving`](#budget_exceeded-alerts).
+
 #### POST /v1/alerts/firing/{id}/ack
 
 Acknowledge a firing alert.
@@ -674,7 +676,7 @@ The enabled budgets covering one agent, with live status — what SDKs poll to e
 
 Create an alert rule with `"type": "budget_exceeded"` and `"config": {"budget_id": "<id>"}` (or `"*"` for every budget). It fires once when the budget trips, with context `budget_id`, `budget_name`, `project`, `agent_name`, `period`, `limit_usd`, `spent_usd`, `resets_at`, and resolves when the budget closes. A `*` rule resolves once no budget is tripped.
 
-If a rule fails, for example on a short database error, the worker retries only that rule every minute. Meanwhile its firing has the state `pending` (the alert is not sent yet) or `resolving` (the budget closed, but the "resolved" message is not sent yet). An alert that is still `pending` when the budget closes, or when its rule is muted, disabled or pointed at another budget, is dropped. A rule created or unmuted while the budget is already over its limit stays quiet until the next trip. A channel that refuses a message is not a failed rule: that message is not retried every minute.
+If a rule fails, for example on a short database error, the worker retries only that rule every minute. Meanwhile its firing has the state `pending` (the alert is not sent yet) or `resolving` (the budget closed, but the "resolved" message is not sent yet). An alert that is still `pending` cannot be acknowledged; when the budget closes, or its rule is muted, disabled or pointed at another budget, it is removed. A rule created or unmuted while the budget is already over its limit stays quiet until the next trip. A channel that refuses a message is not a failed rule: that message is not retried every minute. A retry never repeats a message that went out: if the server stops at the very moment it sends one, that message can be lost instead.
 
 ---
 

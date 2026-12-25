@@ -8,7 +8,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app import budgets, worker
@@ -138,8 +138,14 @@ async def test_only_the_rule_that_failed_is_retried(sessions, sent):
         assert await cycle(db, sent, (broken, "channel_ids", [UNREADABLE]),
                            (budget, "limit_usd", 100.0)) == [("healthy", "resolved")]
         assert await cycle(db, sent, (budget, "limit_usd", 0.0)) == [("healthy", "firing")]
-        assert await cycle(db, sent, (broken, "channel_ids", working)) == [("broken", "firing"), ("broken", "resolved")]
+        await cycle(db, sent, (broken, "channel_ids", working))
+        assert sent == [("broken", "resolved"), ("broken", "firing")]  # in this order: the budget is over its limit
         assert await cycle(db, sent) == []
+
+        # A disabled rule sends no late "resolved" either
+        await cycle(db, sent, (broken, "channel_ids", [UNREADABLE]), (budget, "limit_usd", 100.0))
+        assert await cycle(db, sent, (broken, "channel_ids", working), (broken, "enabled", False)) == []
+        assert await firing_states(sessions, broken) == ["resolved"] * 2
 
 
 async def test_an_alert_that_never_went_out_is_dropped_when_the_budget_closes(sessions, sent):
@@ -181,6 +187,23 @@ async def test_a_retry_does_not_repeat_a_notification_that_went_out(sessions, se
         assert await cycle(db, sent, (firing, "notifications_sent", 2**31 - 1),
                            (budget, "limit_usd", 100.0)) == [("rule", "resolved")]
         assert await firing_states(sessions, rule) == ["resolved"]
+
+
+async def test_a_lost_connection_does_not_repeat_or_lose_an_alert(sessions, sent, monkeypatch):
+    async with sessions() as db:
+        await add_tripped_budget(db, "first", "second", "last")
+
+    async def send_and_disconnect(channel, event, payload):
+        sent.append(payload["rule_name"])
+        if len(sent) == 1:
+            async with sessions() as other:
+                await other.execute(text("SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
+                                         " WHERE datname = current_database() AND pid <> pg_backend_pid()"))
+
+    monkeypatch.setattr("app.alerting.dispatch.send_to_channel", send_and_disconnect)
+    for _ in range(3):
+        await worker.run_cycle()
+    assert sorted(sent) == ["first", "last", "second"]
 
 
 async def test_nothing_is_sent_until_the_trip_is_recorded(sessions, sent, monkeypatch):
