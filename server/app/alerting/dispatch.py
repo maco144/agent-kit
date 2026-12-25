@@ -258,5 +258,6 @@ def _build_payload(rule: AlertRule, firing: AlertFiring, event: str) -> dict:
         "agent_name": rule.config.get("agent_name", "*"),
         "project": rule.config.get("project", "*"),
         "fired_at": firing.fired_at.isoformat() if firing.fired_at else "",
-        "context": firing.context or {},
+        # The ack comment is a note for the team, not for outside channels
+        "context": {k: v for k, v in (firing.context or {}).items() if k != "ack_comment"},
     }

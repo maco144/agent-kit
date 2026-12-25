@@ -141,15 +141,16 @@ This alert type is **not auto-resolving.** It requires manual acknowledgement. I
               │  firing   │  notification sent to channels
               └────┬──────┘
         ┌──────────┴──────────┐
-        │ condition resolves   │ manual ack (integrity_failure)
+        │ condition resolves   │ manual ack
    ┌────▼──────┐         ┌────▼──────┐
-   │ resolved  │         │  acked    │
+   │ resolved  │◄────────│  acked    │
    └───────────┘         └───────────┘
+       condition resolves (cost_anomaly, error_rate)
 ```
 
-**Deduplication:** An alert in `firing` state does not send a second notification if the condition remains true. It sends a second notification only on re-fire after resolving, or if the alert escalates (future feature).
+**Deduplication:** An alert in `firing` state does not send a second notification if the condition remains true. For `cost_anomaly` and `error_rate`, neither does an `acked` one. It sends a second notification only on re-fire after resolving, or if the alert escalates (future feature).
 
-**Resolution notifications:** When a `firing` alert resolves, a resolution notification is sent to all channels ("Circuit breaker closed — billing-assistant recovered").
+**Resolution notifications:** When an alert resolves, a resolution notification is sent to all channels ("Circuit breaker closed — billing-assistant recovered").
 
 ---
 

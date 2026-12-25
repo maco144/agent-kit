@@ -515,13 +515,16 @@ async def _polled_rule(client, db, org, rule_type: str) -> tuple[dict, AgentMetr
 @pytest.mark.parametrize("rule_type", ["cost_anomaly", "error_rate"])
 async def test_acked_alert_does_not_repeat_until_it_resolves(client, db, org_and_key, rule_type):
     rule, snap = await _polled_rule(client, db, org_and_key[0], rule_type)
+    payloads: list[dict] = []
 
     async def cycle() -> list[str]:
-        """Run the evaluator and return the notifications it sent."""
+        """Run the evaluator and return the notifications it sent for this rule."""
+        nonlocal payloads
         with patch("app.alerting.dispatch.send_to_channel", new_callable=AsyncMock) as send:
             await evaluate_all_rules(db)
             await db.commit()
-        return [call.args[1] for call in send.await_args_list]
+        payloads = [c.args[2] for c in send.await_args_list if c.args[2]["rule_name"] == rule["name"]]
+        return [p["event"] for p in payloads]
 
     assert await cycle() == ["alert.firing"]
     [firing] = await _firings(db, rule["id"])
@@ -536,6 +539,7 @@ async def test_acked_alert_does_not_repeat_until_it_resolves(client, db, org_and
     snap.cost_usd, snap.runs_error = 0.0, 0
     await db.commit()
     assert await cycle() == ["alert.resolved"]
+    assert "ack_comment" not in payloads[0]["context"]  # the team's note stays on the server
     assert await cycle() == []
     [firing] = await _firings(db, rule["id"])
     assert firing.state == "resolved"
