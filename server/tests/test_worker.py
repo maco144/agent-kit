@@ -45,11 +45,12 @@ async def test_run_cycle_evaluates_rules_budgets_and_retention(monkeypatch):
 
     monkeypatch.setattr("app.alerting.evaluator.evaluate_all_rules", recorder("rules"))
     monkeypatch.setattr("app.budgets.evaluate_all_budgets", recorder("budgets"))
+    monkeypatch.setattr("app.budgets.retry_unsent_alerts", recorder("unsent"))
     monkeypatch.setattr("app.compliance.retention.purge_expired", recorder("retention"))
 
     await worker.run_cycle()
 
-    assert called == ["rules", "budgets", "retention"]
+    assert called == ["rules", "budgets", "unsent", "retention"]
 
 
 async def test_run_forever_logs_errors_and_keeps_going(monkeypatch, caplog):

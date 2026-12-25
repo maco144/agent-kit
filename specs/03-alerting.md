@@ -195,7 +195,7 @@ AlertFiring
   id              uuid, PK
   rule_id         uuid, FK → AlertRule
   org_id          uuid
-  state           enum(firing, resolved, acked)
+  state           enum(firing, resolved, acked)  -- budget alert not sent yet: pending, resolving
   fired_at        timestamptz
   resolved_at     timestamptz, nullable
   acked_at        timestamptz, nullable
