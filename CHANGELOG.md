@@ -6,6 +6,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 ## [Unreleased]
 
 ### Fixed
+- **Server: a finished run is counted even if its payload or time is unreadable.** `run_complete` and `run_error` were skipped when `payload` was not an object or `occurred_at` could not be parsed. Such a payload now counts as empty, and the arrival time is used instead.
 - **Server: SDK runs longer than an hour stay in fleet budgets.** An hour after a run started, its spend dropped out until the run ended, so a tripped budget could reopen. A run now counts until an hour after its last turn.
 
 ## [0.5.2] — 2026-12-25

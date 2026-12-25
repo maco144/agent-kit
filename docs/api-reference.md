@@ -58,7 +58,7 @@ Payload shapes by `event_type`:
 | `audit_flush` | `final_root_hash`, `event_count`, `events[]` |
 | `tool_output_flagged` | `call_id`, `tool_name`, `action` (`allowed` / `wrapped` / `blocked` / `stopped`), `max_severity`, `findings[]` (`scanner`, `rule`, `severity`, `location`, `indicator`) — never tool output |
 
-`occurred_at` is ISO 8601. `Z` and offsets are converted to UTC; without either it is taken as UTC. Send the timestamps inside `audit_flush` events as UTC without `Z` or an offset: their hashes cover that text, so any other form fails verification.
+`occurred_at` is ISO 8601. `Z` and offsets are converted to UTC; without either it is taken as UTC. If it is missing or unreadable, the arrival time is used. In `run_*` and `turn_complete` events, a `payload` that is not an object is treated as `{}`. Send the timestamps inside `audit_flush` events as UTC without `Z` or an offset: their hashes cover that text, so any other form fails verification.
 
 **Response** `202 Accepted`
 
