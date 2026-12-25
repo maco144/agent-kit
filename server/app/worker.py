@@ -20,7 +20,7 @@ CYCLE_SECONDS = 60.0
 
 
 async def run_cycle() -> None:
-    """One pass: evaluate alert rules, budgets, and retention, then commit."""
+    """One pass: evaluate alert rules and budgets, commit, then purge expired audit data."""
     from app.alerting.evaluator import evaluate_all_rules
     from app.budgets import evaluate_all_budgets
     from app.compliance.retention import purge_expired
@@ -28,8 +28,9 @@ async def run_cycle() -> None:
     async with SessionLocal() as db:
         await evaluate_all_rules(db)
         await evaluate_all_budgets(db)
-        await purge_expired(db)
+        # Save the alerts already sent: a failed purge rolls back, and they would go out again
         await db.commit()
+        await purge_expired(db)  # commits per org
 
 
 async def run_forever(cycle_seconds: float = CYCLE_SECONDS) -> None:

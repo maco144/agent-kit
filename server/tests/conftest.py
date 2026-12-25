@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import shutil
+import socket
+import subprocess
 import uuid
+from pathlib import Path
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -103,3 +108,38 @@ async def other_client(db) -> AsyncClient:
     """A different org than `client`, with an ingest key."""
     async with client_for((await new_org(db, "Other Org"))[1]) as c:
         yield c
+
+
+def _postgres_bin() -> Path | None:
+    initdb = shutil.which("initdb") or max(Path("/usr/lib/postgresql").glob("*/bin/initdb"), default=None)
+    return Path(initdb).parent if initdb else None
+
+
+PG_BIN = _postgres_bin()
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest.fixture(scope="module")
+def postgres_url(tmp_path_factory):
+    """A throwaway cluster from the installed Postgres binaries (preinstalled on GitHub's Ubuntu runners)."""
+    # CI must run these tests, so a runner without Postgres fails there instead of skipping.
+    if (PG_BIN is None or os.geteuid() == 0) and not os.environ.get("CI"):
+        pytest.skip("Postgres is not installed, or refuses to run as root")
+    assert PG_BIN is not None, "Postgres is not installed"
+    tmp = tmp_path_factory.mktemp("postgres")
+    data, port = tmp / "data", free_port()
+    subprocess.run([PG_BIN / "initdb", "-D", data, "-U", "agentkit", "-A", "trust", "-N"],
+                   check=True, stdout=subprocess.DEVNULL)
+    options = f"-p {port} -c listen_addresses=127.0.0.1 -c unix_socket_directories='' -c fsync=off"
+    subprocess.run([PG_BIN / "pg_ctl", "-D", data, "-l", tmp / "log", "-o", options, "-w", "start"],
+                   check=True, stdout=subprocess.DEVNULL)
+    try:
+        yield f"postgresql+asyncpg://agentkit@127.0.0.1:{port}/postgres"
+    finally:
+        subprocess.run([PG_BIN / "pg_ctl", "-D", data, "-m", "immediate", "stop"],
+                       check=True, stdout=subprocess.DEVNULL)

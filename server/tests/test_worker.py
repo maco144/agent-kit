@@ -6,8 +6,13 @@ import asyncio
 import logging
 
 import pytest
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app import worker
+from app.database import Base
+from app.models import AlertChannel, AlertRule, Budget
+from tests.conftest import new_org
+from tests.test_compliance import add_runs, audit_run
 
 
 class _Session:
@@ -69,7 +74,7 @@ async def test_run_forever_logs_errors_and_keeps_going(monkeypatch, caplog):
 async def test_a_rule_that_fails_to_flush_does_not_stop_the_cycle(monkeypatch, db):
     import uuid
 
-    from app.models import AlertRule, Budget, CloudEventLog
+    from app.models import CloudEventLog
 
     org_a, org_b = str(uuid.uuid4()), str(uuid.uuid4())
     db.add_all([
@@ -97,3 +102,45 @@ async def test_a_rule_that_fails_to_flush_does_not_stop_the_cycle(monkeypatch, d
     await worker.run_cycle()
 
     assert "healthy" in evaluated and f"budgets:{org_b}" in evaluated
+
+
+async def test_a_failed_purge_does_not_send_alerts_again(monkeypatch, caplog, postgres_url):
+    """On Postgres: SQLite keeps the alert records despite the purge's rollback, which hides the bug."""
+    engine = create_async_engine(postgres_url)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(worker, "SessionLocal", sessions)
+    sent: list[str] = []
+
+    async def send(channel, event, payload):
+        sent.append(payload["rule_name"])
+
+    async def sign(db, data):
+        raise RuntimeError("signing broke")
+
+    monkeypatch.setattr("app.alerting.dispatch.send_to_channel", send)
+    monkeypatch.setattr("app.compliance.signing.sign", sign)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with sessions() as db:
+            org, _ = await new_org(db)
+            org.audit_retention_days = 7
+            channel = AlertChannel(org_id=org.id, name="hook", type="webhook")
+            db.add(channel)
+            await db.flush()
+            db.add_all([
+                Budget(org_id=org.id, name="daily", period="daily", limit_usd=0.0),
+                AlertRule(org_id=org.id, name="cost", type="cost_anomaly", config={"threshold_usd": -1},
+                          channel_ids=[channel.id]),
+                AlertRule(org_id=org.id, name="budget", type="budget_exceeded", config={"budget_id": "*"},
+                          channel_ids=[channel.id]),
+            ])
+            await add_runs(db, audit_run(org.id, completed_days_ago=10))
+
+        await worker.run_cycle()
+        await worker.run_cycle()
+    finally:
+        await engine.dispose()
+
+    assert sum("Audit purge failed" in r.getMessage() for r in caplog.records) == 2
+    assert sent == ["cost", "budget"]
