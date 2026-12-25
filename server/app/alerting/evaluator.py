@@ -290,14 +290,18 @@ async def _create_firing(
 async def _resolve_firing(
     rule: AlertRule, firing: AlertFiring, db: AsyncSession
 ) -> None:
-    """Mark a firing as resolved. audit_integrity_failure and tool_output_flagged never auto-resolve."""
+    """
+    Mark a firing as resolved; a muted rule sends nothing.
+    audit_integrity_failure and tool_output_flagged never auto-resolve.
+    """
     if rule.type in ("audit_integrity_failure", "tool_output_flagged"):
         return
 
     from app.alerting.dispatch import dispatch_alert
     firing.state = "resolved"
-    firing.resolved_at = datetime.utcnow()
-    await dispatch_alert(rule, firing, event="alert.resolved", db=db)
+    firing.resolved_at = now = datetime.utcnow()
+    if not (rule.muted_until and rule.muted_until > now):
+        await dispatch_alert(rule, firing, event="alert.resolved", db=db)
 
 
 async def _get_unresolved_firing(rule: AlertRule, db: AsyncSession) -> AlertFiring | None:
