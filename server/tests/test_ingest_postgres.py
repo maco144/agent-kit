@@ -93,6 +93,16 @@ async def test_every_concurrent_run_is_counted(server_url, postgres_url):
     assert await _recorded(server_url, postgres_url, "/v1/events", _headers(), bodies) == {"agent": (60, 60, 60.0)}
 
 
+async def test_a_run_with_numbers_that_are_not_finite_is_counted(server_url, postgres_url):
+    """A Postgres JSON column refuses Infinity and NaN; SQLite stores them."""
+    start, turn, complete = _run("agent")
+    turn["payload"]["duration_ms"] = float("inf")
+    complete["payload"]["total_cost_usd"] = float("nan")
+    refused = make_turn_complete(start["run_id"], agent="agent", cost_usd=float("inf"))
+    body = ndjson_body([start, turn, refused, complete])
+    assert await _recorded(server_url, postgres_url, "/v1/events", _headers(), [body]) == {"agent": (1, 1, 1.0)}
+
+
 # Each request updates both agents' rows; opposite orders must not deadlock and drop runs.
 OPPOSITE_ORDERS = [("a", "b"), ("b", "a")] * 30
 BOTH_COUNTED = {"a": (60, 60, 60.0), "b": (60, 60, 60.0)}
