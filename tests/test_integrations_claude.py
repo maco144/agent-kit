@@ -206,12 +206,18 @@ async def test_error_result_records_run_error(cloud_capture):
 
     async def source():
         yield INIT
-        yield ResultMessage(subtype="error_max_turns", is_error=True, errors=["hit max turns"])
+        yield AssistantMessage([TextBlock("Hm.")], "claude-opus-5", usage(1000, 100), "msg_1", "s1")
+        yield ResultMessage(
+            subtype="error_max_turns", is_error=True, total_cost_usd=0.005, errors=["hit max turns"]
+        )
 
     await collect(observer, source())
 
     err = cloud_capture.of("run_error")[0].payload
     assert (err["error_type"], err["error_message"]) == ("ResultError", "hit max turns")
+    turns = [e.payload for e in cloud_capture.of("turn_complete")]
+    assert turns[-1]["reconciliation"] is True
+    assert sum(t["cost_usd"] for t in turns) == pytest.approx(0.005)
 
 
 async def test_consumer_breaking_after_result_does_not_add_an_error(cloud_capture):

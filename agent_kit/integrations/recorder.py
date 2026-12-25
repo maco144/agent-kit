@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -219,28 +220,7 @@ class RunRecorder:
             if not run.run_start_sent:
                 self._send_run_start(run_id, run)
 
-            total_cost = run.priced_cost_usd
-            if harness_cost_usd is not None:
-                delta = harness_cost_usd - run.priced_cost_usd
-                if abs(delta) > _RECONCILE_THRESHOLD_USD:
-                    # Fleet metrics sum turn costs, so the harness's authoritative total
-                    # has to arrive as a turn.
-                    self._send(
-                        run_id,
-                        run,
-                        EventType.TURN_COMPLETE,
-                        {
-                            "turn_index": run.turns,
-                            "input_tokens": 0,
-                            "output_tokens": 0,
-                            "cost_usd": delta,
-                            "duration_ms": 0,
-                            "tool_names": [],
-                            "reconciliation": True,
-                        },
-                    )
-                total_cost = harness_cost_usd
-
+            total_cost = self._reconcile_cost(run_id, run, harness_cost_usd)
             turns = run.turns if num_turns is None else num_turns
             run.chain.append(
                 "agent_complete",
@@ -260,7 +240,9 @@ class RunRecorder:
             )
             self._flush_audit(run_id, run)
 
-    def error(self, run_id: str, error_type: str, message: str) -> None:
+    def error(
+        self, run_id: str, error_type: str, message: str, harness_cost_usd: float | None = None
+    ) -> None:
         with self._guard("error"):
             run = self._runs.pop(run_id, None)
             if run is None:
@@ -268,6 +250,7 @@ class RunRecorder:
                 return
             if not run.run_start_sent:
                 self._send_run_start(run_id, run)
+            self._reconcile_cost(run_id, run, harness_cost_usd)
             truncated = message[:500]
             run.chain.append(
                 "agent_error",
@@ -307,6 +290,29 @@ class RunRecorder:
                 "harness": self._harness,
             },
         )
+
+    def _reconcile_cost(self, run_id: str, run: _Run, harness_cost_usd: float | None) -> float:
+        """Correct the run's cost to the harness's total, if it reported a usable one; returns the run's cost."""
+        if harness_cost_usd is None or not math.isfinite(harness_cost_usd):
+            return run.priced_cost_usd
+        delta = harness_cost_usd - run.priced_cost_usd
+        if abs(delta) > _RECONCILE_THRESHOLD_USD:
+            # Fleet metrics sum turn costs, so the harness's authoritative total has to arrive as a turn.
+            self._send(
+                run_id,
+                run,
+                EventType.TURN_COMPLETE,
+                {
+                    "turn_index": run.turns,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cost_usd": delta,
+                    "duration_ms": 0,
+                    "tool_names": [],
+                    "reconciliation": True,
+                },
+            )
+        return harness_cost_usd
 
     def _flush_audit(self, run_id: str, run: _Run) -> None:
         self._send(

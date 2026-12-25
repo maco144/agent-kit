@@ -98,6 +98,34 @@ def test_error_emits_run_error_and_flushes_chain(cloud_capture):
     cloud_capture.assert_chain_intact(RUN)
 
 
+@pytest.mark.parametrize("harness_cost", [0.01, 0.005, 0.0])
+def test_error_reconciles_the_harness_cost_before_the_run_ends(cloud_capture, harness_cost):
+    rec = RunRecorder(cloud_capture.reporter, harness="h")
+    rec.start(RUN, model="claude-opus-5", prompt="p")
+    rec.llm_turn(RUN, "claude-opus-5", input_tokens=1000, output_tokens=100)  # $0.0075
+    rec.error(RUN, "ResultError", "hit max turns", harness_cost_usd=harness_cost)
+
+    assert cloud_capture.types() == ["run_start", "turn_complete", "turn_complete", "run_error", "audit_flush"]
+    turns = [e.payload for e in cloud_capture.of("turn_complete")]
+    assert turns[1]["reconciliation"] is True
+    assert sum(t["cost_usd"] for t in turns) == pytest.approx(harness_cost)
+    assert cloud_capture.of("run_error")[0].payload["turn_count"] == 1  # the correction is not a turn
+
+
+@pytest.mark.parametrize("harness_cost", [float("nan"), float("inf"), float("-inf")])
+def test_a_harness_cost_that_is_not_finite_is_ignored(cloud_capture, harness_cost):
+    rec = RunRecorder(cloud_capture.reporter, harness="h")
+    for run_id in ("ok", "failed"):
+        rec.start(run_id, model="claude-opus-5", prompt="p")
+        rec.llm_turn(run_id, "claude-opus-5", input_tokens=1000, output_tokens=100)  # $0.0075
+    rec.complete("ok", harness_cost_usd=harness_cost)
+    rec.error("failed", "ResultError", "boom", harness_cost_usd=harness_cost)
+
+    assert len(cloud_capture.of("turn_complete")) == 2  # no corrections
+    assert cloud_capture.of("run_complete")[0].payload["total_cost_usd"] == pytest.approx(0.0075)
+    assert len(cloud_capture.of("run_error")) == 1
+
+
 def test_calls_for_unknown_or_finished_runs_are_dropped(cloud_capture):
     rec = RunRecorder(cloud_capture.reporter, harness="h")
     rec.llm_turn("nope", "claude-opus-5", 1, 1)

@@ -257,7 +257,9 @@ class _Observation:
             self.flush_turn()
             if message.is_error:
                 detail = "; ".join(message.errors or []) or message.subtype
-                self._recorder.error(self.run_id, "ResultError", detail)
+                self._recorder.error(
+                    self.run_id, "ResultError", detail, harness_cost_usd=message.total_cost_usd
+                )
             else:
                 self._recorder.complete(
                     self.run_id, num_turns=message.num_turns, harness_cost_usd=message.total_cost_usd
