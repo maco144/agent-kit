@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 
 from sqlalchemy import select
@@ -36,16 +38,22 @@ async def evaluate_all_rules(db: AsyncSession) -> None:
     for rule in rules:
         if rule.muted_until and rule.muted_until > now:
             continue
-        try:
-            # A savepoint per rule: one that fails to flush can't abort the cycle's transaction
-            async with db.begin_nested():
-                if rule.type == "cost_anomaly":
-                    await _eval_cost_anomaly(rule, db)
-                elif rule.type == "error_rate":
-                    await _eval_error_rate(rule, db)
-                # circuit_breaker_open + audit_integrity_failure are event-driven
-        except Exception as exc:
-            logger.warning("Rule %s evaluation failed: %s", rule.id, exc)
+        async with rule_savepoint(rule, db):
+            if rule.type == "cost_anomaly":
+                await _eval_cost_anomaly(rule, db)
+            elif rule.type == "error_rate":
+                await _eval_error_rate(rule, db)
+            # circuit_breaker_open + audit_integrity_failure are event-driven
+
+
+@asynccontextmanager
+async def rule_savepoint(rule: AlertRule, db: AsyncSession) -> AsyncIterator[None]:
+    """Log a rule's failure and undo only that rule: the alerts other rules sent stay recorded."""
+    try:
+        async with db.begin_nested():
+            yield
+    except Exception as exc:
+        logger.warning("Rule %s evaluation failed: %s", rule.id, exc)
 
 
 # ---------------------------------------------------------------------------
@@ -84,9 +92,7 @@ async def resolve_circuit_breaker(
     """Resolve circuit_breaker_open alerts when CB transitions to closed."""
     rules = await _matching_cb_rules(org_id, agent_name, project=None, resource=resource, db=db)
     for rule in rules:
-        firing = await _get_active_firing(rule.id, db)
-        if firing:
-            await _resolve_firing(rule, firing, db)
+        await resolve_active_firings(rule, db)
 
 
 async def fire_audit_integrity_failure(
@@ -289,14 +295,25 @@ async def _resolve_firing(
     await dispatch_alert(rule, firing, event="alert.resolved", db=db)
 
 
-async def _get_active_firing(rule_id: str, db: AsyncSession) -> AlertFiring | None:
+async def resolve_active_firings(rule: AlertRule, db: AsyncSession) -> None:
+    """Resolve every active firing: one left behind would suppress the rule's next alert."""
+    for firing in await _active_firings(rule.id, db):
+        await _resolve_firing(rule, firing, db)
+
+
+async def _active_firings(rule_id: str, db: AsyncSession) -> list[AlertFiring]:
+    """Newest first. Two requests that fire a rule at the same moment can leave several."""
     result = await db.execute(
-        select(AlertFiring).where(
-            AlertFiring.rule_id == rule_id,
-            AlertFiring.state == "firing",
-        )
+        select(AlertFiring)
+        .where(AlertFiring.rule_id == rule_id, AlertFiring.state == "firing")
+        .order_by(AlertFiring.fired_at.desc())
     )
-    return result.scalar_one_or_none()
+    return list(result.scalars().all())
+
+
+async def _get_active_firing(rule_id: str, db: AsyncSession) -> AlertFiring | None:
+    """The newest active firing."""
+    return next(iter(await _active_firings(rule_id, db)), None)
 
 
 async def _matching_cb_rules(

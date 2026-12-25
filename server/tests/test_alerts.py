@@ -263,7 +263,7 @@ async def test_cb_open_deduplication(client, db, org_and_key):
 
 @pytest.mark.asyncio
 async def test_cb_close_resolves_alert(client, db, org_and_key):
-    """CB close event resolves an existing firing."""
+    """CB close event resolves every active firing."""
     org, _ = org_and_key
     ch = await _make_channel(client, "email")
     agent = f"cb-resolve-{uuid.uuid4().hex[:6]}"
@@ -277,6 +277,9 @@ async def test_cb_close_resolves_alert(client, db, org_and_key):
         content=ndjson_body([_cb_event(run_id, "closed", "open", agent=agent)]),
         headers=_ingest_headers(),
     )
+    # A second active firing, as two requests at the same moment can leave
+    db.add(AlertFiring(rule_id=rule_resp["id"], org_id=org.id))
+    await db.commit()
     # Resolve
     await client.post(
         "/v1/events",
@@ -288,8 +291,7 @@ async def test_cb_close_resolves_alert(client, db, org_and_key):
         select(AlertFiring).where(AlertFiring.rule_id == rule_resp["id"])
     )
     firings = list(firings_result.scalars().all())
-    assert any(f.state == "resolved" for f in firings)
-    assert not any(f.state == "firing" for f in firings)
+    assert [f.state for f in firings] == ["resolved", "resolved"]
 
 
 @pytest.mark.asyncio
