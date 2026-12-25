@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import uuid
+from datetime import datetime, timedelta
 
 import httpx
 import pytest
@@ -136,3 +137,26 @@ async def test_token_totals_above_32_bits_are_counted(server_url, postgres_url, 
     recorded = await _recorded(server_url, postgres_url, path, headers, bodies,
                                ("runs_success", "input_tokens", "output_tokens"))
     assert recorded == {"agent": (2, 4 * MAX_CALL_TOKENS, 4 * MAX_CALL_TOKENS)}
+
+
+@pytest.mark.parametrize("path", ["/v1/events", "/v1/traces"])
+async def test_duration_and_turn_totals_above_32_bits_are_counted(server_url, postgres_url, path):
+    """Two runs of 24 days that end in the same minute; events also report the most turns one run may."""
+    days, turns = timedelta(days=24), 1
+    if path == "/v1/events":
+        headers, bodies, turns = _headers(), [], 2**31 - 1
+        for _ in range(2):
+            start, turn, complete = _run("agent")
+            start["occurred_at"] = (datetime.fromisoformat(complete["occurred_at"]) - days).isoformat()
+            complete["payload"]["total_turns"] = turns
+            bodies.append(ndjson_body([start, turn, complete]))
+    else:
+        headers, bodies, now = {"Content-Type": PROTOBUF}, [], recent_ns()
+        for _ in range(2):
+            chat, root = _trace("agent", now)
+            root.start_ns -= (duration_ms := days // timedelta(milliseconds=1)) * 1_000_000
+            root.duration_ms = duration_ms
+            bodies.append(protobuf_body([chat, root]))
+    recorded = await _recorded(server_url, postgres_url, path, headers, bodies,
+                               ("runs_success", "total_turns", "total_duration_ms"))
+    assert recorded == {"agent": (2, 2 * turns, 2 * days // timedelta(milliseconds=1))}

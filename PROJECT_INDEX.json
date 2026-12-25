@@ -408,7 +408,7 @@
   "migrations": {
     "tool": "alembic",
     "path": "server/migrations/versions/",
-    "count": 9,
+    "count": 10,
     "versions": {
       "001_initial_schema": [
         "organizations",
@@ -452,6 +452,10 @@
         "active_run_cache.output_tokens",
         "agent_metric_snapshots.input_tokens",
         "agent_metric_snapshots.output_tokens"
+      ],
+      "010_bigint_run_totals": [
+        "agent_metric_snapshots.total_turns",
+        "agent_metric_snapshots.total_duration_ms"
       ]
     }
   },

@@ -265,6 +265,7 @@ Migration history:
 | `007` | Compliance: `signing_keys`, `legal_holds`, `deletion_receipts`, `organizations.audit_retention_days` |
 | `008` | Run and event ids unique per organization; `api_keys.scope` |
 | `009` | 64-bit token totals in `active_run_cache` and `agent_metric_snapshots` |
+| `010` | 64-bit turn and duration totals in `agent_metric_snapshots` |
 
 ---
 

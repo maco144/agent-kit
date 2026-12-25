@@ -1,4 +1,4 @@
-"""Migrations 008 and 009 keep existing rows. MIGRATION_TEST_DATABASE_URL runs 008 on an empty PostgreSQL database."""
+"""Migrations 008, 009 and 010 keep existing rows. MIGRATION_TEST_DATABASE_URL runs 008 on an empty PostgreSQL database."""
 
 from __future__ import annotations
 
@@ -15,10 +15,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
-from app.models import MAX_CALL_TOKENS
 from tests.conftest import needs_postgres
 
 SERVER = Path(__file__).parent.parent
+MAX_INT32 = 2**31 - 1
 NOW = "2026-12-01 00:00:00"
 RUN = ("INSERT INTO audit_runs (id, org_id, project, agent_name, run_id, genesis_root, final_root_hash, event_count,"
        " integrity, created_at) VALUES ('{0}', '{1}', 'p', 'a', '{2}', 'g', '{3}', 2, 'verified', '" + NOW + "')")
@@ -96,12 +96,17 @@ async def test_org_scoping_keeps_existing_rows(tmp_path):
 
 
 @needs_postgres
-async def test_64_bit_token_totals_keep_existing_rows(postgres_url):
+@pytest.mark.parametrize("old, new, tables, columns", [
+    ("008", "009", ("active_run_cache", "agent_metric_snapshots"), ("input_tokens", "output_tokens")),
+    ("009", "010", ("agent_metric_snapshots",), ("total_turns", "total_duration_ms")),
+])
+async def test_64_bit_totals_keep_existing_rows(postgres_url, old, new, tables, columns):
+    first, second = columns
     admin = create_async_engine(postgres_url, isolation_level="AUTOCOMMIT")
     async with admin.connect() as conn:
-        await conn.execute(text("CREATE DATABASE bigint_migration"))
+        await conn.execute(text(f"CREATE DATABASE bigint_migration_{new}"))
     await admin.dispose()
-    url = make_url(postgres_url).set(database="bigint_migration").render_as_string(hide_password=False)
+    url = make_url(postgres_url).set(database=f"bigint_migration_{new}").render_as_string(hide_password=False)
     engine = create_async_engine(url, poolclass=NullPool)
 
     async def rows() -> list[list[dict]]:
@@ -109,34 +114,34 @@ async def test_64_bit_token_totals_keep_existing_rows(postgres_url):
             return [[dict(r) for r in (await conn.execute(text(f"SELECT * FROM {t} ORDER BY org_id"))).mappings()]
                     for t in ("active_run_cache", "agent_metric_snapshots")]
 
-    async def add_tokens(count: int) -> None:
+    async def add(count: int) -> None:
         async with engine.begin() as conn:
-            for table in ("active_run_cache", "agent_metric_snapshots"):
-                await conn.execute(text(f"UPDATE {table} SET input_tokens = input_tokens + {count},"
-                                        f" output_tokens = output_tokens + {count} WHERE org_id = 'B'"))
+            for table in tables:
+                await conn.execute(text(f"UPDATE {table} SET {first} = {first} + {count},"
+                                        f" {second} = {second} + {count} WHERE org_id = 'B'"))
 
-    assert (old := _alembic(url, "upgrade", "008")).returncode == 0, old.stderr
+    assert (start := _alembic(url, "upgrade", old)).returncode == 0, start.stderr
     async with engine.begin() as conn:
-        for org, tokens in (("A", MAX_CALL_TOKENS), ("B", 7)):
+        for org, total in (("A", MAX_INT32), ("B", 7)):
             await conn.execute(text(ACTIVE.format(org)))
             await conn.execute(text(
                 "INSERT INTO agent_metric_snapshots (id, org_id, project, agent_name, bucket, runs_total, cost_usd)"
                 f" VALUES ('{org}', '{org}', 'p', 'a', '{NOW}', 3, 1.5)"))
-            for table in ("active_run_cache", "agent_metric_snapshots"):
-                await conn.execute(text(f"UPDATE {table} SET input_tokens = {tokens}, output_tokens = {tokens - 1}"
+            for table in tables:
+                await conn.execute(text(f"UPDATE {table} SET {first} = {total}, {second} = {total - 1}"
                                         f" WHERE org_id = '{org}'"))
     before = await rows()
 
-    assert (new := _alembic(url, "upgrade", "009")).returncode == 0, new.stderr
+    assert (up := _alembic(url, "upgrade", new)).returncode == 0, up.stderr
     assert await rows() == before
-    await add_tokens(MAX_CALL_TOKENS)  # did not fit before
+    await add(MAX_INT32)  # did not fit before
     large = await rows()
 
-    refused = _alembic(url, "downgrade", "008")
+    refused = _alembic(url, "downgrade", old)
     assert refused.returncode != 0 and "integer out of range" in refused.stderr
     assert await rows() == large
 
-    await add_tokens(-MAX_CALL_TOKENS)
-    assert (back := _alembic(url, "downgrade", "008")).returncode == 0, back.stderr
+    await add(-MAX_INT32)
+    assert (back := _alembic(url, "downgrade", old)).returncode == 0, back.stderr
     assert await rows() == before
     await engine.dispose()
