@@ -522,16 +522,27 @@ async def test_a_finished_run_with_an_unreadable_field_is_counted(client, db, od
         assert before <= logged.occurred_at <= datetime.utcnow()  # the arrival time
 
 
-async def test_an_unreadable_start_time_does_not_make_a_negative_duration(client, db):
+@pytest.mark.parametrize(
+    "started, finished", [("yesterday", "2026-03-12T14:00:30"), ("2020-03-12T14:00:00", "yesterday")],
+    ids=["negative", "too-long-for-the-column"],
+)
+async def test_an_impossible_duration_counts_as_zero(client, db, started, finished):
     from app.models import AgentMetricSnapshot
     from tests.test_metrics import make_run_complete
 
     run_id, agent = str(uuid.uuid4()), f"agent-{uuid.uuid4()}"
-    start = {**make_run_start_event(run_id, agent), "occurred_at": "yesterday"}
-    complete = {**make_run_complete(run_id, agent=agent), "occurred_at": "2026-03-12T14:00:30"}
+    start = {**make_run_start_event(run_id, agent), "occurred_at": started}
+    complete = {**make_run_complete(run_id, agent=agent), "occurred_at": finished}
     await client.post("/v1/events", content=ndjson_body([start, complete]), headers={"Content-Encoding": "gzip"})
     snap = (await db.execute(select(AgentMetricSnapshot).where(AgentMetricSnapshot.agent_name == agent))).scalar_one()
     assert (snap.runs_total, snap.total_duration_ms) == (1, 0)
+
+
+@pytest.mark.parametrize("event_type", ["audit_flush", "circuit_state_change"])
+async def test_an_unreadable_audit_log_or_breaker_state_is_skipped(client, event_type):
+    event = {**make_audit_flush_event(str(uuid.uuid4()), []), "event_type": event_type, "payload": None}
+    resp = await client.post("/v1/events", content=ndjson_body([event]), headers={"Content-Encoding": "gzip"})
+    assert resp.json()["accepted"] == 0
 
 
 @pytest.mark.parametrize(

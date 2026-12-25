@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
+
+logger = logging.getLogger("agentkit.cloud.timestamps")
 
 
 def naive_utc(value: datetime) -> datetime:
@@ -19,4 +22,6 @@ def parse_utc_or_now(value: object) -> datetime:
     try:
         return parse_utc(value)  # type: ignore[arg-type]
     except (ValueError, TypeError, OverflowError):
+        if value:
+            logger.warning("Unreadable timestamp %.60r: using the arrival time", value)
         return datetime.utcnow()

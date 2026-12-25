@@ -32,6 +32,11 @@ from app.timestamps import parse_utc_or_now
 router = APIRouter(prefix="/v1/events", tags=["ingest"])
 logger = logging.getLogger("agentkit.cloud.ingest")
 
+# Counted even without a readable payload. An audit log or breaker state is not: an empty one would raise a
+# false tamper alert or hide an open breaker.
+RUN_EVENTS = ("run_start", "turn_complete", "run_complete", "run_error")
+MAX_DURATION_MS = 2**31 - 1  # total_duration_ms is a 32-bit column
+
 
 @router.post("", response_model=IngestResponse, status_code=status.HTTP_202_ACCEPTED)
 async def ingest_events(
@@ -117,10 +122,10 @@ def _parse_ndjson(body: bytes) -> tuple[list[dict], int]:
 
 async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> None:
     """Store a single event and handle type-specific processing."""
-    # An unreadable payload or time must not lose the event: a finished run still has to be counted
-    if not isinstance(raw.get("payload"), dict):
-        raw = {**raw, "payload": {}}
     event_type = raw.get("event_type", "")
+    if event_type in RUN_EVENTS and not isinstance(raw.get("payload", {}), dict):
+        logger.warning("Payload of %s event %s is not an object: using an empty one", event_type, raw.get("event_id"))
+        raw = {**raw, "payload": {}}
     run_id = raw.get("run_id", "")
     occurred_at = parse_utc_or_now(raw.get("occurred_at"))
 
@@ -141,7 +146,7 @@ async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> None:
             agent_name=raw.get("agent_name", ""),
             project=raw.get("project", "default"),
             event_type=event_type,
-            payload=raw["payload"],
+            payload=raw.get("payload", {}),
             occurred_at=occurred_at,
         ))
 
@@ -348,8 +353,9 @@ async def _upsert_metric_snapshot(
     output_tokens = cache.output_tokens if cache else 0
     cost_usd = cache.cost_so_far_usd if cache else 0.0
     started_at = cache.started_at if cache else occurred_at
-    # Not below 0: an arrival time used for an unreadable start can be later than the reported end
-    duration_ms = max(0, int((occurred_at - started_at).total_seconds() * 1000))
+    duration_ms = int((occurred_at - started_at).total_seconds() * 1000)
+    if not 0 <= duration_ms <= MAX_DURATION_MS:  # e.g. one of the two is an arrival time: count the run without it
+        duration_ms = 0
 
     # Bucket = current minute
     bucket = occurred_at.replace(second=0, microsecond=0)
