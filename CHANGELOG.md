@@ -7,7 +7,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 
 ### Fixed
 - **Server: SDK runs longer than an hour stay in fleet budgets.** An hour after a run started, its spend dropped out until the run ended, so a tripped budget could reopen. A run now counts until an hour after its last turn.
-- **Server: a failed purge no longer repeats alerts.** On Postgres, when an organization's audit purge failed, the worker also lost the record of alerts it had just sent, so the same alert could go out every minute.
+- **Server: a failed purge or budget check no longer repeats alerts.** On Postgres, the worker then also lost the record of alerts it had just sent, so the same alert could go out every minute.
 
 ## [0.5.2] — 2026-12-25
 
