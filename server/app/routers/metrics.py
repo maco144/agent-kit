@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import func, select
+from sqlalchemy import Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import get_current_org
@@ -64,6 +64,16 @@ def _truncate_to_resolution(dt: datetime, resolution: str) -> datetime:
     return dt.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
+def _active_runs_query(org_id: str, project: str | None, agent_name: str | None) -> Select[tuple[ActiveRunCache]]:
+    """In-progress runs of the organization: the live view lists them and the summary counts them."""
+    q = select(ActiveRunCache).where(ActiveRunCache.org_id == org_id, is_active(datetime.utcnow()))
+    if project:
+        q = q.where(ActiveRunCache.project == project)
+    if agent_name:
+        q = q.where(ActiveRunCache.agent_name == agent_name)
+    return q
+
+
 # ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
@@ -103,12 +113,7 @@ async def get_summary(
     agents = {(r.agent_name, r.project) for r in rows}
     projects = sorted({r.project for r in rows})
 
-    active_q = select(func.count()).select_from(
-        select(ActiveRunCache).where(
-            ActiveRunCache.org_id == org.id,
-            is_active(datetime.utcnow()),
-        ).subquery()
-    )
+    active_q = select(func.count()).select_from(_active_runs_query(org.id, project, agent_name).subquery())
     active_count_result = await db.execute(active_q)
     active_count = active_count_result.scalar_one()
 
@@ -418,12 +423,7 @@ async def get_active_runs(
     org: Organization = Depends(get_current_org),
     db: AsyncSession = Depends(get_db),
 ) -> ActiveRunsResponse:
-    q = select(ActiveRunCache).where(ActiveRunCache.org_id == org.id, is_active(datetime.utcnow()))
-    if project:
-        q = q.where(ActiveRunCache.project == project)
-    if agent_name:
-        q = q.where(ActiveRunCache.agent_name == agent_name)
-    q = q.order_by(ActiveRunCache.started_at.desc())
+    q = _active_runs_query(org.id, project, agent_name).order_by(ActiveRunCache.started_at.desc())
 
     result = await db.execute(q)
     rows = list(result.scalars().all())
