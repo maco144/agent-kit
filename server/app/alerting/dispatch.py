@@ -34,7 +34,10 @@ async def dispatch_alert(
     event: str,
     db: Any,
 ) -> None:
-    """Send notification to all channels attached to the rule."""
+    """
+    Send notification to all channels attached to the rule.
+    An exception means nothing was sent, so the caller can try again without repeating a notification.
+    """
     from sqlalchemy import select
     from app.models import AlertChannel
 
@@ -44,16 +47,26 @@ async def dispatch_alert(
 
     payload = _build_payload(rule, firing, event)
 
+    channels = []
     for ch_id in channel_ids:
         result = await db.execute(select(AlertChannel).where(AlertChannel.id == ch_id, AlertChannel.org_id == rule.org_id))
         channel = result.scalar_one_or_none()
-        if channel is None:
-            continue
+        if channel is not None:
+            channels.append(channel)
+
+    sent = 0
+    for channel in channels:
         try:
             await send_to_channel(channel, event, payload)
-            firing.notifications_sent += 1
+            sent += 1
         except Exception as exc:
             logger.warning("Channel %s (%s) dispatch failed: %s", channel.id, channel.type, exc)
+
+    try:
+        async with db.begin_nested():
+            firing.notifications_sent += sent
+    except Exception as exc:
+        logger.warning("Notification count of alert %s was not saved: %s", payload["alert_id"], exc)
 
 
 async def send_to_channel(channel: AlertChannel, event: str, payload: dict) -> None:

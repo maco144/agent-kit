@@ -5,6 +5,9 @@ Spend = metric snapshots in the current UTC period + cost of unfinished runs act
 so a runaway run counts before it finishes and a silent one keeps counting: its money is
 spent. evaluate_budgets() reconciles each budget's
 tripped state and fires / resolves budget_exceeded alerts on transitions only.
+
+A transition is recorded for every rule before anything is sent. Until its message is out, a firing
+is "pending" (then "firing") or "resolving" (then "resolved"); the worker retries only those.
 """
 
 from __future__ import annotations
@@ -16,12 +19,13 @@ from datetime import datetime, timedelta
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import ActiveRunCache, AgentMetricSnapshot, AlertRule, Budget
+from app.models import ActiveRunCache, AgentMetricSnapshot, AlertFiring, AlertRule, Budget
 from app.runs import active_since
 
 logger = logging.getLogger("agentkit.cloud.budgets")
 
 PERIODS = ("daily", "weekly", "monthly")
+Unsent = list[tuple[AlertRule, AlertFiring]]
 
 
 def period_start(period: str, now: datetime) -> datetime:
@@ -96,15 +100,17 @@ async def evaluate_budgets(
     budgets = (await db.execute(select(Budget).where(Budget.org_id == org_id).order_by(Budget.created_at))).scalars().all()
     statuses = [await budget_status(b, db, current) for b in budgets]
 
+    unsent: Unsent = []
     for status in statuses:
         budget = status.budget
         stale_trip = budget.tripped_at is not None and budget.tripped_at < status.period_start
         if status.tripped and (budget.tripped_at is None or stale_trip):
             budget.tripped_at = current
-            await _fire(status, db)
+            unsent += await _record_trip(status, db)
         elif not status.tripped and budget.tripped_at is not None:
             budget.tripped_at = None
-            await resolve_budget_alerts(org_id, budget.id, db, any_tripped=any(s.tripped for s in statuses))
+            unsent += await _record_close(org_id, budget.id, db, any_tripped=any(s.tripped for s in statuses))
+    await _send_all(unsent, db)
     return statuses
 
 
@@ -112,13 +118,7 @@ async def resolve_budget_alerts(
     org_id: str, budget_id: str, db: AsyncSession, any_tripped: bool = False
 ) -> None:
     """Resolve alerts for one budget; wildcard rules resolve only when no budget is tripped."""
-    from app.alerting.evaluator import resolve_active_firings, rule_savepoint
-
-    for rule in await _rules(org_id, db):
-        target = rule.config.get("budget_id")
-        if target == budget_id or (target == "*" and not any_tripped):
-            async with rule_savepoint(rule, db):
-                await resolve_active_firings(rule, db)
+    await _send_all(await _record_close(org_id, budget_id, db, any_tripped), db)
 
 
 async def evaluate_all_budgets(db: AsyncSession, now: datetime | None = None) -> None:
@@ -132,11 +132,29 @@ async def evaluate_all_budgets(db: AsyncSession, now: datetime | None = None) ->
             logger.warning("Budget evaluation failed for org %s: %s", org_id, exc)
 
 
-async def _fire(status: BudgetStatus, db: AsyncSession) -> None:
-    from app.alerting.evaluator import _create_firing, rule_savepoint
+async def retry_unsent_alerts(db: AsyncSession) -> None:
+    """Send the budget alerts that failed. Only the worker calls this: two callers could send one twice."""
+    unsent = AlertFiring.state.in_(("pending", "resolving"))
+    for firing_id in (await db.scalars(select(AlertFiring.id).where(unsent).order_by(AlertFiring.fired_at))).all():
+        # Locked and read again: a request may have closed the budget since
+        row = (await db.execute(
+            select(AlertRule, AlertFiring)
+            .join(AlertFiring, AlertFiring.rule_id == AlertRule.id)
+            .where(AlertFiring.id == firing_id, unsent)
+            .with_for_update(of=AlertFiring)
+            .execution_options(populate_existing=True)
+        )).one_or_none()
+        if row is not None:
+            rule, firing = row
+            if firing.state == "pending" and not _notifies(rule, firing.context["budget_id"]):
+                await db.delete(firing)  # muted or changed since: it stays quiet, also after an unmute
+            else:
+                await _send(rule, firing, db)
+        await db.commit()  # one at a time: a later failure must not undo the record of a sent alert
 
+
+async def _record_trip(status: BudgetStatus, db: AsyncSession) -> Unsent:
     budget = status.budget
-    now = datetime.utcnow()
     context = {
         "budget_id": budget.id,
         "budget_name": budget.name,
@@ -148,12 +166,63 @@ async def _fire(status: BudgetStatus, db: AsyncSession) -> None:
         "resets_at": status.resets_at.isoformat(),
         "type": "budget_exceeded",
     }
-    for rule in await _rules(budget.org_id, db):
-        if rule.config.get("budget_id") in (budget.id, "*"):
-            if rule.muted_until and rule.muted_until > now:
-                continue
-            async with rule_savepoint(rule, db):
-                await _create_firing(rule, context, db)
+    await _drop_pending(budget.org_id, budget.id, db)  # from the previous period
+    unsent = [(rule, AlertFiring(rule_id=rule.id, org_id=rule.org_id, state="pending", context=context))
+              for rule in await _rules(budget.org_id, db) if _notifies(rule, budget.id)]
+    db.add_all(firing for _, firing in unsent)
+    return unsent
+
+
+async def _record_close(org_id: str, budget_id: str, db: AsyncSession, any_tripped: bool) -> Unsent:
+    from app.alerting.evaluator import _active_firings
+
+    await _drop_pending(org_id, budget_id, db)  # never announced, so there is nothing to resolve
+    unsent: Unsent = []
+    for rule in await _rules(org_id, db):
+        target = rule.config.get("budget_id")
+        if target == budget_id or (target == "*" and not any_tripped):
+            unsent += [(rule, firing) for firing in await _active_firings(rule.id, db)]
+    for _, firing in unsent:
+        firing.state = "resolving"
+        firing.resolved_at = datetime.utcnow()
+    return unsent
+
+
+async def _drop_pending(org_id: str, budget_id: str, db: AsyncSession) -> None:
+    # The lock waits for a retry in progress: a firing it just sent is no longer pending
+    pending = await db.scalars(
+        select(AlertFiring).where(AlertFiring.org_id == org_id, AlertFiring.state == "pending").with_for_update()
+    )
+    for firing in pending.all():
+        if firing.context["budget_id"] == budget_id:
+            await db.delete(firing)
+
+
+async def _send_all(unsent: Unsent, db: AsyncSession) -> None:
+    await db.flush()  # if recording fails, it fails here: nothing is sent and the whole transition is retried
+    for rule, firing in unsent:
+        await _send(rule, firing, db)
+
+
+async def _send(rule: AlertRule, firing: AlertFiring, db: AsyncSession) -> None:
+    """Send what the firing still owes. If this fails, nothing was sent and the firing stays unsent."""
+    from app.alerting.dispatch import dispatch_alert
+    from app.alerting.evaluator import _get_active_firing, rule_savepoint
+
+    async with rule_savepoint(rule, db):
+        if firing.state == "resolving":
+            firing.state = "resolved"
+        elif await _get_active_firing(rule.id, db) is None:
+            firing.state = "firing"
+        else:
+            await db.delete(firing)  # another budget already set off this rule
+            return
+        await dispatch_alert(rule, firing, event=f"alert.{firing.state}", db=db)
+
+
+def _notifies(rule: AlertRule, budget_id: str) -> bool:
+    muted = rule.muted_until is not None and rule.muted_until > datetime.utcnow()
+    return rule.enabled and not muted and rule.config.get("budget_id") in (budget_id, "*")
 
 
 async def _rules(org_id: str, db: AsyncSession) -> list[AlertRule]:

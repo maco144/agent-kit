@@ -5,13 +5,13 @@ SQLite keeps the alert records despite the rollback, which hides the bug.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app import worker
+from app import budgets, worker
 from app.database import Base
 from app.models import AlertChannel, AlertFiring, AlertRule, Budget
 from tests.conftest import needs_postgres, new_org
@@ -73,7 +73,7 @@ async def test_a_broken_rule_does_not_repeat_or_block_the_others(sessions, sent,
             await worker.run_cycle()
         assert sorted(sent) == [("first", "firing"), ("last", "firing")]
         assert f"Rule {rules['broken'].id} evaluation failed" in caplog.text
-        assert await firing_states(sessions, rules["broken"]) == []
+        assert await firing_states(sessions, rules["broken"]) == ["pending"]
 
         # The same when the budget reopens and one rule cannot send its resolved notification
         sent.clear()
@@ -86,7 +86,7 @@ async def test_a_broken_rule_does_not_repeat_or_block_the_others(sessions, sent,
             await worker.run_cycle()
         assert sorted(sent) == [("first", "resolved"), ("last", "resolved")]
         assert f"Rule {rules['broken'].id} evaluation failed" in caplog.text
-        assert await firing_states(sessions, rules["broken"]) == ["firing"]
+        assert await firing_states(sessions, rules["broken"]) == ["resolving"]
 
 
 async def test_a_rule_with_two_active_firings_still_works(sessions, sent):
@@ -113,3 +113,99 @@ async def test_a_rule_with_two_active_firings_still_works(sessions, sent):
         await db.commit()
         await worker.run_cycle()
         assert sorted(sent) == [("double", "firing"), ("first", "firing"), ("last", "firing")]
+
+
+async def cycle(db, sent, *changes: tuple) -> list[tuple[str, str]]:
+    """Apply (object, field, value) changes, run the worker twice and return what it sent."""
+    for obj, field, value in changes:
+        setattr(obj, field, value)
+    await db.commit()
+    sent.clear()
+    for _ in range(2):
+        await worker.run_cycle()
+    return sorted(sent)
+
+
+async def test_only_the_rule_that_failed_is_retried(sessions, sent):
+    async with sessions() as db:
+        budget, rules = await add_tripped_budget(db, "healthy", "broken")
+        broken, working = rules["broken"], rules["healthy"].channel_ids
+
+        assert await cycle(db, sent) == [("healthy", "firing")]
+        assert await cycle(db, sent, (broken, "channel_ids", working)) == [("broken", "firing")]
+
+        # The same for "resolved". The old alert is closed at once, so it does not block the next one
+        assert await cycle(db, sent, (broken, "channel_ids", [UNREADABLE]),
+                           (budget, "limit_usd", 100.0)) == [("healthy", "resolved")]
+        assert await cycle(db, sent, (budget, "limit_usd", 0.0)) == [("healthy", "firing")]
+        assert await cycle(db, sent, (broken, "channel_ids", working)) == [("broken", "firing"), ("broken", "resolved")]
+        assert await cycle(db, sent) == []
+
+
+async def test_an_alert_that_never_went_out_is_dropped_when_the_budget_closes(sessions, sent):
+    async with sessions() as db:
+        budget, rules = await add_tripped_budget(db, "healthy", "broken")
+        await cycle(db, sent)
+        assert await cycle(db, sent, (budget, "limit_usd", 100.0)) == [("healthy", "resolved")]
+        assert await cycle(db, sent, (rules["broken"], "channel_ids", rules["healthy"].channel_ids)) == []
+        assert await firing_states(sessions, rules["broken"]) == []
+
+
+async def test_a_rule_made_or_unmuted_over_the_limit_stays_quiet(sessions, sent):
+    later, past = datetime.utcnow() + timedelta(hours=1), datetime(2026, 1, 1)
+    async with sessions() as db:
+        budget, rules = await add_tripped_budget(db, "healthy", "muted", "broken")
+        muted, broken, working = rules["muted"], rules["broken"], rules["healthy"].channel_ids
+        assert await cycle(db, sent, (muted, "muted_until", later)) == [("healthy", "firing")]
+
+        db.add(AlertRule(org_id=budget.org_id, name="new", type="budget_exceeded", config={"budget_id": "*"},
+                         channel_ids=working))
+        assert await cycle(db, sent, (muted, "muted_until", past)) == []
+
+        # A rule that failed and was then muted counts as unmuted too
+        assert await cycle(db, sent, (broken, "muted_until", later), (broken, "channel_ids", working)) == []
+        assert await cycle(db, sent, (broken, "muted_until", past)) == []
+
+
+async def test_a_retry_does_not_repeat_a_notification_that_went_out(sessions, sent):
+    async with sessions() as db:
+        budget, rules = await add_tripped_budget(db, "rule")
+        rule, working = rules["rule"], rules["rule"].channel_ids
+
+        # The second channel fails: the first must not hear about the alert twice
+        assert await cycle(db, sent, (rule, "channel_ids", [*working, UNREADABLE])) == []
+        assert await cycle(db, sent, (rule, "channel_ids", working)) == [("rule", "firing")]
+
+        # The database fails right after the message went out: its count no longer fits the column
+        firing = (await db.scalars(select(AlertFiring).where(AlertFiring.rule_id == rule.id))).one()
+        assert await cycle(db, sent, (firing, "notifications_sent", 2**31 - 1),
+                           (budget, "limit_usd", 100.0)) == [("rule", "resolved")]
+        assert await firing_states(sessions, rule) == ["resolved"]
+
+
+async def test_nothing_is_sent_until_the_trip_is_recorded(sessions, sent, monkeypatch):
+    async with sessions() as db:
+        await add_tripped_budget(db, "first", "last")
+        calls, notifies = [], budgets._notifies
+
+        def fail_once(rule, budget_id):
+            calls.append(rule.name)
+            if len(calls) == 2:
+                raise RuntimeError("short database error")
+            return notifies(rule, budget_id)
+
+        monkeypatch.setattr(budgets, "_notifies", fail_once)
+        await worker.run_cycle()
+        assert sent == []
+        assert await cycle(db, sent) == [("first", "firing"), ("last", "firing")]
+
+
+async def test_a_rule_for_any_budget_still_alerts_once_after_a_retry(sessions, sent):
+    async with sessions() as db:
+        budget, rules = await add_tripped_budget(db, "healthy", "broken")
+        db.add(Budget(org_id=budget.org_id, name="second", period="daily", limit_usd=0.0))
+        assert await cycle(db, sent) == [("healthy", "firing")]
+
+        # The first budget closes, but the second is still over its limit
+        assert await cycle(db, sent, (budget, "limit_usd", 100.0)) == []
+        assert await cycle(db, sent, (rules["broken"], "channel_ids", rules["healthy"].channel_ids)) == [("broken", "firing")]

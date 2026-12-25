@@ -239,7 +239,7 @@ async def delete_rule(
 
 @router.get("/firing")
 async def list_firings(
-    state: str | None = Query(None, pattern="^(firing|resolved|acked)$"),
+    state: str | None = Query(None, pattern="^(pending|firing|resolving|resolved|acked)$"),
     rule_id: str | None = Query(None),
     from_: datetime | None = Query(None, alias="from"),
     to: datetime | None = Query(None),

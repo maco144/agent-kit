@@ -291,7 +291,7 @@ class AlertFiring(Base):
     rule_id: Mapped[str] = mapped_column(String(36), ForeignKey("alert_rules.id"), nullable=False)
     org_id: Mapped[str] = mapped_column(String(36), nullable=False)
     state: Mapped[str] = mapped_column(String(16), nullable=False, default="firing")
-    # firing | resolved | acked
+    # firing | resolved | acked; a budget alert whose message is not sent yet: pending | resolving
     fired_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=_now)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     acked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
