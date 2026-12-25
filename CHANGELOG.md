@@ -35,6 +35,7 @@ Migrations 011 and 012 only add columns and do not rewrite a table. For a run un
 - **Server: a run that finishes during a budget check is no longer missed.** On Postgres, its spend could be in neither the finished nor the unfinished total for that check, so a tripped budget could briefly reopen and send its alert twice. Both totals are now read in one query.
 - **Server: two requests at the same moment no longer repeat a budget alert.** A request that had read the budget just before another one tripped it could send the alert again if it had been acknowledged in between. Now only the request that changes the budget's state sends the alert.
 - **Server: a circuit breaker that closes in one project no longer resolves the alert of a rule limited to another project.** The `project` of a `circuit_breaker_open` rule was checked when a breaker opened but not when it closed, so a breaker closing in staging resolved the alert of a rule limited to prod.
+- **Server: `GET /v1/metrics/agents` shows each project's own circuit breaker state.** An agent with the same name in two projects got the latest state of either, so a breaker open in staging showed as open in prod, and one closing in staging hid an open one in prod.
 
 ## [0.5.2] — 2026-12-25
 
