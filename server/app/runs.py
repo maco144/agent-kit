@@ -22,11 +22,14 @@ async def find_run(org_id: str, run_id: str, db: AsyncSession) -> AuditRun | Non
     return result.scalar_one_or_none()
 
 
-async def find_active_run(org_id: str, run_id: str, db: AsyncSession) -> ActiveRunCache | None:
-    result = await db.execute(
-        select(ActiveRunCache).where(ActiveRunCache.org_id == org_id, ActiveRunCache.run_id == run_id)
-    )
-    return result.scalar_one_or_none()
+async def find_active_run(
+    org_id: str, run_id: str, db: AsyncSession, lock: bool = False
+) -> ActiveRunCache | None:
+    """With lock, the latest committed row, which no parallel request can change until this one commits."""
+    query = select(ActiveRunCache).where(ActiveRunCache.org_id == org_id, ActiveRunCache.run_id == run_id)
+    if lock:
+        query = query.with_for_update().execution_options(populate_existing=True)
+    return (await db.execute(query)).scalar_one_or_none()
 
 
 def active_since(cutoff: datetime) -> ColumnElement[bool]:

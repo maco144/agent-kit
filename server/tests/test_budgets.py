@@ -287,12 +287,14 @@ class OvernightRun:
         query = select(ActiveRunCache).where(ActiveRunCache.run_id == self.run_id)
         return (await self.db.execute(query.execution_options(populate_existing=True))).scalar_one()
 
-    async def start_yesterday(self, cost):
+    async def start_yesterday(self, cost, **row_values):
         self.daily = await make_budget(self.db, self.org_id, agent_name=self.agent, limit_usd=1.0)
         await self.send(make_run_start(self.run_id, agent=self.agent))
         await self.turn(cost)
         row = await self.row()
         row.started_at = row.last_event_at = self.last_turn
+        for name, value in row_values.items():
+            setattr(row, name, value)
         await self.db.commit()
 
     async def spent(self):
@@ -306,8 +308,9 @@ def overnight(client, db, org_and_key):
     return OvernightRun(client, db, org_and_key[0].id)
 
 
-async def test_a_run_that_goes_on_after_a_reset_counts_only_its_new_spend(overnight):
-    await overnight.start_yesterday(5.0)
+@pytest.mark.parametrize("row_values", [{}, {"last_event_at": None}])  # None: a row release 0.5.2 wrote
+async def test_a_run_that_goes_on_after_a_reset_counts_only_its_new_spend(overnight, row_values):
+    await overnight.start_yesterday(5.0, **row_values)
     assert await overnight.spent() == (0.0, False, 5.0)
     await overnight.turn(0.01)
     # A crashed run never reports its end: the budget stays like this until the next reset
@@ -329,6 +332,9 @@ async def test_a_run_that_ends_after_a_reset_counts_once_on_the_days_it_spent(ov
     snaps = (await overnight.db.execute(select(AgentMetricSnapshot).where(
         AgentMetricSnapshot.org_id == overnight.org_id).order_by(AgentMetricSnapshot.bucket))).scalars().all()
     assert [(s.runs_total, s.cost_usd) for s in snaps] == [(0, 0.0), (1, pytest.approx(5.0 + sum(new_turns)))]
+    since = {"from": overnight.last_turn.isoformat()}
+    (series,) = (await overnight.client.get("/v1/metrics/runs", params=since)).json()["series"]
+    assert [point["runs_total"] for point in series["data"]] == [1]
 
 
 async def test_a_correction_does_not_push_the_new_periods_spend_below_zero(overnight):

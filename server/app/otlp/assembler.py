@@ -22,7 +22,7 @@ from app.models import ActiveRunCache, AuditEvent, AuditRun
 from app.otlp.decode import RawSpan
 from app.otlp.normalize import GenAISpan, normalize
 from app.otlp.pricing import estimate_cost
-from app.routers.ingest import _process_event, record_activity
+from app.routers.ingest import _process_event, book_earlier_days, record_activity, rename_run
 from app.runs import find_active_run, find_run
 
 IDLE_TIMEOUT = timedelta(minutes=5)
@@ -48,8 +48,8 @@ async def assemble(
     """
     Finalize idle runs, then apply ``spans`` trace by trace in end-time order.
 
-    Commits after each run, so a request never holds two metric rows: requests finishing
-    the same agents in another order would deadlock.
+    Commits after each run, and after moving a run's spend to an earlier day or another agent:
+    requests locking the same metric rows in another order would deadlock.
     """
     result = AssembleResult()
     current = now or datetime.utcnow()
@@ -85,6 +85,9 @@ async def _apply_trace(
     if run is None and not genai:
         return
     cache = await find_active_run(org_id, run_id, db) if run is not None else None
+
+    if cache is not None and await book_earlier_days(cache, now, db):
+        await db.commit()
 
     late_events = False
     for span, g in normalized:
@@ -221,10 +224,11 @@ async def _apply_span(
     elif span.kind == "agent":
         # Outer spans end after the spans they contain, so the latest agent span
         # seen is the outermost one so far: it names the run and decides failure.
+        cache.failure_message = f"agent {span.name or 'span'} failed" if span.failed else None
         if span.name:
             run.agent_name = span.name
-            cache.agent_name = span.name
-        cache.failure_message = f"agent {span.name or 'span'} failed" if span.failed else None
+            if await rename_run(cache, span.name, db):
+                await db.commit()
     return True
 
 

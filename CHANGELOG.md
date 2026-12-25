@@ -7,7 +7,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 
 **Upgrading:** on Postgres, stop the API and worker before migration 009; an API that keeps running can lose events (see [Upgrading](docs/self-hosting.md#upgrading)). The migration rewrites `active_run_cache` and `agent_metric_snapshots` and blocks both until it is done: about 5 seconds per million rows in `agent_metric_snapshots` in our test, longer on slow disks. It needs free disk space for a second copy of the tables. Existing rows keep their values.
 
-Migration 011 adds two columns and does not rewrite a table. For a run under way during the upgrade, all it spent so far counts in fleet budgets on the day of its last turn before the upgrade.
+Migration 011 adds two columns and does not rewrite a table. For a run under way during the upgrade, all it spent so far counts in fleet budgets on the day of its last turn before the upgrade, or, for SDK runs from 0.5.2 or older, the day it started.
 
 ### Changed
 - **Server: a run that continues after a budget reset counts only its new spend.** A run that spent 5 dollars on Monday and 1 cent on Tuesday counted 5.01 on Tuesday, so if it then crashed, it could hold Tuesday's budget closed all day. It now counts 5.00 on Monday and 0.01 on Tuesday, also after it ends. Weekly and monthly budgets do the same at their resets. Metrics and `cost_anomaly` alerts still count the whole cost when the run ends.

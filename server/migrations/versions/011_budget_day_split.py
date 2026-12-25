@@ -6,7 +6,8 @@ Two new columns, both 0 for existing rows, so every stored number keeps its mean
   counting the whole cost when the run ends.
 
 A run under way during the upgrade has nothing booked: all it spent so far counts on the day of its last turn
-before the upgrade. From its next turn on a later day, only the new spend counts there.
+before the upgrade, or the day it started if the server was 0.5.2 or older, which did not record that time for
+SDK runs. From its next turn on a later day, only the new spend counts there.
 Adding a column with a constant default does not rewrite the table on PostgreSQL 11 or later.
 
 Revision 010 is reserved for another change. Whichever is merged second continues from the other.

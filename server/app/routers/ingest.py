@@ -6,7 +6,7 @@ import gzip
 import json
 import logging
 import math
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -319,26 +319,46 @@ async def _handle_turn_complete(raw: dict, org_id: str, occurred_at: datetime, d
 
 async def record_activity(cache: ActiveRunCache, now: datetime, db: AsyncSession) -> bool:
     """Set the run's last activity: fleet budgets count it in this period. True if it wrote to a metric row."""
-    booked = await _book_earlier_days(cache, now, db)
+    booked = await book_earlier_days(cache, now, db)
     cache.last_event_at = now
     return booked
 
 
-async def _book_earlier_days(cache: ActiveRunCache, now: datetime, db: AsyncSession) -> bool:
+async def book_earlier_days(cache: ActiveRunCache, now: datetime, db: AsyncSession) -> bool:
     """On a run's first activity of a new day, record its spend so far in the minute of its last turn, for budgets
     only. Every budget period starts at the start of a day. True if it wrote to a metric row."""
     today = period_start("daily", now)
-    if cache.last_event_at is None or cache.last_event_at >= today:
+    if (cache.last_event_at or cache.started_at) >= today:
         return False
-    await db.refresh(cache, with_for_update=True)  # a parallel request may have just done it
-    if cache.last_event_at >= today:
+    # Reload it: a parallel request may have just done this
+    await find_active_run(cache.org_id, cache.run_id, db, lock=True)
+    last_active = cache.last_event_at or cache.started_at  # release 0.5.2 did not record SDK turns' time
+    if last_active >= today:
         return False
     spent = cache.unbooked_cost_usd
     cache.booked_cost_usd = cache.cost_so_far_usd
     if spent:
-        await _add_to_snapshot(cache.org_id, cache.project, cache.agent_name, cache.model, cache.last_event_at,
+        await _add_to_snapshot(cache.org_id, cache.project, cache.agent_name, cache.model, last_active,
                                {"budget_shift_usd": spent}, db)
     return spent > 0
+
+
+async def rename_run(cache: ActiveRunCache, agent_name: str, db: AsyncSession) -> bool:
+    """Give an unfinished run another agent name, and move its booked spend to that name's budgets. That spend
+    counts on the day before the last activity, also when the run began earlier. True if it wrote to metric rows."""
+    if agent_name == cache.agent_name:
+        return False
+    await find_active_run(cache.org_id, cache.run_id, db, lock=True)
+    booked, old_name = cache.booked_cost_usd, cache.agent_name
+    cache.agent_name = agent_name
+    if not booked or cache.last_event_at is None or agent_name == old_name:
+        return False
+    day_before = period_start("daily", cache.last_event_at) - timedelta(minutes=1)
+    # In name order: two requests locking the same two rows in another order would deadlock
+    for name, shift in sorted({old_name: -booked, agent_name: booked}.items()):
+        await _add_to_snapshot(cache.org_id, cache.project, name, cache.model, day_before,
+                               {"budget_shift_usd": shift}, db)
+    return True
 
 
 async def _handle_run_error(
@@ -408,9 +428,9 @@ async def _upsert_metric_snapshot(
 ) -> None:
     """Aggregate run metrics into the minute bucket and clean up ActiveRunCache."""
     # Read accumulated data from ActiveRunCache
-    cache = await find_active_run(org_id, run_id, db)
+    cache = await find_active_run(org_id, run_id, db, lock=True)
     if cache is not None:
-        await _book_earlier_days(cache, occurred_at, db)
+        await book_earlier_days(cache, occurred_at, db)
 
     project = cache.project if cache else "default"
     agent_name = cache.agent_name if cache else ""

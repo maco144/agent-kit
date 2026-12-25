@@ -68,7 +68,8 @@ Scope matching uses the alerting wildcard rule: `"*"` matches anything, otherwis
 A run that goes on after a reset counts there only with what it spent since. Its first activity of a new UTC
 day books its spend so far: `booked_cost_usd` is set to it, and the part not booked before is added to
 `budget_shift_usd` in the minute of the last turn. When the run ends, `cost_usd` gets the whole cost, for
-metrics, and `budget_shift_usd` takes the booked part off again.
+metrics, and `budget_shift_usd` takes the booked part off again. An OTLP run that gets its agent name after midnight takes its booked spend
+along to that name, on the day before its last activity.
 
 `resets_at = period_start(now) + period`. `tripped = enabled and spend >= limit_usd`.
 
