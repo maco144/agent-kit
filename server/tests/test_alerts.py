@@ -576,7 +576,6 @@ async def test_muted_rule_records_and_sends_what_is_left_after_the_mute(
     client, db, org_and_key, rule_type, steps, sent_after_mute, states
 ):
     rule, snap = await _polled_rule(client, db, org_and_key[0], rule_type)
-    row = await db.get(AlertRule, rule["id"])
     before, _, during_and_after = steps.partition(" mute")
 
     async def step(name: str) -> list[dict]:
@@ -586,7 +585,7 @@ async def test_muted_rule_records_and_sends_what_is_left_after_the_mute(
             newest = (await _firings(db, rule["id"]))[-1]
             assert (await client.post(f"/v1/alerts/firing/{newest.id}/ack", json={})).status_code == 200
         else:
-            row.muted_until = datetime.utcnow() + timedelta(hours=1 if name == "mute" else -1)
+            await _mute(db, rule, 1 if name == "mute" else -1)
         await db.commit()
         # Twice: the second check must not repeat anything
         return await _cycle(db, rule) + await _cycle(db, rule)
@@ -600,6 +599,37 @@ async def test_muted_rule_records_and_sends_what_is_left_after_the_mute(
     firings = await _firings(db, rule["id"])
     assert [f.state for f in firings] == states
     assert [(p["event"], p["alert_id"]) for p in sent] == [(event, firings[i].id) for event, i in sent_after_mute]
+
+
+async def _mute(db, rule: dict, hours: int) -> None:
+    (await db.get(AlertRule, rule["id"])).muted_until = datetime.utcnow() + timedelta(hours=hours)
+    await db.commit()
+
+
+async def test_alert_after_a_mute_shows_the_current_numbers(client, db, org_and_key):
+    rule, snap = await _polled_rule(client, db, org_and_key[0], "cost_anomaly")
+    await _mute(db, rule, 1)
+    assert await _cycle(db, rule) == []
+
+    snap.cost_usd = 500.0
+    await _mute(db, rule, -1)
+    [sent] = await _cycle(db, rule)
+    assert sent["context"]["cost_usd_in_window"] == 500.0
+
+
+async def test_failed_alert_after_a_mute_does_not_repeat_the_resolved_message(client, db, org_and_key):
+    rule, snap = await _polled_rule(client, db, org_and_key[0], "cost_anomaly")
+    assert [p["event"] for p in await _cycle(db, rule)] == ["alert.firing"]
+    await _mute(db, rule, 1)
+    for cost in (0.0, 5.0):  # it clears and comes back
+        snap.cost_usd = cost
+        await db.commit()
+        assert await _cycle(db, rule) == []
+
+    await _mute(db, rule, -1)
+    with patch("app.alerting.evaluator._eval_cost_anomaly", side_effect=RuntimeError("database error")):
+        assert [p["event"] for p in await _cycle(db, rule)] == ["alert.resolved"]
+    assert [p["event"] for p in await _cycle(db, rule)] == ["alert.firing"]
 
 
 @pytest.mark.asyncio

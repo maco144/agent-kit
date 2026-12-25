@@ -40,6 +40,10 @@ async def evaluate_all_rules(db: AsyncSession) -> None:
     rules = list(result.scalars().all())
 
     for rule in rules:
+        # First, so it does not follow the rule's next alert; and apart, so a failure there does not repeat it
+        async with rule_savepoint(rule, db):
+            for firing in await _held_resolved(rule.id, db):
+                await _notify(rule, firing, "alert.resolved", db)
         async with rule_savepoint(rule, db):
             if rule.type == "cost_anomaly":
                 await _eval_cost_anomaly(rule, db)
@@ -255,13 +259,11 @@ async def _eval_error_rate(rule: AlertRule, db: AsyncSession) -> None:
 async def _update_firing_state(
     rule: AlertRule, condition_met: bool, context: dict, db: AsyncSession
 ) -> None:
-    for firing in await _held_resolved(rule.id, db):  # first, so it does not follow the rule's next alert
-        await _notify(rule, firing, "alert.resolved", db)
-
     existing = await _get_unresolved_firing(rule, db)
     if condition_met and existing is None:
         await _create_firing(rule, context, db)
     elif condition_met and existing.held_event and existing.state == "firing":  # an acked one needs no alert
+        existing.context = context  # the numbers of now, not of when the problem began
         await _notify(rule, existing, existing.held_event, db)
     elif not condition_met and existing is not None:
         await _resolve_firing(rule, existing, db)
