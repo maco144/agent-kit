@@ -75,6 +75,9 @@ reconciles state:
   `tripped_at = now`, fire `budget_exceeded` alerts.
 - **Close:** not `tripped` and `tripped_at` set → clear it, resolve those alerts. Covers period
   rollover, a raised limit, and disabling.
+- **Claim:** both set `tripped_at` with an `UPDATE` that applies only if it still has the value that was
+  read. Of several requests at the same moment, only the one that changed the row alerts. The claim and its
+  alerts are one transaction, so a failure undoes both and the next evaluation tries again.
 
 Called after every committed `POST /v1/events` and `POST /v1/traces` batch for the org, on
 `GET /v1/budgets` and `GET /v1/budgets/status`, after `PATCH`, and by the background worker every

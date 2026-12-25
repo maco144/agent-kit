@@ -1,20 +1,22 @@
-"""One broken budget alert rule next to healthy ones, on a real Postgres.
+"""Budget alerts with one broken rule, and with two evaluations at the same moment, on a real Postgres.
 
-SQLite keeps the alert records despite the rollback, which hides the bug.
+SQLite keeps the alert records despite a rollback and has no row locks, which hides these bugs.
 """
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app import worker
+from app import budgets, worker
 from app.database import Base
 from app.models import AlertChannel, AlertFiring, AlertRule, Budget
 from tests.conftest import needs_postgres, new_org
+from tests.test_compliance_postgres import done_or_blocked, pause_after
 
 pytestmark = needs_postgres
 
@@ -113,3 +115,52 @@ async def test_a_rule_with_two_active_firings_still_works(sessions, sent):
         await db.commit()
         await worker.run_cycle()
         assert sorted(sent) == [("double", "firing"), ("first", "firing"), ("last", "firing")]
+
+
+async def evaluate(sessions, org_id: str) -> datetime | None:
+    """What one request does; returns the tripped_at it reports."""
+    async with sessions() as db:
+        (status,) = await budgets.evaluate_budgets(org_id, db)
+        await db.commit()
+        return status.budget.tripped_at
+
+
+async def test_a_late_evaluation_does_not_repeat_an_acknowledged_alert(sessions, sent, monkeypatch):
+    async with sessions() as db:
+        budget, rules = await add_tripped_budget(db, "rule")
+
+    async with asyncio.timeout(30), asyncio.TaskGroup() as tasks:
+        with monkeypatch.context() as patch:  # only the late one stops, after it read the budget as not tripped
+            reached, resume = pause_after(patch, budgets, "budget_status")
+            late = tasks.create_task(evaluate(sessions, budget.org_id))
+            await reached.wait()
+        tripped_at = await evaluate(sessions, budget.org_id)
+        async with sessions() as db:
+            await db.execute(update(AlertFiring).where(AlertFiring.rule_id == rules["rule"].id).values(state="acked"))
+            await db.commit()
+        resume.set()
+
+    assert sent == [("rule", "firing")]
+    assert await firing_states(sessions, rules["rule"]) == ["acked"]
+    assert late.result() == tripped_at is not None
+
+
+@pytest.mark.parametrize("first_fails", [False, True])
+async def test_two_evaluations_at_once_send_one_alert_even_if_the_first_fails(sessions, sent, monkeypatch, first_fails):
+    async with sessions() as db:
+        budget, rules = await add_tripped_budget(db, "rule")
+
+    async with asyncio.timeout(30), asyncio.TaskGroup() as tasks:
+        with monkeypatch.context() as patch:
+            reached, resume = pause_after(patch, budgets, "_claim")
+            first = tasks.create_task(evaluate(sessions, budget.org_id))
+            await reached.wait()
+        second = tasks.create_task(evaluate(sessions, budget.org_id))
+        assert await done_or_blocked(second, sessions) == "blocked"
+        if first_fails:
+            first.cancel()
+        resume.set()
+
+    assert first.cancelled() == first_fails
+    assert sent == [("rule", "firing")]
+    assert await firing_states(sessions, rules["rule"]) == ["firing"]

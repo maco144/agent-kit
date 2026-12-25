@@ -13,8 +13,9 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app.models import ActiveRunCache, AgentMetricSnapshot, AlertRule, Budget
 from app.runs import active_since
@@ -100,12 +101,31 @@ async def evaluate_budgets(
         budget = status.budget
         stale_trip = budget.tripped_at is not None and budget.tripped_at < status.period_start
         if status.tripped and (budget.tripped_at is None or stale_trip):
-            budget.tripped_at = current
-            await _fire(status, db)
+            if await _claim(budget, current, db):
+                await _fire(status, db)
         elif not status.tripped and budget.tripped_at is not None:
-            budget.tripped_at = None
-            await resolve_budget_alerts(org_id, budget.id, db, any_tripped=any(s.tripped for s in statuses))
+            if await _claim(budget, None, db):
+                await resolve_budget_alerts(org_id, budget.id, db, any_tripped=any(s.tripped for s in statuses))
     return statuses
+
+
+async def _claim(budget: Budget, tripped_at: datetime | None, db: AsyncSession) -> bool:
+    """Set tripped_at, unless another request changed it since this one read it: then that one alerts.
+
+    Do not commit before the alerts are recorded: a failure must undo the claim too, or the alert is lost.
+    On Postgres, a second request waits here until the first commits or rolls back.
+    """
+    claimed = await db.scalar(
+        update(Budget)
+        .where(Budget.id == budget.id, Budget.tripped_at.is_not_distinct_from(budget.tripped_at))
+        .values(tripped_at=tripped_at)
+        .returning(Budget.id)
+        .execution_options(synchronize_session="fetch")  # updates only a budget that was really claimed
+    )
+    if claimed is None:  # report what the other request set; None if it deleted the budget
+        stored = await db.scalar(select(Budget.tripped_at).where(Budget.id == budget.id))
+        set_committed_value(budget, "tripped_at", stored)
+    return claimed is not None
 
 
 async def resolve_budget_alerts(
