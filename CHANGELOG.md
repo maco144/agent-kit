@@ -7,7 +7,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 
 ### Fixed
 - **Server: SDK runs longer than an hour stay in fleet budgets.** An hour after a run started, its spend dropped out until the run ended, so a tripped budget could reopen. A run now counts until an hour after its last turn.
-- **Server: a run on legal hold is no longer deleted by a purge running at that moment.** A purge read the holds once and then deleted up to 500 runs, so a hold created in between was accepted and its run still deleted. The two now wait for each other: the hold is respected, or, if the run is already gone, the request gets a `404`.
+- **Server: a run on legal hold is no longer deleted by a purge running at that moment.** A purge read the holds once and then deleted up to 500 runs, so a hold created in between was accepted and its run still deleted. On Postgres the two now wait for each other: the hold is respected, or, if the run is already gone, the request gets a `404`. A project hold protects the runs that still exist when it is accepted. SQLite, for local development only, has no such lock.
 
 ## [0.5.2] — 2026-12-25
 

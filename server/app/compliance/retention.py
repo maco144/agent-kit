@@ -57,7 +57,8 @@ async def purge_expired(db: AsyncSession, now: datetime | None = None, batch_siz
     current = now or datetime.utcnow()
     total = 0
     # Plain ids: a rollback expires every loaded object, so an org held across one can't be read
-    for org_id in (await db.execute(select(Organization.id))).scalars().all():
+    with_limit = select(Organization.id).where(Organization.audit_retention_days.is_not(None))
+    for org_id in (await db.execute(with_limit)).scalars().all():
         try:
             org = await lock_org(org_id, db)  # before the limit and the holds are read
             if org is None:  # deleted since the ids were read

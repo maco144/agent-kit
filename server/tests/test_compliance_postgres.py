@@ -69,6 +69,7 @@ async def done_or_blocked(task: asyncio.Task, sessions) -> str:
         while not task.done():
             if await db.scalar(text("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'")):
                 return "blocked"
+            await db.rollback()  # pg_stat_activity does not change within a transaction
             await asyncio.sleep(0.01)
     return "done"
 
