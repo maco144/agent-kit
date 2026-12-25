@@ -855,6 +855,15 @@ async def test_openai_cached_prompt_tokens_bill_at_the_cached_rate():
 
 
 @requires_openai
+async def test_more_cached_than_prompt_tokens_never_gives_a_negative_count():
+    response = openai_response("hi")
+    response.usage = cached_usage(100, 900)
+    agent, _ = openai_agent([response], tools=[])
+    (turn,) = (await agent.run("hello")).turns
+    assert (turn.cost.input_tokens, turn.cost.cache_read_tokens) == (0, 100)
+
+
+@requires_openai
 async def test_openai_stream_cached_prompt_tokens_bill_at_the_cached_rate():
     stream = FakeOpenAIStream([openai_chunk("hi", finish_reason="stop"), openai_chunk(usage=cached_usage(1_000_000, 1_000_000))])
     agent, _ = openai_agent([stream], tools=[])

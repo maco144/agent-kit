@@ -6,7 +6,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 ## [Unreleased]
 
 ### Fixed
+- **Server: a finished run is counted even if its payload or time is unreadable.** `run_complete` and `run_error` were skipped when `payload` was not an object or `occurred_at` could not be parsed. Such a payload now counts as empty, and the arrival time is used instead.
+- **Server: an infinite or negative cost no longer breaks an organization's totals.** A `turn_complete` with `cost_usd` `Infinity` or `1e999` was accepted; on SQLite the cost total then showed as `null` and a matching budget stayed tripped. A negative cost or token count lowered the totals, so a budget could reopen. An event with such a cost, `NaN` or a negative token count is now skipped. In `POST /v1/traces`, a token count too large to store counts as 0, like other unreadable counts, instead of failing the export; a JSON span with an infinite integer is rejected on its own.
+- **OpenAI provider: input tokens are never negative.** An OpenAI-compatible endpoint that reports more cached than prompt tokens gave a negative count, which the server now refuses. Cached tokens are now capped at the prompt tokens.
 - **Server: SDK runs longer than an hour stay in fleet budgets.** An hour after a run started, its spend dropped out until the run ended, so a tripped budget could reopen. A run now counts until an hour after its last turn.
+- **Server: a failed purge or budget check no longer repeats alerts.** On Postgres, the worker then also lost the record of alerts it had just sent, so the same alert could go out every minute.
 - **Server: a run on legal hold is no longer deleted by a purge running at that moment.** A purge read the holds once and then deleted up to 500 runs, so a hold created in between was accepted and its run still deleted. On Postgres the two now wait for each other: the hold is respected, or, if the run is already gone, the request gets a `404`. A project hold protects the runs that still exist when it is accepted. SQLite, for local development only, has no such lock.
 
 ## [0.5.2] — 2026-12-25

@@ -155,7 +155,7 @@ def _decode_json(body: bytes) -> DecodedBatch:
             for span in _list(_dict(scope_spans).get("spans")):
                 try:
                     batch.spans.append(_json_span(span, resource))
-                except (KeyError, TypeError, ValueError, AttributeError) as exc:
+                except (KeyError, TypeError, ValueError, OverflowError, AttributeError) as exc:
                     batch.reject(f"malformed span: {exc}")
     return batch
 
