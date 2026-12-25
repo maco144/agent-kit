@@ -9,8 +9,8 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from app.models import MAX_CALL_TOKENS, ActiveRunCache, AuditEvent, AuditRun, CloudEventLog
-from app.otlp.assembler import IDLE_TIMEOUT, run_id_for_trace
-from app.otlp.decode import JSON, PROTOBUF
+from app.otlp.assembler import IDLE_TIMEOUT, assemble, run_id_for_trace
+from app.otlp.decode import JSON, PROTOBUF, decode_request
 from tests.otlp_helpers import SpanSpec, json_body, new_trace_id, protobuf_body, recent_ns
 
 RESOURCE = {"service.name": "support-svc", "agentkit.project": "otlp"}
@@ -191,6 +191,21 @@ async def test_idle_runs_are_finalized_on_a_later_request(client, db):
     await db.refresh(run)
     assert run.completed_at is not None and run.integrity == "verified"
     assert (await audit_types(db, trace_id))[-1] == "agent_complete"
+
+
+async def test_a_tool_span_after_midnight_keeps_earlier_spend_on_its_day(client, db):
+    trace_id = new_trace_id()
+    _, _, chat1, tool, _ = agent_trace(trace_id)
+    await post(client, [chat1])
+    cache = (await db.execute(select(ActiveRunCache).where(ActiveRunCache.run_id == run_id_for_trace(trace_id)))).scalar_one()
+    midnight = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    cache.last_event_at = midnight - timedelta(minutes=1)
+
+    batch = decode_request(protobuf_body([tool], RESOURCE), PROTOBUF)
+    await assemble(batch.spans, cache.org_id, db, midnight + timedelta(minutes=1))
+
+    assert cache.cost_so_far_usd > 0
+    assert (cache.booked_cost_usd, cache.unbooked_cost_usd) == (cache.cost_so_far_usd, 0.0)
 
 
 async def test_late_span_extends_the_chain_but_not_metrics(client, db):

@@ -22,7 +22,7 @@ from app.models import ActiveRunCache, AuditEvent, AuditRun
 from app.otlp.decode import RawSpan
 from app.otlp.normalize import GenAISpan, normalize
 from app.otlp.pricing import estimate_cost
-from app.routers.ingest import _process_event
+from app.routers.ingest import _process_event, record_activity
 from app.runs import find_active_run, find_run
 
 IDLE_TIMEOUT = timedelta(minutes=5)
@@ -194,7 +194,7 @@ async def _apply_span(
     if cache is None:  # run already finished: a late span extends the chain only
         return True
 
-    cache.last_event_at = now
+    await record_activity(cache, now, db)
     if span.kind == "llm":
         if not cache.model and span.model:
             cache.model = span.model
