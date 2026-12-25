@@ -261,12 +261,16 @@ async def test_requires_auth():
     assert resp.status_code == 401
 
 
-async def test_partial_success_reports_rejected_spans(client):
+@pytest.mark.parametrize("bad", [
+    {"traceId": "zz", "spanId": "yy"},
+    {"traceId": "a" * 32, "spanId": "b" * 16, "attributes": [{"key": "n", "value": {"intValue": float("inf")}}]},
+], ids=["bad-id", "infinite-integer"])
+async def test_partial_success_reports_rejected_spans(client, bad):
     import json
 
     good = agent_trace(new_trace_id())
     document = json.loads(json_body(good, RESOURCE))
-    document["resourceSpans"][0]["scopeSpans"][0]["spans"].append({"traceId": "zz", "spanId": "yy"})
+    document["resourceSpans"][0]["scopeSpans"][0]["spans"].append(bad)
 
     resp = await client.post("/v1/traces", content=json.dumps(document).encode(), headers={"Content-Type": JSON})
 
