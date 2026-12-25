@@ -218,7 +218,7 @@ A background worker process runs the evaluation loop.
 1. Skip if `enabled = false` or `muted_until > now()`.
 2. Query the metrics / event store for the relevant window.
 3. Evaluate condition against threshold.
-4. Check if there is an existing `AlertFiring` in `firing` state for this rule.
+4. Check if the rule's newest `AlertFiring` is unresolved: in `firing` state, or `acked` without `resolved_at`.
    - **Condition met + no existing firing:** Create new `AlertFiring`, dispatch notifications.
    - **Condition met + existing firing:** No-op (deduplicated).
    - **Condition not met + existing firing:** Update `AlertFiring.state = resolved`, `resolved_at = now()`, dispatch resolution notifications.

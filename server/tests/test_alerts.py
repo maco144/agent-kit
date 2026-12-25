@@ -13,6 +13,7 @@ from sqlalchemy import select
 
 from app.alerting.evaluator import (
     evaluate_all_rules,
+    fire_audit_integrity_failure,
 )
 from app.models import AlertChannel, AlertFiring, AlertRule, AgentMetricSnapshot
 
@@ -483,6 +484,105 @@ async def test_ack_firing(client, db, org_and_key):
     data = resp.json()
     assert data["state"] == "acked"
     assert "ack_comment" in data["context"]
+
+
+async def _firings(db, rule_id: str) -> list[AlertFiring]:
+    """All firings of a rule, oldest first, as stored."""
+    result = await db.execute(
+        select(AlertFiring).where(AlertFiring.rule_id == rule_id).order_by(AlertFiring.fired_at)
+        .execution_options(populate_existing=True)
+    )
+    return list(result.scalars().all())
+
+
+async def _polled_rule(client, db, org, rule_type: str) -> tuple[dict, AgentMetricSnapshot]:
+    """A polled rule and a snapshot that meets its condition. Zero the snapshot's numbers to clear it."""
+    ch = await _make_channel(client, "email")
+    agent = f"ack-{uuid.uuid4().hex[:6]}"
+    rule = await _make_rule(client, rule_type, [ch["channel"]["id"]],
+                            config={"agent_name": agent, "threshold_usd": 1.0, "threshold_pct": 10.0, "min_runs": 3})
+    snap = AgentMetricSnapshot(
+        org_id=org.id, project="test", agent_name=agent, model="claude-sonnet-4-6",
+        bucket=datetime.utcnow().replace(second=0, microsecond=0),
+        runs_total=10, runs_success=2, runs_error=8, cost_usd=5.0,
+    )
+    db.add(snap)
+    await db.commit()
+    return rule, snap
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rule_type", ["cost_anomaly", "error_rate"])
+async def test_acked_alert_does_not_repeat_until_it_resolves(client, db, org_and_key, rule_type):
+    rule, snap = await _polled_rule(client, db, org_and_key[0], rule_type)
+
+    async def cycle() -> list[str]:
+        """Run the evaluator and return the notifications it sent."""
+        with patch("app.alerting.dispatch.send_to_channel", new_callable=AsyncMock) as send:
+            await evaluate_all_rules(db)
+            await db.commit()
+        return [call.args[1] for call in send.await_args_list]
+
+    assert await cycle() == ["alert.firing"]
+    [firing] = await _firings(db, rule["id"])
+    resp = await client.post(f"/v1/alerts/firing/{firing.id}/ack", json={"comment": "On it"})
+    assert resp.status_code == 200
+
+    # The condition still holds: no repeat
+    assert await cycle() == []
+    assert [f.state for f in await _firings(db, rule["id"])] == ["acked"]
+
+    # It clears: the acked firing resolves, once
+    snap.cost_usd, snap.runs_error = 0.0, 0
+    await db.commit()
+    assert await cycle() == ["alert.resolved"]
+    assert await cycle() == []
+    [firing] = await _firings(db, rule["id"])
+    assert firing.state == "resolved"
+    assert firing.resolved_at is not None and firing.acked_at is not None
+
+    # It is met again: a new alert
+    snap.cost_usd, snap.runs_error = 5.0, 8
+    await db.commit()
+    assert await cycle() == ["alert.firing"]
+    assert [f.state for f in await _firings(db, rule["id"])] == ["resolved", "firing"]
+
+
+@pytest.mark.asyncio
+async def test_old_acked_firings_do_not_block_a_new_alert(client, db, org_and_key):
+    """Earlier versions left acked firings unresolved next to the repeats they sent."""
+    org, _ = org_and_key
+    rule, _ = await _polled_rule(client, db, org, "cost_anomaly")
+    now = datetime.utcnow()
+    for hours, state in ((3, "acked"), (2, "acked"), (1, "resolved")):
+        at = now - timedelta(hours=hours)
+        db.add(AlertFiring(rule_id=rule["id"], org_id=org.id, state=state, fired_at=at,
+                           resolved_at=at if state == "resolved" else None, context={}))
+    await db.commit()
+
+    await evaluate_all_rules(db)
+    await db.commit()
+
+    assert [f.state for f in await _firings(db, rule["id"])] == ["acked", "acked", "resolved", "firing"]
+
+
+@pytest.mark.asyncio
+async def test_new_integrity_failure_alerts_after_ack(client, db, org_and_key):
+    """An ack covers one audit failure, not the next one."""
+    org, _ = org_and_key
+    ch = await _make_channel(client, "email")
+    rule = await _make_rule(client, "audit_integrity_failure", [ch["channel"]["id"]])
+
+    await fire_audit_integrity_failure(org.id, "a", "p", "run-1", db)
+    await db.commit()
+    [first] = await _firings(db, rule["id"])
+    assert (await client.post(f"/v1/alerts/firing/{first.id}/ack", json={})).status_code == 200
+
+    await fire_audit_integrity_failure(org.id, "a", "p", "run-2", db)
+    await db.commit()
+
+    firings = await _firings(db, rule["id"])
+    assert [(f.state, f.context["run_id"]) for f in firings] == [("acked", "run-1"), ("firing", "run-2")]
 
 
 @pytest.mark.asyncio

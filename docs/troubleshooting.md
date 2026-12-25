@@ -270,7 +270,7 @@ result = await dag.run("The future of AI agents")
 
 **Resolution:**
 
-- **Acknowledge the alert** to suppress notifications while you wait for the window to clear:
+- **Acknowledge the alert** to suppress notifications while you wait for the window to clear. You get one more when it resolves, and the alert can then fire again:
   ```bash
   curl -X POST $AGENTKIT_BASE_URL/v1/alerts/firing/{id}/ack \
     -H "Authorization: Bearer $AGENTKIT_API_KEY" \
