@@ -16,8 +16,11 @@ from sqlalchemy import (
     Integer,
     String,
     UniqueConstraint,
+    case,
 )
+from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.types import JSON
 
 from app.database import Base
@@ -183,8 +186,21 @@ class ActiveRunCache(Base):
     input_tokens: Mapped[int] = mapped_column(BIG_TOTAL, nullable=False, default=0)
     output_tokens: Mapped[int] = mapped_column(BIG_TOTAL, nullable=False, default=0)
     cost_so_far_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    # The part of cost_so_far_usd spent before the day of the last turn: budgets count it on those days
+    booked_cost_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     last_event_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     failure_message: Mapped[str | None] = mapped_column(String(500), nullable=True)
+
+    @hybrid_property
+    def unbooked_cost_usd(self) -> float:
+        """What the run spent on the day of its last turn; a correction of earlier spend cannot make it negative."""
+        return max(0.0, self.cost_so_far_usd - self.booked_cost_usd)
+
+    @unbooked_cost_usd.inplace.expression
+    @classmethod
+    def _unbooked_cost_usd(cls) -> ColumnElement[float]:
+        cost = cls.cost_so_far_usd - cls.booked_cost_usd
+        return case((cost > 0, cost), else_=0.0)
 
 
 class AgentMetricSnapshot(Base):
@@ -206,6 +222,9 @@ class AgentMetricSnapshot(Base):
     input_tokens: Mapped[int] = mapped_column(BIG_TOTAL, nullable=False, default=0)
     output_tokens: Mapped[int] = mapped_column(BIG_TOTAL, nullable=False, default=0)
     cost_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    # Budgets count cost_usd plus this: a run's whole cost is in the bucket it ended in, and this moves the
+    # part spent on earlier days to those days
+    budget_shift_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     total_turns: Mapped[int] = mapped_column(BIG_TOTAL, nullable=False, default=0)
     total_duration_ms: Mapped[int] = mapped_column(BIG_TOTAL, nullable=False, default=0)
 

@@ -58,12 +58,18 @@ Scope matching uses the alerting wildcard rule: `"*"` matches anything, otherwis
 ### Spend
 
 `spend(budget, now)` =
-- Σ `agent_metric_snapshots.cost_usd` for the org with `bucket >= period_start(now)` and matching
+- Σ `agent_metric_snapshots.cost_usd + budget_shift_usd` for the org with `bucket >= period_start(now)` and matching
   project / agent, **plus**
-- Σ `active_run_cache.cost_so_far_usd` for matching unfinished runs last active in this period
+- Σ `active_run_cache.cost_so_far_usd - booked_cost_usd` (never below 0) for matching unfinished runs last active in this period
   (`last_event_at`, else `started_at`, `>= period_start(now)`) — so a runaway run counts before it
   finishes, and a run that goes silent (waiting for an approval, or crashed) counts until the period
   resets. A run's cost moves from the cache to a snapshot on completion, so it is not counted twice.
+
+A run that goes on after a reset counts there only with what it spent since. Its first activity of a new UTC
+day books its spend so far: `booked_cost_usd` is set to it, and the part not booked before is added to
+`budget_shift_usd` in the minute of the last turn. When the run ends, `cost_usd` gets the whole cost, for
+metrics, and `budget_shift_usd` takes the booked part off again. An OTLP run that gets its agent name after midnight takes its booked spend
+along to that name, on the day before its last activity.
 
 `resets_at = period_start(now) + period`. `tripped = enabled and spend >= limit_usd`.
 

@@ -16,10 +16,10 @@ from datetime import datetime, timedelta
 
 import httpx
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
-from app.models import MAX_CALL_TOKENS, AgentMetricSnapshot
+from app.models import MAX_CALL_TOKENS, ActiveRunCache, AgentMetricSnapshot
 from app.otlp.decode import PROTOBUF
 from app.routers.ingest import MAX_INT32
 from tests.conftest import SERVER_DIR, free_port, needs_postgres, new_org
@@ -123,6 +123,38 @@ async def test_trace_exports_finishing_agents_in_opposite_order_are_counted(serv
     bodies = [protobuf_body(_trace(first, now) + _trace(second, now)) for first, second in OPPOSITE_ORDERS]
     headers = {"Content-Type": PROTOBUF}
     assert await _recorded(server_url, postgres_url, "/v1/traces", headers, bodies) == BOTH_COUNTED
+
+
+async def test_spend_before_a_reset_is_booked_once_by_parallel_requests(server_url, postgres_url):
+    """Parallel first turns of the day, for the same runs and in opposite orders, neither repeat nor deadlock."""
+    runs = {agent: [str(uuid.uuid4()) for _ in range(10)] for agent in ("a", "b")}
+    engine = create_async_engine(postgres_url)
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as db:
+            org, key = await new_org(db)
+        async with httpx.AsyncClient(base_url=server_url, headers={**_headers(), "Authorization": f"Bearer {key}"},
+                                     timeout=60) as client:
+            async def turns(cost: float, *order: tuple[str, str]) -> None:
+                events = [make_turn_complete(run_id, agent=agent, cost_usd=cost) for agent, run_id in order]
+                resp = await client.post("/v1/events", content=ndjson_body(events))
+                assert resp.json()["accepted"] == len(events)
+
+            pairs = [[("a", a), ("b", b)] for a, b in zip(*runs.values())]
+            await turns(1.0, *(run for pair in pairs for run in pair))
+            yesterday = datetime.utcnow().replace(hour=12, minute=0) - timedelta(days=1)
+            async with AsyncSession(engine) as db:
+                await db.execute(update(ActiveRunCache).where(ActiveRunCache.org_id == org.id)
+                                 .values(last_event_at=yesterday))
+                await db.commit()
+            await asyncio.gather(*(turns(0.0, *order) for pair in pairs for order in (pair, pair[::-1])))
+
+        async with AsyncSession(engine) as db:
+            snap = AgentMetricSnapshot
+            booked = (await db.execute(select(snap.agent_name, func.sum(snap.budget_shift_usd))
+                                       .where(snap.org_id == org.id).group_by(snap.agent_name))).all()
+        assert dict(map(tuple, booked)) == {"a": 10.0, "b": 10.0}
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.parametrize("path", ["/v1/events", "/v1/traces"])
