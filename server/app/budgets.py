@@ -79,7 +79,9 @@ async def budget_status(budget: Budget, db: AsyncSession, now: datetime) -> Budg
         snapshots = snapshots.where(AgentMetricSnapshot.agent_name == budget.agent_name)
         in_flight = in_flight.where(ActiveRunCache.agent_name == budget.agent_name)
 
-    spent = float((await db.execute(snapshots)).scalar_one()) + float((await db.execute(in_flight)).scalar_one())
+    # One statement sees one moment: between two, a run that finishes would be in neither sum.
+    total = select(snapshots.scalar_subquery() + in_flight.scalar_subquery())
+    spent = float((await db.execute(total)).scalar_one())
     return BudgetStatus(
         budget=budget,
         spent_usd=spent,

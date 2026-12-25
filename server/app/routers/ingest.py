@@ -302,8 +302,10 @@ async def _handle_turn_complete(raw: dict, org_id: str, occurred_at: datetime, d
     cost_usd = float(payload.get("cost_usd") or 0.0)
     input_tokens = int(payload.get("input_tokens") or 0)
     output_tokens = int(payload.get("output_tokens") or 0)
-    # An infinite cost would stay in every total it is added to; a negative number would lower them
-    if (not math.isfinite(cost_usd) or min(cost_usd, input_tokens, output_tokens) < 0
+    # An infinite cost would stay in every total it is added to; a negative number would lower them. Only the
+    # SDK's reconciliation turn may: it corrects the run's cost to the lower total its harness reported.
+    if (not math.isfinite(cost_usd) or (cost_usd < 0 and payload.get("reconciliation") is not True)
+            or min(input_tokens, output_tokens) < 0
             or max(input_tokens, output_tokens) > MAX_CALL_TOKENS):
         raise ValueError(f"impossible cost or token count: {cost_usd}, {input_tokens}, {output_tokens}")
     # A run resumed after run_error sends no new run_start. Its new row starts at 0: the earlier
@@ -313,7 +315,7 @@ async def _handle_turn_complete(raw: dict, org_id: str, occurred_at: datetime, d
     cache.turns_so_far += 1
     cache.input_tokens += input_tokens
     cache.output_tokens += output_tokens
-    cache.cost_so_far_usd += cost_usd
+    cache.cost_so_far_usd = max(0.0, cache.cost_so_far_usd + cost_usd)  # a correction cannot lower other runs' cost
     return booked
 
 
