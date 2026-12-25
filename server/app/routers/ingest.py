@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import json
 import logging
+import math
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -262,13 +263,16 @@ async def _handle_run_complete(
 
 async def _handle_turn_complete(raw: dict, org_id: str, occurred_at: datetime, db: AsyncSession) -> None:
     payload = raw.get("payload", {})
+    cost_usd = float(payload.get("cost_usd") or 0.0)
+    if not math.isfinite(cost_usd):  # one such cost would stay in every total it is added to
+        raise ValueError(f"cost_usd is not a finite number: {cost_usd}")
     # A run resumed after run_error sends no new run_start. Its new row starts at 0: the earlier
     # cost is already in a metric snapshot, and the next snapshot adds only the new turns.
     cache = await _ensure_active_run(raw, org_id, occurred_at, db)
     cache.turns_so_far += 1
     cache.input_tokens += int(payload.get("input_tokens") or 0)
     cache.output_tokens += int(payload.get("output_tokens") or 0)
-    cache.cost_so_far_usd += float(payload.get("cost_usd") or 0.0)
+    cache.cost_so_far_usd += cost_usd
 
 
 async def _handle_run_error(

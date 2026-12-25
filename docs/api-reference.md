@@ -66,7 +66,7 @@ Payload shapes by `event_type`:
 {"accepted": 5, "message": "ok"}
 ```
 
-A line that is not a JSON object, or an event that cannot be stored, is skipped and logged on the server; the rest of the batch is kept and `accepted` counts it. `message` says how many lines were skipped. If no line is a JSON object the answer is `400`.
+A line that is not a JSON object, or an event that cannot be stored (such as a `turn_complete` whose `cost_usd` is not a finite number), is skipped and logged on the server; the rest of the batch is kept and `accepted` counts it. `message` says how many lines were skipped. If no line is a JSON object the answer is `400`.
 
 ---
 

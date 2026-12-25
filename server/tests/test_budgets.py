@@ -273,3 +273,18 @@ async def test_budgets_require_auth():
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as anon:
         assert (await anon.get("/v1/budgets")).status_code == 401
+
+
+@pytest.mark.parametrize("cost", ["Infinity", "-Infinity", "NaN", "1e999", '"inf"'])
+async def test_a_cost_that_is_not_finite_is_skipped(client, cost):
+    await client.post("/v1/budgets", json={"name": "b", "period": "monthly", "limit_usd": 5.0})
+    run_id, agent = str(uuid.uuid4()), "odd-cost-agent"
+    good, bad = (make_turn_complete(run_id, agent=agent, cost_usd=c) for c in (1.5, -12345))
+    events = make_run_start(run_id, agent=agent), bad, good, make_run_complete(run_id, agent=agent)
+    lines = "\n".join(json.dumps(e) for e in events)
+    resp = await client.post("/v1/events", content=lines.replace("-12345", cost).encode())
+    assert (resp.status_code, resp.json()["accepted"]) == (202, 3)
+
+    assert (await client.get("/v1/metrics/summary")).json()["total_cost_usd"] == 1.5
+    (budget,) = (await client.get("/v1/budgets")).json()["budgets"]
+    assert (budget["spent_usd"], budget["tripped"]) == (1.5, False)

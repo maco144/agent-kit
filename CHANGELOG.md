@@ -5,6 +5,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 
 ## [Unreleased]
 
+### Fixed
+- **Server: an infinite cost no longer breaks an organization's totals.** A `turn_complete` with `cost_usd` `Infinity` or `1e999` was accepted; on SQLite the cost total then showed as `null` and a matching budget stayed tripped. An event whose cost is not a finite number is now skipped.
+
 ## [0.5.2] — 2026-12-25
 
 **Upgrading:** upgrade the server before the SDK. A server at 0.5.1 or earlier cannot verify v2 chains and marks them failed. Migration 008 keeps existing rows. The Docker image runs it on start; without Docker see [Upgrading](docs/self-hosting.md#upgrading). Back up first: once two organizations share an id, only the backup leads back to an older server. Existing API keys become ingest keys: create an admin key (`agentkit-server create-key <org-id> --scope admin`) to change the plan, audit retention or legal holds. The upgraded server no longer deletes audit data by tier: if you relied on that, set a limit with `PUT /v1/compliance/retention`. A limit stored while an org was on enterprise now applies whatever its tier. `agent.audit` now holds only the latest run: export it after each run if you keep local logs of a reused `Agent`. Finish runs that a reused `Agent` suspended on 0.5.1 before upgrading; their checkpoint still holds earlier runs' events, so the server marks them failed.
