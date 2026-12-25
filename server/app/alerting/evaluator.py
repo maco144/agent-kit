@@ -297,19 +297,23 @@ async def _resolve_firing(
 
 async def resolve_active_firings(rule: AlertRule, db: AsyncSession) -> None:
     """Resolve every active firing: one left behind would suppress the rule's next alert."""
-    while (firing := await _get_active_firing(rule.id, db)) is not None:
+    for firing in await _active_firings(rule.id, db):
         await _resolve_firing(rule, firing, db)
 
 
-async def _get_active_firing(rule_id: str, db: AsyncSession) -> AlertFiring | None:
-    """The newest active firing. Two requests that fire a rule at the same moment can leave several."""
+async def _active_firings(rule_id: str, db: AsyncSession) -> list[AlertFiring]:
+    """Newest first. Two requests that fire a rule at the same moment can leave several."""
     result = await db.execute(
         select(AlertFiring)
         .where(AlertFiring.rule_id == rule_id, AlertFiring.state == "firing")
         .order_by(AlertFiring.fired_at.desc())
-        .limit(1)
     )
-    return result.scalar_one_or_none()
+    return list(result.scalars().all())
+
+
+async def _get_active_firing(rule_id: str, db: AsyncSession) -> AlertFiring | None:
+    """The newest active firing."""
+    return next(iter(await _active_firings(rule_id, db)), None)
 
 
 async def _matching_cb_rules(

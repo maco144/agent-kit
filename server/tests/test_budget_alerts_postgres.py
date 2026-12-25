@@ -47,14 +47,14 @@ def sent(monkeypatch) -> list[tuple[str, str]]:
 
 
 async def add_tripped_budget(db, *rule_names: str) -> tuple[Budget, dict[str, AlertRule]]:
-    """A budget over its limit that has not alerted yet, with rules that all notify one channel."""
+    """A budget over its limit that has not alerted yet, with rules that notify one channel."""
     org, _ = await new_org(db)
     channel = AlertChannel(org_id=org.id, name="hook", type="webhook")
     budget = Budget(org_id=org.id, name="daily", period="daily", limit_usd=0.0)
     db.add_all([channel, budget])
     await db.flush()
     rules = {name: AlertRule(org_id=org.id, name=name, type="budget_exceeded", config={"budget_id": "*"},
-                             channel_ids=[channel.id]) for name in rule_names}
+                             channel_ids=[UNREADABLE if name == "broken" else channel.id]) for name in rule_names}
     db.add_all(rules.values())
     await db.commit()
     return budget, rules
@@ -68,8 +68,6 @@ async def firing_states(sessions, rule: AlertRule) -> list[str]:
 async def test_a_broken_rule_does_not_repeat_or_block_the_others(sessions, sent, caplog):
     async with sessions() as db:
         budget, rules = await add_tripped_budget(db, "first", "broken", "last")
-        rules["broken"].channel_ids = [UNREADABLE]
-        await db.commit()
 
         for _ in range(2):
             await worker.run_cycle()
