@@ -608,6 +608,23 @@ async def test_config_change_resolves_the_old_alert(client, db, org_and_key, rul
 
 
 @pytest.mark.asyncio
+async def test_config_change_of_a_muted_rule_sends_nothing(client, db, org_and_key):
+    rule, _ = await _polled_rule(client, db, org_and_key[0], "cost_anomaly")
+    await evaluate_all_rules(db)
+    await db.commit()
+    url = f"/v1/alerts/rules/{rule['id']}"
+    muted_until = (datetime.utcnow() + timedelta(hours=1)).isoformat()
+    assert (await client.patch(url, json={"muted_until": muted_until})).status_code == 200
+
+    with patch("app.alerting.dispatch.send_to_channel", new_callable=AsyncMock) as send:
+        resp = await client.patch(url, json={"config": {**rule["config"], "threshold_usd": 2.0}})
+
+    assert resp.status_code == 200
+    send.assert_not_awaited()
+    assert [f.state for f in await _firings(db, rule["id"])] == ["resolved"]
+
+
+@pytest.mark.asyncio
 async def test_config_change_keeps_alerts_of_event_driven_rules(client, db, org_and_key):
     org, _ = org_and_key
     ch = await _make_channel(client, "email")
