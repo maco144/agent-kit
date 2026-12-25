@@ -5,7 +5,7 @@ from __future__ import annotations
 import gzip
 import json
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import select
@@ -331,6 +331,29 @@ async def test_active_runs_removed_after_complete(client, db):
     data = resp.json()
     run_ids = [r["run_id"] for r in data["active_runs"]]
     assert run_id not in run_ids
+
+
+@pytest.mark.asyncio
+async def test_active_runs_are_those_with_a_turn_or_a_start_in_the_last_hour(client, db, org_and_key):
+    org, _ = org_and_key
+    now = datetime.utcnow()
+    minute_ago, two_hours_ago = now - timedelta(minutes=1), now - timedelta(hours=2)
+    db.add_all([
+        ActiveRunCache(run_id=run_id, org_id=org.id, project="test", agent_name="a",
+                       started_at=started_at, last_event_at=last_event_at)
+        for run_id, started_at, last_event_at in [
+            ("long-with-recent-turn", two_hours_ago, minute_ago),
+            ("just-started", minute_ago, None),
+            ("silent-since-start", two_hours_ago, None),
+            ("silent-since-turn", now - timedelta(hours=3), two_hours_ago),
+        ]
+    ])
+    await db.commit()
+
+    live = (await client.get("/v1/metrics/active")).json()
+    assert {r["run_id"] for r in live["active_runs"]} == {"long-with-recent-turn", "just-started"}
+    assert (await client.get("/v1/metrics/summary")).json()["active_runs"] == 2
+    assert (await client.get("/v1/support/context")).json()["metrics"]["active_runs"] == 2
 
 
 @pytest.mark.asyncio

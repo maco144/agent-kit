@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth import get_current_org
 from app.database import get_db
 from app.models import ActiveRunCache, AgentMetricSnapshot, CircuitBreakerEvent, Organization
+from app.runs import is_active
 from app.schemas import (
     ActiveRunDetail,
     ActiveRunsResponse,
@@ -102,12 +103,10 @@ async def get_summary(
     agents = {(r.agent_name, r.project) for r in rows}
     projects = sorted({r.project for r in rows})
 
-    # Active runs (exclude stale > 1 hour)
-    stale_cutoff = datetime.utcnow() - timedelta(hours=1)
     active_q = select(func.count()).select_from(
         select(ActiveRunCache).where(
             ActiveRunCache.org_id == org.id,
-            ActiveRunCache.started_at >= stale_cutoff,
+            is_active(datetime.utcnow()),
         ).subquery()
     )
     active_count_result = await db.execute(active_q)
@@ -419,11 +418,7 @@ async def get_active_runs(
     org: Organization = Depends(get_current_org),
     db: AsyncSession = Depends(get_db),
 ) -> ActiveRunsResponse:
-    stale_cutoff = datetime.utcnow() - timedelta(hours=1)
-    q = select(ActiveRunCache).where(
-        ActiveRunCache.org_id == org.id,
-        ActiveRunCache.started_at >= stale_cutoff,
-    )
+    q = select(ActiveRunCache).where(ActiveRunCache.org_id == org.id, is_active(datetime.utcnow()))
     if project:
         q = q.where(ActiveRunCache.project == project)
     if agent_name:
