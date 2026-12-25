@@ -1,15 +1,12 @@
 """Concurrent ingest against a real Postgres and four server processes, as deployed.
 
-SQLite serializes writers, so only Postgres shows lost updates between requests. The tests start
-a throwaway cluster from the installed Postgres binaries (preinstalled on GitHub's Ubuntu runners).
+SQLite serializes writers, so only Postgres shows lost updates between requests.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
-import shutil
-import socket
 import subprocess
 import sys
 import time
@@ -23,47 +20,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.models import AgentMetricSnapshot
 from app.otlp.decode import PROTOBUF
-from tests.conftest import new_org
+from tests.conftest import free_port, new_org
 from tests.otlp_helpers import SpanSpec, new_trace_id, protobuf_body, recent_ns
 from tests.test_metrics import _headers, make_run_complete, make_run_start, make_turn_complete, ndjson_body
 
 SERVER_DIR = Path(__file__).parents[1]
-
-
-def _postgres_bin() -> Path | None:
-    initdb = shutil.which("initdb") or max(Path("/usr/lib/postgresql").glob("*/bin/initdb"), default=None)
-    return Path(initdb).parent if initdb else None
-
-
-PG_BIN = _postgres_bin()
-# CI must run these tests, so a runner without Postgres fails there instead of skipping.
-pytestmark = pytest.mark.skipif(
-    (PG_BIN is None or os.geteuid() == 0) and not os.environ.get("CI"),
-    reason="Postgres is not installed, or refuses to run as root",
-)
-
-
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-@pytest.fixture(scope="module")
-def postgres_url(tmp_path_factory):
-    assert PG_BIN is not None, "Postgres is not installed"
-    tmp = tmp_path_factory.mktemp("postgres")
-    data, port = tmp / "data", _free_port()
-    subprocess.run([PG_BIN / "initdb", "-D", data, "-U", "agentkit", "-A", "trust", "-N"],
-                   check=True, stdout=subprocess.DEVNULL)
-    options = f"-p {port} -c listen_addresses=127.0.0.1 -c unix_socket_directories='' -c fsync=off"
-    subprocess.run([PG_BIN / "pg_ctl", "-D", data, "-l", tmp / "log", "-o", options, "-w", "start"],
-                   check=True, stdout=subprocess.DEVNULL)
-    try:
-        yield f"postgresql+asyncpg://agentkit@127.0.0.1:{port}/postgres"
-    finally:
-        subprocess.run([PG_BIN / "pg_ctl", "-D", data, "-m", "immediate", "stop"],
-                       check=True, stdout=subprocess.DEVNULL)
 
 
 @pytest.fixture(scope="module")
@@ -71,7 +32,7 @@ def server_url(postgres_url, tmp_path_factory):
     env = {**os.environ, "DATABASE_URL": postgres_url}
     subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"],
                    cwd=SERVER_DIR, env=env, check=True, capture_output=True)
-    url = f"http://127.0.0.1:{(port := _free_port())}"
+    url = f"http://127.0.0.1:{(port := free_port())}"
     log = tmp_path_factory.mktemp("server") / "log"
     with log.open("w") as out:
         server = subprocess.Popen(
