@@ -58,7 +58,7 @@ Payload shapes by `event_type`:
 | `audit_flush` | `final_root_hash`, `event_count`, `events[]` |
 | `tool_output_flagged` | `call_id`, `tool_name`, `action` (`allowed` / `wrapped` / `blocked` / `stopped`), `max_severity`, `findings[]` (`scanner`, `rule`, `severity`, `location`, `indicator`) — never tool output |
 
-`occurred_at` is ISO 8601. `Z` and offsets are converted to UTC; without either it is taken as UTC. If it is missing or unreadable, the arrival time is used. In `run_*` and `turn_complete` events, a `payload` that is not an object is treated as `{}`. Send the timestamps inside `audit_flush` events as UTC without `Z` or an offset: their hashes cover that text, so any other form fails verification.
+`occurred_at` is ISO 8601. `Z` and offsets are converted to UTC; without either it is taken as UTC. If it is missing or unreadable, the arrival time is used. In `run_*` and `turn_complete` events, a `payload` that is not an object is treated as `{}`. A `project` that is `null` is read as `default`, and an `agent_name` that is `null` as empty. `Infinity` and `NaN` in a `payload` are stored as `null`. A `total_turns` or `turn_count` that is not a non-negative whole number is ignored: `run_complete` then counts the turns received since the run started or was resumed, `run_error` counts none. Send the timestamps inside `audit_flush` events as UTC without `Z` or an offset: their hashes cover that text, so any other form fails verification.
 
 **Response** `202 Accepted`
 

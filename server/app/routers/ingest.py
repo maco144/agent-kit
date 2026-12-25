@@ -7,6 +7,7 @@ import json
 import logging
 import math
 from datetime import datetime
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
@@ -121,12 +122,31 @@ def _parse_ndjson(body: bytes) -> tuple[list[dict], int]:
     return events, bad_lines
 
 
+def _finite_json(value: Any) -> Any:
+    """The JSON value with null for Infinity and NaN, which Python reads but a Postgres JSON column refuses."""
+    return json.loads(json.dumps(value), parse_constant=lambda _: None)
+
+
+def _turn_count(value: object) -> int:
+    """A reported number of turns; 0 for anything that is not a finite, non-negative whole number."""
+    if isinstance(value, float) and value.is_integer():  # never true for Infinity and NaN
+        value = int(value)
+    return value if type(value) is int and value >= 0 else 0  # type(): a bool is an int too
+
+
 async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> None:
     """Store a single event and handle type-specific processing."""
     event_type = raw.get("event_type", "")
     if event_type in RUN_EVENTS and not isinstance(raw.get("payload", {}), dict):
         logger.warning("Payload of %s event %s is not an object: using an empty one", event_type, raw.get("event_id"))
         raw = {**raw, "payload": {}}
+    sent_payload = raw.get("payload", {})
+    raw = {
+        **raw,
+        "project": "default" if raw.get("project") is None else raw["project"],
+        "agent_name": "" if raw.get("agent_name") is None else raw["agent_name"],
+        "payload": _finite_json(sent_payload),
+    }
     run_id = raw.get("run_id", "")
     occurred_at = parse_utc_or_now(raw.get("occurred_at"))
 
@@ -159,7 +179,8 @@ async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> None:
     elif event_type == "run_complete":
         await _handle_run_complete(raw, org_id, occurred_at, db)
     elif event_type == "turn_complete":
-        await _handle_turn_complete(raw, org_id, occurred_at, db)
+        # As sent: an infinite cost must be refused, not read as a missing one
+        await _handle_turn_complete({**raw, "payload": sent_payload}, org_id, occurred_at, db)
     elif event_type == "run_error":
         await _handle_run_error(raw, org_id, occurred_at, db)
     elif event_type == "circuit_state_change":
@@ -210,7 +231,7 @@ async def _earlier_payloads(raw: dict, org_id: str, event_type: str, db: AsyncSe
 async def _new_turns(raw: dict, org_id: str, reported: int, db: AsyncSession) -> int:
     """The SDK reports the whole run's turns; those up to an earlier run_error are already counted."""
     errors = await _earlier_payloads(raw, org_id, "run_error", db)
-    return max(0, reported - max((p.get("turn_count") or 0 for p in errors), default=0))
+    return max(0, reported - max((_turn_count(p.get("turn_count")) for p in errors), default=0))
 
 
 async def _handle_run_start(
@@ -264,7 +285,11 @@ async def _handle_run_complete(
         run.completed_at = occurred_at
 
     payload = raw.get("payload", {})
-    total_turns = await _new_turns(raw, org_id, payload.get("total_turns", 0) or 0, db)
+    if reported := _turn_count(payload.get("total_turns")):
+        total_turns = await _new_turns(raw, org_id, reported, db)
+    else:  # the active run holds only the turns since an earlier run_error
+        active = await find_active_run(org_id, run_id, db)
+        total_turns = active.turns_so_far if active else 0
     await _upsert_metric_snapshot(run_id, org_id, occurred_at, total_turns, success=True, db=db)
 
 
@@ -291,7 +316,8 @@ async def _handle_run_error(
 ) -> None:
     run_id = raw.get("run_id", "")
     payload = raw.get("payload", {})
-    total_turns = await _new_turns(raw, org_id, payload.get("turn_count", 0) or 0, db)
+    # Without a usable count this stays 0: a resumed run reports all its turns again when it ends
+    total_turns = await _new_turns(raw, org_id, _turn_count(payload.get("turn_count")), db)
     await _upsert_metric_snapshot(run_id, org_id, occurred_at, total_turns, success=False, db=db)
 
 

@@ -331,7 +331,7 @@ async def test_list_events_filter_by_event_type(client):
 async def test_one_bad_event_does_not_sink_the_batch(client, db):
     good_before, good_after = str(uuid.uuid4()), str(uuid.uuid4())
     poison = make_run_start_event(str(uuid.uuid4()))
-    poison["agent_name"] = None  # NOT NULL column: the flush fails
+    poison["run_id"] = None  # NOT NULL column: the flush fails
 
     resp = await client.post(
         "/v1/events",

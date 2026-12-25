@@ -129,6 +129,69 @@ async def test_redelivered_batches_count_once(client, db, org_and_key):
     assert [(s.runs_total, s.cost_usd) for s in snaps.scalars()] == [(1, 1.0)]
 
 
+INF, NAN = float("inf"), float("nan")
+
+
+async def _snapshots_after(client, db, org, *events) -> list[AgentMetricSnapshot]:
+    resp = await client.post("/v1/events", content=ndjson_body(list(events)), headers=_headers())
+    assert resp.json()["accepted"] == len(events)
+    return list((await db.execute(select(AgentMetricSnapshot).where(AgentMetricSnapshot.org_id == org.id))).scalars())
+
+
+@pytest.mark.parametrize("odd", [None, "3", [3], True, 2.5, -1, INF, -INF, NAN], ids=str)
+async def test_a_complete_run_with_an_unusable_turn_count_uses_the_turns_received(client, db, org_and_key, odd):
+    run_id = str(uuid.uuid4())
+    (snap,) = await _snapshots_after(client, db, org_and_key[0], make_run_start(run_id), make_turn_complete(run_id),
+                                     make_turn_complete(run_id), make_run_complete(run_id, total_turns=odd))
+    assert (snap.runs_total, snap.runs_success, snap.total_turns) == (1, 1, 2)
+
+
+async def test_an_unusable_turn_count_after_a_resume_adds_only_the_new_turns(client, db, org_and_key):
+    run_id = str(uuid.uuid4())
+    snaps = await _snapshots_after(
+        client, db, org_and_key[0], make_run_start(run_id), make_turn_complete(run_id), make_turn_complete(run_id),
+        make_run_error(run_id, turn_count=2), make_turn_complete(run_id), make_run_complete(run_id, total_turns="3"))
+    assert (sum(s.runs_total for s in snaps), sum(s.total_turns for s in snaps)) == (2, 3)
+
+
+@pytest.mark.parametrize("odd", ["3", [3], True, 2.5, INF], ids=str)
+async def test_a_failed_run_with_an_unusable_turn_count_counts_no_turns(client, db, org_and_key, odd):
+    run_id = str(uuid.uuid4())
+    (snap,) = await _snapshots_after(client, db, org_and_key[0], make_run_start(run_id), make_turn_complete(run_id),
+                                     make_run_error(run_id, turn_count=odd))
+    assert (snap.runs_total, snap.runs_error, snap.total_turns) == (1, 1, 0)
+
+
+@pytest.mark.parametrize("odd", ["3", 2.5, -1, INF], ids=str)
+async def test_an_unusable_turn_count_logged_earlier_is_ignored(client, db, org_and_key, odd):
+    org, run_id = org_and_key[0], str(uuid.uuid4())
+    earlier = make_run_error(run_id, turn_count=odd)
+    db.add(CloudEventLog(**{**earlier, "org_id": org.id, "occurred_at": datetime.utcnow()}))
+    await db.commit()
+    (snap,) = await _snapshots_after(client, db, org, make_run_complete(run_id, total_turns=3))
+    assert (snap.runs_total, snap.total_turns) == (1, 3)
+
+
+async def test_a_null_project_and_agent_name_are_read_as_missing(client, db, org_and_key):
+    run_id = str(uuid.uuid4())
+    events = [make_run_start(run_id), make_turn_complete(run_id), make_circuit_state_change(run_id, "closed", "open"),
+              make_run_complete(run_id)]
+    (snap,) = await _snapshots_after(client, db, org_and_key[0],
+                                     *({**e, "project": None, "agent_name": None} for e in events))
+    assert (snap.project, snap.agent_name, snap.runs_total, snap.total_turns) == ("default", "", 1, 1)
+    logged = (await db.execute(select(CloudEventLog).where(CloudEventLog.run_id == run_id))).scalars()
+    assert [(e.project, e.agent_name) for e in logged] == [("default", "")] * len(events)
+
+
+async def test_numbers_that_are_not_finite_are_logged_as_null(client, db, org_and_key):
+    run_id = str(uuid.uuid4())
+    error = make_run_error(run_id)
+    error["payload"].update(error_message="Infinity", details={"rates": [1.5, NAN, INF, -INF]})
+    await _snapshots_after(client, db, org_and_key[0], error)
+    logged = (await db.execute(select(CloudEventLog).where(CloudEventLog.run_id == run_id))).scalar_one()
+    assert logged.payload == {**error["payload"], "details": {"rates": [1.5, None, None, None]}}
+
+
 async def test_event_ids_used_by_another_org_still_count(client, db, org_and_key):
     run_id = str(uuid.uuid4())
     events = [make_run_start(run_id, agent="shared-ids"), make_run_complete(run_id, agent="shared-ids")]
@@ -176,7 +239,7 @@ async def test_turn_complete_updates_active_run_cache(client, db):
 
 
 @pytest.mark.asyncio
-async def test_run_complete_creates_snapshot_and_removes_cache(client, db):
+async def test_run_complete_creates_snapshot_and_removes_cache(client, db, org_and_key):
     run_id = str(uuid.uuid4())
     await client.post(
         "/v1/events",
@@ -194,7 +257,8 @@ async def test_run_complete_creates_snapshot_and_removes_cache(client, db):
 
     # AgentMetricSnapshot should exist
     snap_result = await db.execute(
-        select(AgentMetricSnapshot).where(AgentMetricSnapshot.agent_name == "test-agent")
+        select(AgentMetricSnapshot).where(AgentMetricSnapshot.agent_name == "test-agent",
+                                          AgentMetricSnapshot.org_id == org_and_key[0].id)
     )
     snap = snap_result.scalar_one_or_none()
     assert snap is not None
