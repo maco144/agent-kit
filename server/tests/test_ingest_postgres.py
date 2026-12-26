@@ -18,9 +18,9 @@ from datetime import datetime, timedelta
 import httpx
 import pytest
 from sqlalchemy import func, select, text, update
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 
-from app.models import MAX_CALL_TOKENS, ActiveRunCache, AgentMetricSnapshot
+from app.models import MAX_CALL_TOKENS, ActiveRunCache, AgentMetricSnapshot, AuditRun
 from app.otlp.assembler import run_id_for_trace
 from app.otlp.decode import PROTOBUF
 from app.routers.ingest import MAX_INT32
@@ -171,17 +171,18 @@ WAITING_IN_LINE = """SELECT count(*) > 0 FROM pg_stat_activity a JOIN pg_stat_ac
                      WHERE cardinality(pg_blocking_pids(b.pid)) > 0"""
 
 
+async def _until(condition: str, engine: AsyncEngine) -> None:
+    async with asyncio.timeout(20), engine.connect() as conn:
+        while not await conn.scalar(text(condition)):
+            await conn.rollback()  # pg_stat_activity does not change within a transaction
+            await asyncio.sleep(0.01)
+
+
 async def test_a_slow_request_does_not_move_a_runs_last_activity_back(server_url, postgres_url):
     """The slow request starts first, but reaches the run while a later request is changing it."""
     first, shared = (_trace("agent", recent_ns())[0] for _ in range(2))
     shared_id, last = run_id_for_trace(shared.trace_id), str(uuid.uuid4())
     engine = create_async_engine(postgres_url)
-
-    async def until(condition: str) -> None:
-        async with asyncio.timeout(20), engine.connect() as conn:
-            while not await conn.scalar(text(condition)):
-                await conn.rollback()  # pg_stat_activity does not change within a transaction
-                await asyncio.sleep(0.01)
 
     try:
         async with AsyncSession(engine, expire_on_commit=False) as db:
@@ -205,17 +206,40 @@ async def test_a_slow_request_does_not_move_a_runs_last_activity_back(server_url
             # A tool call: a model call's turn sets the time once more, from the clock
             tool = replace(shared, span_id=new_span_id(), attributes={"gen_ai.operation.name": "execute_tool"})
             tasks.create_task(spans(replace(first, span_id=new_span_id()), tool))
-            await until(WAITING.format(1))
+            await _until(WAITING.format(1), engine)
             later_started = datetime.utcnow()
             tasks.create_task(turns(shared_id, last))
-            await until(WAITING.format(2))
+            await _until(WAITING.format(2), engine)
             await hold_slow.rollback()
-            await until(WAITING_IN_LINE)  # the slow request has read the shared run, and waits for the later one
+            await _until(WAITING_IN_LINE, engine)  # the slow request has read the shared run, and waits for the later one
             await hold_later.rollback()
 
         async with AsyncSession(engine) as db:
             run = await find_active_run(org.id, shared_id, db)
         assert run.last_event_at >= later_started
+    finally:
+        await engine.dispose()
+
+
+async def test_a_finishing_trace_locks_the_run_before_its_audit_log(server_url, postgres_url):
+    """The same order as for every other span: two requests for one trace would deadlock otherwise."""
+    chat, root = _trace("agent", recent_ns())
+    root.attributes = {}  # not a GenAI span: it only ends the run
+    engine = create_async_engine(postgres_url)
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as db:
+            org, key = await new_org(db)
+        async with (httpx.AsyncClient(base_url=server_url, headers={"Authorization": f"Bearer {key}", "Content-Type": PROTOBUF},
+                                      timeout=60) as client,
+                    AsyncSession(engine) as holder, asyncio.TaskGroup() as tasks):
+            await client.post("/v1/traces", content=protobuf_body([chat]))
+            await find_active_run(org.id, run_id_for_trace(chat.trace_id), holder, lock=True)
+            finish = tasks.create_task(client.post("/v1/traces", content=protobuf_body([root])))
+            await _until(WAITING.format(1), engine)
+            # Fails if the waiting request has already changed the audit log
+            await holder.execute(select(AuditRun).where(AuditRun.org_id == org.id).with_for_update(nowait=True))
+            await holder.rollback()
+        assert finish.result().status_code == 200
     finally:
         await engine.dispose()
 

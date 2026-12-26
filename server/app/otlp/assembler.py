@@ -245,6 +245,8 @@ async def _finish_run(
     finished_at: datetime,
     root: RawSpan | None,
 ) -> None:
+    if cache is not None:  # before the audit event, as in _apply_span
+        await find_active_run(cache.org_id, cache.run_id, db, lock=True)
     failure: tuple[str, str] | None = None
     if root is not None and root.status_error:
         failure = ("TraceError", root.status_message or f"root span {root.name!r} failed")
