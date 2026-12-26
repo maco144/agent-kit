@@ -231,7 +231,9 @@ async def delete_rule(
     org: Organization = Depends(get_current_org),
     db: AsyncSession = Depends(get_db),
 ) -> None:
-    rule = await _get_rule_or_404(rule_id, org.id, db, lock=True)  # before its firings, as app.budgets does
+    rule = await _get_rule_or_404(rule_id, org.id, db)
+    if rule.type == "budget_exceeded":  # app.budgets locks a rule before its firings; for other types it is the reverse
+        rule = await _get_rule_or_404(rule_id, org.id, db, lock=True)
     # Cascade: delete all firings for this rule
     firings_result = await db.execute(
         select(AlertFiring).where(AlertFiring.rule_id == rule.id)

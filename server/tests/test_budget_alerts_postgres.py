@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import select, text, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app import budgets, worker
@@ -20,6 +21,7 @@ from app.database import Base
 from app.models import AlertChannel, AlertFiring, AlertRule, Budget, Organization
 from app.routers import alerts as alerts_router
 from app.routers import budgets as budgets_router
+from app.schemas import UpdateRuleRequest
 from tests.conftest import needs_postgres, new_org
 from tests.test_budgets import NOW, active, snapshot
 from tests.test_compliance_postgres import done_or_blocked, pause_after
@@ -422,3 +424,34 @@ async def test_a_rule_can_be_deleted_while_its_alert_is_closed(sessions, sent, m
         resume.set()  # a deletion that holds the firing now would be a deadlock
 
     assert await firing_states(sessions, rules["rule"]) == []
+
+
+async def test_an_error_rate_rule_can_be_deleted_while_its_config_changes(sessions, sent, monkeypatch):
+    """Such a rule is locked after its firing, not before it as a budget rule is."""
+    async with sessions() as db:
+        budget, rules = await add_tripped_budget(db, "rule")
+        rule, org = rules["rule"], await db.get(Organization, budget.org_id)
+        rule.type = "error_rate"
+        db.add(AlertFiring(rule_id=rule.id, org_id=org.id))
+        await db.commit()
+
+    async def change() -> None:
+        async with sessions() as db:
+            await alerts_router.update_rule(rule.id, UpdateRuleRequest(config={"threshold_pct": 5}), org, db)
+
+    async def delete() -> None:
+        async with sessions() as db:
+            await alerts_router.delete_rule(rule.id, org, db)
+
+    async with asyncio.timeout(30):
+        with monkeypatch.context() as patch:
+            reached, resume = pause_after(patch, dispatch, "send_to_channel")
+            changing = asyncio.create_task(change())
+            await reached.wait()
+        deleting = asyncio.create_task(delete())
+        assert await done_or_blocked(deleting, sessions) == "blocked"
+        resume.set()
+        errors = await asyncio.gather(changing, deleting, return_exceptions=True)
+
+    assert not [error for error in errors if isinstance(error, DBAPIError)]
+    assert await firing_states(sessions, rule) == []
