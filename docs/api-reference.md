@@ -895,6 +895,29 @@ Unauthenticated liveness probe. Returns `200 OK` with `{"status": "ok"}`.
 
 ---
 
+## Webhook body
+
+A webhook channel receives a `POST` with this JSON when an alert fires (`alert.firing`) or resolves (`alert.resolved`):
+
+```json
+{
+  "event": "alert.firing",
+  "alert_id": "uuid",
+  "rule_name": "CB open — any agent",
+  "type": "circuit_breaker_open",
+  "agent_name": "billing-agent",
+  "project": "prod",
+  "fired_at": "2026-03-12T11:00:00",
+  "context": {"agent_name": "billing-agent", "project": "prod", "resource": "anthropic", "failure_count": 5, "occurred_at": "2026-03-12T11:00:00"}
+}
+```
+
+Creating or testing a channel sends the event `alert.test`, with `type` `test` and no `alert_id`.
+
+For `circuit_breaker_open`, `agent_name` and `project` are those of the breaker, also if the rule covers all agents or projects. `agent_name` is empty if the SDK reported none; the other channels then show `unnamed`. Slack, the email subject and the PagerDuty title name the breaker's agent, project and resource too. For other types, both fields repeat the rule's `config`, with `*` if it does not set them; what set off the alert is in `context`.
+
+---
+
 ## Webhook signatures
 
 When a webhook channel is configured with a `secret`, every delivery includes:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import html
 import json
 import logging
 import os
@@ -128,6 +129,11 @@ async def _send_slack(config: dict, event: str, payload: dict) -> None:
     color = "#d9534f" if event == "alert.firing" else "#5cb85c"
     status_label = "ALERT" if event == "alert.firing" else ("RESOLVED" if event == "alert.resolved" else "TEST")
 
+    fields = {"Type": payload.get("type", ""), "Agent": payload.get("agent_name", "*"),
+              "Project": payload.get("project", "*")}
+    if payload.get("type") == "circuit_breaker_open":
+        fields["Resource"] = payload["context"]["resource"]
+
     body = {
         "attachments": [{
             "color": color,
@@ -136,15 +142,13 @@ async def _send_slack(config: dict, event: str, payload: dict) -> None:
                     "type": "section",
                     "text": {
                         "type": "mrkdwn",
-                        "text": f"*[agent-kit] {status_label}: {payload.get('rule_name', 'Alert')}*",
+                        "text": f"*[agent-kit] {status_label}: {_slack_text(payload.get('rule_name', 'Alert'))}*",
                     },
                 },
                 {
                     "type": "section",
                     "fields": [
-                        {"type": "mrkdwn", "text": f"*Type:* `{payload.get('type', '')}`"},
-                        {"type": "mrkdwn", "text": f"*Agent:* `{payload.get('agent_name', '*')}`"},
-                        {"type": "mrkdwn", "text": f"*Project:* `{payload.get('project', '*')}`"},
+                        {"type": "mrkdwn", "text": f"*{label}:* {_slack_code(value)}"} for label, value in fields.items()
                     ],
                 },
             ],
@@ -172,12 +176,15 @@ async def _send_pagerduty(config: dict, event: str, payload: dict) -> None:
             "event_action": "resolve",
         }
     else:
+        summary = f"[agent-kit] {payload.get('rule_name', '')} — {payload.get('type', '')}"
+        if breaker := _breaker_name(payload):
+            summary += f" ({breaker})"
         body = {
             "routing_key": routing_key,
             "dedup_key": dedup_key,
             "event_action": "trigger",
             "payload": {
-                "summary": f"[agent-kit] {payload.get('rule_name', '')} — {payload.get('type', '')}",
+                "summary": summary,
                 "severity": severity,
                 "source": "agent-kit",
                 "custom_details": payload,
@@ -224,10 +231,9 @@ async def _send_email(config: dict, event: str, payload: dict) -> None:
         raise ValueError("Email channel missing to")
 
     status = "ALERT" if event == "alert.firing" else ("RESOLVED" if event == "alert.resolved" else "TEST")
-    subject = (
-        f"[agent-kit] {status}: {payload.get('type', '')} — "
-        f"{payload.get('rule_name', '')} ({payload.get('agent_name', '*')})"
-    )
+    source = _breaker_name(payload) or payload.get("agent_name", "*")
+    subject = f"[agent-kit] {status}: {payload.get('type', '')} — {payload.get('rule_name', '')} ({source})"
+    subject = " ".join(subject.split())  # a line break in a name would make the header invalid, and the email fail
 
     host = os.environ.get("SMTP_HOST", "")
     if not host:
@@ -264,8 +270,8 @@ def _email_body(event: str, payload: dict) -> str:
     lines = [
         f"Rule:    {payload.get('rule_name', '')}",
         f"Type:    {payload.get('type', '')}",
-        f"Agent:   {payload.get('agent_name', '*')}",
-        f"Project: {payload.get('project', '*')}",
+        f"Agent:   {_one_line(payload.get('agent_name', '*'))}",
+        f"Project: {_one_line(payload.get('project', '*'))}",
         f"Event:   {event}",
         f"Fired:   {payload.get('fired_at', '')}",
     ]
@@ -282,14 +288,37 @@ def _email_body(event: str, payload: dict) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _breaker_name(payload: dict) -> str:
+    """The breaker that a circuit breaker alert is about; empty for other alerts."""
+    if payload.get("type") != "circuit_breaker_open":
+        return ""
+    return " / ".join(map(_one_line, (payload["agent_name"], payload["project"], payload["context"]["resource"])))
+
+
+def _one_line(name: Any) -> str:
+    """A name for people to read. It comes from ingested events: it may be empty or hold line breaks."""
+    return " ".join(str(name).split()) or "unnamed"
+
+
+def _slack_text(name: Any) -> str:
+    """Escaped, so that no name can mention a channel or add a link."""
+    return html.escape(_one_line(name), quote=False)
+
+
+def _slack_code(value: Any) -> str:
+    return "`" + _slack_text(value).replace("`", "'") + "`"
+
+
 def _build_payload(rule: AlertRule, firing: AlertFiring, event: str) -> dict:
+    # A breaker rule can have several open alerts: each names its own breaker, not the rule's "*"
+    names = firing.context if rule.type == "circuit_breaker_open" else rule.config
     return {
         "event": event,
         "alert_id": firing.id,
         "rule_name": rule.name,
         "type": rule.type,
-        "agent_name": rule.config.get("agent_name", "*"),
-        "project": rule.config.get("project", "*"),
+        "agent_name": names.get("agent_name", "*"),
+        "project": names.get("project", "*"),
         "fired_at": firing.fired_at.isoformat() if firing.fired_at else "",
         # The ack comment is a note for the team, not for outside channels
         "context": {k: v for k, v in (firing.context or {}).items() if k != "ack_comment"},
