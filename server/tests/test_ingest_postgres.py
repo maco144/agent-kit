@@ -181,7 +181,7 @@ async def _until(condition: str, engine: AsyncEngine) -> None:
 async def test_a_slow_request_does_not_move_a_runs_last_activity_back(server_url, postgres_url):
     """The slow request starts first, but reaches the run while a later request is changing it."""
     first, shared = (_trace("agent", recent_ns())[0] for _ in range(2))
-    shared_id, last = run_id_for_trace(shared.trace_id), str(uuid.uuid4())
+    shared_id = run_id_for_trace(shared.trace_id)
     engine = create_async_engine(postgres_url)
 
     try:
@@ -193,22 +193,29 @@ async def test_a_slow_request_does_not_move_a_runs_last_activity_back(server_url
                 resp = await client.post("/v1/traces", content=protobuf_body(list(chats)), headers={"Content-Type": PROTOBUF})
                 assert resp.status_code == 200
 
-            async def turns(*run_ids: str) -> None:
-                body = ndjson_body([make_turn_complete(run_id) for run_id in run_ids])
-                resp = await client.post("/v1/events", content=body, headers=_headers())
-                assert resp.json()["accepted"] == len(run_ids)
+            async def turn() -> None:
+                resp = await client.post("/v1/events", content=ndjson_body([make_turn_complete(shared_id)]), headers=_headers())
+                assert resp.json()["accepted"] == 1
 
             await spans(first, shared)
-            await turns(last)
+            # The later request books the shared run's spend from yesterday, and waits for that metric row
+            yesterday = datetime.utcnow().replace(hour=12, minute=0, second=0, microsecond=0) - timedelta(days=1)
+            async with AsyncSession(engine) as db:
+                run = await find_active_run(org.id, shared_id, db)
+                # No activity yet, so the slow request does not end it as idle
+                run.started_at, run.last_event_at, run.cost_so_far_usd = yesterday, None, 1.0
+                row = {"org_id": org.id, "project": run.project, "agent_name": run.agent_name, "model": run.model}
+                await db.commit()
+            hold_later.add(AgentMetricSnapshot(**row, bucket=yesterday))
+            await hold_later.flush()
             await find_active_run(org.id, run_id_for_trace(first.trace_id), hold_slow, lock=True)
-            await find_active_run(org.id, last, hold_later, lock=True)
 
             # A tool call: a model call's turn sets the time once more, from the clock
             tool = replace(shared, span_id=new_span_id(), attributes={"gen_ai.operation.name": "execute_tool"})
             tasks.create_task(spans(replace(first, span_id=new_span_id()), tool))
             await _until(WAITING.format(1), engine)
             later_started = datetime.utcnow()
-            tasks.create_task(turns(shared_id, last))
+            tasks.create_task(turn())
             await _until(WAITING.format(2), engine)
             await hold_slow.rollback()
             await _until(WAITING_IN_LINE, engine)  # the slow request has read the shared run, and waits for the later one
@@ -293,3 +300,78 @@ async def test_duration_and_turn_totals_above_32_bits_are_counted(server_url, po
     recorded = await _recorded(server_url, postgres_url, path, headers, bodies,
                                ("runs_success", "total_turns", "total_duration_ms"))
     assert recorded == {"agent": (2, 2 * turns, 2 * duration_ms)}
+
+
+async def test_a_turn_that_arrives_while_its_run_is_finished_is_kept(server_url, postgres_url):
+    """The finish deletes the run's in-progress row while the turn waits for it: the turn starts a new one."""
+    run_id = str(uuid.uuid4())
+    engine = create_async_engine(postgres_url)
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as db:
+            org, key = await new_org(db)
+        async with (httpx.AsyncClient(base_url=server_url, headers={**_headers(), "Authorization": f"Bearer {key}"},
+                                      timeout=60) as client,
+                    AsyncSession(engine) as holder, asyncio.TaskGroup() as tasks):
+            await client.post("/v1/events", content=ndjson_body([make_run_start(run_id), make_turn_complete(run_id)]))
+            await find_active_run(org.id, run_id, holder, lock=True)
+            finish = tasks.create_task(client.post("/v1/events", content=ndjson_body([make_run_complete(run_id)])))
+            await _until(WAITING.format(1), engine)
+            late = tasks.create_task(client.post("/v1/events", content=ndjson_body([make_turn_complete(run_id, cost_usd=2.0)])))
+            await _until(WAITING.format(2), engine)
+            await holder.rollback()
+        assert [finish.result().json()["accepted"], late.result().json()["accepted"]] == [1, 1]
+
+        async with AsyncSession(engine) as db:
+            assert (await find_active_run(org.id, run_id, db)).cost_so_far_usd == 2.0
+    finally:
+        await engine.dispose()
+
+
+async def test_a_span_that_arrives_while_its_run_is_finished_is_retried(server_url, postgres_url):
+    """The exporter retries a 503, not a 500; the retry adds the span to the finished run's audit log."""
+    chat, root = _trace("agent", recent_ns())
+    root.attributes = {}  # not a GenAI span: it only ends the run
+    late = replace(chat, span_id=new_span_id())
+    engine = create_async_engine(postgres_url)
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as db:
+            org, key = await new_org(db)
+        async with (httpx.AsyncClient(base_url=server_url, headers={"Authorization": f"Bearer {key}", "Content-Type": PROTOBUF},
+                                      timeout=60) as client,
+                    AsyncSession(engine) as holder, asyncio.TaskGroup() as tasks):
+            await client.post("/v1/traces", content=protobuf_body([chat]))
+            await find_active_run(org.id, run_id_for_trace(chat.trace_id), holder, lock=True)
+            finish = tasks.create_task(client.post("/v1/traces", content=protobuf_body([root])))
+            await _until(WAITING.format(1), engine)
+            first_try = tasks.create_task(client.post("/v1/traces", content=protobuf_body([late])))
+            await _until(WAITING.format(2), engine)
+            await holder.rollback()
+            assert [(await finish).status_code, (await first_try).status_code] == [200, 503]
+            assert (await client.post("/v1/traces", content=protobuf_body([late]))).status_code == 200
+
+        async with AsyncSession(engine) as db:
+            run = (await db.execute(select(AuditRun).where(AuditRun.org_id == org.id))).scalar_one()
+        assert (run.event_count, run.integrity) == (4, "verified")  # start, two model calls, complete
+    finally:
+        await engine.dispose()
+
+
+async def test_event_batches_with_turns_for_the_same_runs_in_opposite_order_are_stored(server_url, postgres_url):
+    """Each batch holds a run's row until it commits: two that wait for each other's rows would deadlock."""
+    pairs = [(str(uuid.uuid4()), str(uuid.uuid4())) for _ in range(20)]
+    engine = create_async_engine(postgres_url)
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as db:
+            org, key = await new_org(db)
+        async with httpx.AsyncClient(base_url=server_url, headers={**_headers(), "Authorization": f"Bearer {key}"},
+                                     timeout=60, limits=httpx.Limits(max_connections=None)) as client:
+            responses = await asyncio.gather(*(
+                client.post("/v1/events", content=ndjson_body([make_turn_complete(run_id, cost_usd=1.0) for run_id in order]))
+                for pair in pairs for order in (pair, pair[::-1])))
+        assert {(r.status_code, r.json()["accepted"]) for r in responses} == {(202, 2)}
+
+        async with AsyncSession(engine) as db:
+            costs = await db.execute(select(ActiveRunCache.cost_so_far_usd).where(ActiveRunCache.org_id == org.id))
+        assert sorted(costs.scalars()) == [2.0] * 40
+    finally:
+        await engine.dispose()
