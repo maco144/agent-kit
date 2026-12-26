@@ -12,7 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.alerting.dispatch import Message, commit_and_send, notify, prepare
-from app.models import AgentMetricSnapshot, AlertFiring, AlertRule
+from app.models import AgentMetricSnapshot, AlertFiring, AlertRule, Budget
 
 logger = logging.getLogger("agentkit.cloud.alerts")
 
@@ -400,22 +400,38 @@ async def _get_unresolved_firing(
 
 async def resolve_active_firings(rule: AlertRule, db: AsyncSession, breaker: dict | None = None) -> list[Message]:
     """Resolve every active firing, or every one of the breaker: one left behind would suppress the next alert."""
-    # Ingest keeps a breaker's firing locked while it sends that it is resolved. Leave it to ingest: waiting would
-    # hold up a PATCH behind a slow webhook, and then send the same message again.
-    # A budget's firing is never locked during a send, only while its count is saved: skipped, it would stay open.
-    firings = await _active_firings(rule.id, db, breaker, unless_locked=rule.type == "circuit_breaker_open")
+    # Ingest keeps a firing locked while it sends that it is resolved. Leave it to ingest: waiting would hold up
+    # a PATCH behind a slow webhook, and then send the same message again.
+    firings = await _active_firings(rule.id, db, breaker, unless_locked=True)
     return [m for firing in firings for m in await _resolve_firing(rule, firing, db)]
 
 
-async def resolve_for_new_config(rule: AlertRule, db: AsyncSession) -> list[Message]:
+async def resolve_for_new_config(rule: AlertRule, config: dict, db: AsyncSession) -> list[Message]:
     """Resolve what is open for the rule's old config. Call it before the rule changes, with the rule locked."""
-    if rule.type in ("circuit_breaker_open", "budget_exceeded"):
-        return await resolve_active_firings(rule, db)  # the old breaker's or budget's close may no longer match the rule
+    if rule.type == "circuit_breaker_open":
+        return await resolve_active_firings(rule, db)  # the old breaker's close may no longer match the rule
+    if rule.type == "budget_exceeded":
+        return await _resolve_replaced_budgets(rule, config.get("budget_id"), db)
     if rule.type in POLLED_TYPES:
         firing = await _get_unresolved_firing(rule, db)
         if firing is not None:
             return await _resolve_firing(rule, firing, db)
     return []
+
+
+async def _resolve_replaced_budgets(rule: AlertRule, target: str | None, db: AsyncSession) -> list[Message]:
+    """
+    Resolve the alerts that the new target does not cover. One for a covered budget that is still over its limit
+    stays open: it is true, and the rule would not alert again before that budget's next trip.
+    """
+    tripped = await db.scalars(select(Budget.id).where(Budget.org_id == rule.org_id, Budget.tripped_at.is_not(None)))
+    covered = {budget_id for budget_id in tripped if target in (budget_id, "*")}
+    messages: list[Message] = []
+    # Locked firings too: a budget's is locked only while its count is saved, never during a send
+    for firing in await _active_firings(rule.id, db):
+        if firing.context.get("budget_id") not in covered:
+            messages += await _resolve_firing(rule, firing, db)
+    return messages if rule.enabled else []  # a disabled budget rule sends nothing
 
 
 async def _active_firings(

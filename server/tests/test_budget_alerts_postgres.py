@@ -473,6 +473,31 @@ async def test_a_rule_pointed_at_another_budget_alerts_for_that_one(sessions, se
         assert {f.context["budget_id"]: f.state for f in firings} == {old.id: "resolved", new.id: "firing"}
 
 
+async def test_an_alert_stays_open_while_the_new_config_covers_its_tripped_budget(sessions, sent):
+    old, new, rule = await add_open_budget_alert(sessions)
+    await change_config(sessions, rule, {"budget_id": "*"})
+    assert await firing_states(sessions, rule) == ["firing"]
+
+    # The alert names the old budget, but now only the new one keeps it open
+    await set_limit(sessions, new, 0.0)
+    await set_limit(sessions, old, 100.0)
+    assert sent == [("rule", "firing")]
+    await change_config(sessions, rule, {"budget_id": old.id})
+    assert sent == [("rule", "firing"), ("rule", "resolved")]
+    await set_limit(sessions, old, 0.0)
+    assert sent == [("rule", "firing"), ("rule", "resolved"), ("rule", "firing")]
+
+
+async def test_a_disabled_budget_rule_closes_its_alert_without_a_message(sessions, sent):
+    _, new, rule = await add_open_budget_alert(sessions)
+    async with sessions() as db:
+        await db.execute(update(AlertRule).values(enabled=False))
+        await db.commit()
+    await change_config(sessions, rule, {"budget_id": new.id})
+    assert sent == [("rule", "firing")]
+    assert await firing_states(sessions, rule) == ["resolved"]
+
+
 async def test_a_budget_that_closes_during_a_config_change_sends_one_resolved(sessions, sent, monkeypatch):
     old, new, rule = await add_open_budget_alert(sessions)
 
