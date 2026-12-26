@@ -10,6 +10,7 @@ import asyncio
 from datetime import datetime, timedelta
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import case, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -21,7 +22,7 @@ from app.database import Base
 from app.models import AlertChannel, AlertFiring, AlertRule, Budget, Organization
 from app.routers import alerts as alerts_router
 from app.routers import budgets as budgets_router
-from app.schemas import UpdateRuleRequest
+from app.schemas import AckFiringRequest, UpdateRuleRequest
 from tests.conftest import needs_postgres, new_org
 from tests.test_budgets import NOW, active, snapshot
 from tests.test_compliance_postgres import done_or_blocked, pause_after
@@ -853,6 +854,37 @@ async def test_a_breaker_alert_that_is_being_acknowledged_is_still_resolved(sess
 
     assert await alerts(sessions, rule) == [("a", "resolved")]
     assert sent == [("rule", "firing"), ("rule", "resolved")]
+
+
+async def test_an_acknowledgement_does_not_overwrite_a_resolve_at_the_same_moment(sessions, sent):
+    rule = await add_held_breaker_alert(sessions)
+    await worker.run_cycle()
+
+    async def mute(until: datetime) -> None:
+        async with sessions() as db:
+            await db.execute(update(AlertRule).where(AlertRule.id == rule.id).values(muted_until=until))
+            await db.commit()
+
+    async def acknowledge() -> int:
+        async with sessions() as db:
+            firing_id = await db.scalar(select(AlertFiring.id).where(AlertFiring.rule_id == rule.id))
+            with pytest.raises(HTTPException) as refused:
+                await alerts_router.ack_firing(firing_id, AckFiringRequest(), Organization(id=rule.org_id), db)
+            return refused.value.status_code
+
+    await mute(datetime.utcnow() + timedelta(hours=1))
+    async with asyncio.timeout(30), asyncio.TaskGroup() as tasks, sessions() as db:
+        await evaluator.resolve_circuit_breaker(rule.org_id, "a", "p", "r", db)
+        await db.flush()  # resolved, but not committed: an unlocked read still finds "firing"
+        ack = tasks.create_task(acknowledge())
+        assert await done_or_blocked(ack, sessions) == "blocked"
+        await db.commit()
+
+    assert ack.result() == 409
+    assert await alerts(sessions, rule) == [("a", "resolved")]
+    await mute(datetime.utcnow())
+    await worker.run_cycle()
+    assert sent == [("rule", "firing"), ("rule", "resolved")]  # the message that the mute held back
 
 
 async def test_a_held_breaker_alert_is_not_lost_if_the_worker_stops_while_it_sends(sessions, sent, monkeypatch):

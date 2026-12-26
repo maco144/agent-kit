@@ -291,6 +291,7 @@ async def ack_firing(
             AlertFiring.id == firing_id,
             AlertFiring.org_id == org.id,
         )
+        .with_for_update()  # it may be resolving right now, and "acked" must not overwrite that
     )
     firing = result.scalar_one_or_none()
     if firing is None:
