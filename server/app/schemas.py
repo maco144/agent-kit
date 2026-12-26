@@ -185,6 +185,7 @@ class CBEventDetail(BaseModel):
 
 class CBAgentDetail(BaseModel):
     agent_name: str
+    project: str
     resource: str
     current_state: str
     events: list[CBEventDetail]
@@ -316,7 +317,7 @@ class SupportMetricsSummary(BaseModel):
 
 
 class CBStatusSummary(BaseModel):
-    open_agents: list[str]       # agent names currently open
+    open_agents: list[str]       # agents with an open breaker in any project
     recent_events: list[dict]    # last N CB events
 
 
