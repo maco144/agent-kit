@@ -530,17 +530,28 @@ async def test_agents_endpoint_with_cb_state(client, db):
 
 
 @pytest.mark.parametrize(("transitions", "expected"), [
-    ([("staging", "open")], {"prod": "closed", "staging": "open"}),
-    ([("prod", "open"), ("staging", "open"), ("staging", "closed")], {"prod": "open", "staging": "closed"}),
-], ids=["opened-in-staging-only", "closed-in-staging-only"])
-async def test_agents_endpoint_keeps_breaker_states_of_projects_apart(client, db, org_and_key, transitions, expected):
+    ([("staging", "anthropic", "open")], {"prod": "closed", "staging": "open"}),
+    ([("prod", "anthropic", "open"), ("staging", "anthropic", "open"), ("staging", "anthropic", "closed")],
+     {"prod": "open", "staging": "closed"}),
+    ([("prod", "anthropic", "open"), ("prod", "openai", "open"), ("prod", "openai", "closed")],
+     {"prod": "open", "staging": "closed"}),
+    ([("prod", "anthropic", "open"), ("prod", "openai", "half_open")], {"prod": "open", "staging": "closed"}),
+    ([("prod", "anthropic", "half_open"), ("prod", "openai", "closed")], {"prod": "half_open", "staging": "closed"}),
+    ([("prod", "anthropic", "open"), ("prod", "openai", "open"), ("prod", "openai", "closed"),
+      ("prod", "anthropic", "closed")], {"prod": "closed", "staging": "closed"}),
+    ([("prod", "anthropic", "OPEN"), ("prod", "openai", "closed")], {"prod": "OPEN", "staging": "closed"}),
+], ids=["opened-in-staging-only", "closed-in-staging-only", "open-beats-later-closed", "open-beats-later-half-open",
+        "half-open-beats-later-closed", "closed-when-all-are", "unknown-beats-closed"])
+async def test_agents_endpoint_shows_the_worst_breaker_state_per_project(
+    client, db, org_and_key, transitions, expected
+):
     org_id, now = org_and_key[0].id, datetime.utcnow()
     db.add_all(AgentMetricSnapshot(org_id=org_id, project=project, agent_name="billing", model="m",
                                    bucket=now - timedelta(minutes=5), runs_total=1) for project in expected)
-    db.add_all(CircuitBreakerEvent(org_id=org_id, project=project, agent_name="billing", resource="anthropic",
+    db.add_all(CircuitBreakerEvent(org_id=org_id, project=project, agent_name="billing", resource=resource,
                                    prev_state="closed" if state == "open" else "open", new_state=state,
                                    occurred_at=now - timedelta(minutes=4 - i))
-               for i, (project, state) in enumerate(transitions))
+               for i, (project, resource, state) in enumerate(transitions))
     await db.commit()
 
     for params, projects in [({}, ["prod", "staging"]), ({"project": "prod"}, ["prod"]),

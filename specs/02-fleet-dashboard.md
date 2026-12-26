@@ -249,7 +249,7 @@ List all agents seen in the time window with summary stats.
 }
 ```
 
-`circuit_breaker_state` reflects the most recent `CircuitBreakerEvent.new_state` for this agent in this project.
+`circuit_breaker_state` is the worst (`open`, then `half_open`, then `closed`) of the most recent `CircuitBreakerEvent.new_state` of each `resource` for this agent in this project.
 
 ---
 

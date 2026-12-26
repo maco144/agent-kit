@@ -34,6 +34,8 @@ from app.schemas import (
 router = APIRouter(prefix="/v1/metrics", tags=["metrics"])
 
 _DEFAULT_WINDOW_HOURS = 24
+# Worst first. Ingest stores any state a client sends: an unknown one (2) must not pass for closed.
+_CB_STATE_RANK = {"open": 0, "half_open": 1, "closed": 3}
 
 
 def _parse_window(
@@ -317,12 +319,15 @@ async def get_agents(
         if a["last_bucket"] is None or row.bucket > a["last_bucket"]:
             a["last_bucket"] = row.bucket
 
-    # Get most recent CB state per (agent_name, project)
+    # Each provider has its own breaker: take the latest state of each, then show the worst per (agent_name, project)
     cb_q = select(CircuitBreakerEvent).where(CircuitBreakerEvent.org_id == org.id)
     if project:
         cb_q = cb_q.where(CircuitBreakerEvent.project == project)
     cb_result = await db.execute(cb_q.order_by(CircuitBreakerEvent.occurred_at))
-    latest_cb = {(ev.agent_name, ev.project): ev.new_state for ev in cb_result.scalars()}
+    latest_cb = {(ev.agent_name, ev.project, ev.resource): ev.new_state for ev in cb_result.scalars()}
+    cb_states: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for (agent_name, proj, _), state in latest_cb.items():
+        cb_states[(agent_name, proj)].add(state)
 
     agents = []
     for (agent_name, proj), a in sorted(agg.items()):
@@ -338,7 +343,9 @@ async def get_agents(
             total_cost_usd=round(cost, 6),
             avg_cost_per_run_usd=round(cost / n, 6) if n > 0 else 0.0,
             avg_turns=round(a["total_turns"] / n, 2) if n > 0 else 0.0,
-            circuit_breaker_state=latest_cb.get((agent_name, proj), "closed"),
+            circuit_breaker_state=min(
+                cb_states[(agent_name, proj)], key=lambda s: (_CB_STATE_RANK.get(s, 2), s), default="closed"
+            ),
             last_seen=a["last_bucket"],
         ))
 
