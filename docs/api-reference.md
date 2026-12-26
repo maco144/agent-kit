@@ -570,9 +570,10 @@ Update a rule. All fields are optional.
 Setting `muted_until` suppresses notifications until that time.
 
 - `cost_anomaly` and `error_rate`: the rule is still checked, and its alerts are recorded and resolved, but nothing is sent. The first check after the mute sends what is left: "resolved" for an alert that was sent before the mute and cleared during it, and an alert for a problem that began during the mute and is still going on, unless you acknowledged it. A problem that began and cleared during the mute is only recorded. A disabled rule sends nothing until it is enabled again.
+- `circuit_breaker_open`: the same, for each circuit breaker. If the rule is disabled, a breaker that closes still resolves its alert, and "resolved" goes out once the rule is enabled again. A breaker that opens while the rule is disabled is not recorded.
 - Other types: something that would set off the rule during the mute is not recorded and sends no alert, also not later. The "resolved" message of a `budget_exceeded` alert is still sent during the mute.
 
-Changing the `config` of a `cost_anomaly`, `error_rate` or `circuit_breaker_open` rule resolves its open alert (for `circuit_breaker_open`, the alerts of all its breakers), so the rule can alert for the new config. For `cost_anomaly` and `error_rate` this includes an acknowledged alert. The `alert.resolved` message goes out at once, or after the mute if the rule is muted. Sending the same `config` again changes nothing.
+Changing the `config` of a `cost_anomaly`, `error_rate` or `circuit_breaker_open` rule resolves its open alert (for `circuit_breaker_open`, the alerts of all its breakers), so the rule can alert for the new config. For `cost_anomaly` and `error_rate` this includes an acknowledged alert. The `alert.resolved` message goes out at once, or, if the rule is muted or disabled, once that is over. Sending the same `config` again changes nothing.
 
 #### DELETE /v1/alerts/rules/{id}
 

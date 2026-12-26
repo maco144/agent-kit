@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta
+from functools import partial
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,11 +25,14 @@ SEVERITY_ORDER = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 # The other types fire once per event or budget trip: a new one must alert even after an ack.
 POLLED_TYPES = ("cost_anomaly", "error_rate")
 
-# While their rule is muted, _notify holds their messages back until after the mute.
+# While their rule is muted or disabled, _notify holds their messages back until that is over.
 HELD_TYPES = (*POLLED_TYPES, "circuit_breaker_open")
 
 # What tells one circuit breaker from another. A rule keeps one alert per breaker; the alert's context names it.
 BREAKER_KEYS = ("agent_name", "project", "resource")
+
+# An alert that was held back and is still wanted: an acknowledged one no longer is.
+HELD_ALERT = (AlertFiring.state == "firing", AlertFiring.held_event == "alert.firing")
 
 
 # ---------------------------------------------------------------------------
@@ -48,6 +53,16 @@ async def evaluate_all_rules(db: AsyncSession) -> None:
         # First, so it does not follow the rule's next alert; and apart, so a failure there does not repeat it
         await _with_locked_rule(rule_id, _held_resolved, db)
         await _with_locked_rule(rule_id, _check_condition, db)
+
+    held_alerts = await db.execute(
+        select(AlertFiring.rule_id, AlertFiring.id)
+        .join(AlertRule, AlertRule.id == AlertFiring.rule_id)
+        .where(AlertRule.type == "circuit_breaker_open", AlertRule.enabled == True, *HELD_ALERT)  # noqa: E712
+        .order_by(AlertFiring.fired_at)
+    )
+    for rule_id, firing_id in held_alerts.all():
+        # One by one: each is read again just before its send, and its breaker may have closed by then
+        await _with_locked_rule(rule_id, partial(_held_alert, firing_id), db)
 
 
 async def _with_locked_rule(
@@ -76,8 +91,8 @@ async def _with_locked_rule(
 
 async def _alert_sent(alert: Message, db: AsyncSession) -> list[Message]:
     """
-    Record that a polled rule's alert is out. If update_rule resolved it during the send, it left the "resolved"
-    message to us: sent from there, it could arrive before the alert and leave an incident open.
+    Record that the worker's alert is out. If it was resolved during the send, the "resolved" message was left
+    to us: sent earlier, it could arrive before the alert and leave an incident open.
     """
     firing = await db.scalar(
         select(AlertFiring)
@@ -98,7 +113,7 @@ async def _check_condition(rule: AlertRule, db: AsyncSession) -> list[Message]:
         return await _eval_cost_anomaly(rule, db)
     if rule.type == "error_rate":
         return await _eval_error_rate(rule, db)
-    return []  # circuit_breaker_open is event-driven
+    return []  # circuit_breaker_open is event-driven; _held_alert sends what a mute held back
 
 
 @asynccontextmanager
@@ -148,7 +163,8 @@ async def resolve_circuit_breaker(
     db: AsyncSession,
 ) -> None:
     """Resolve this breaker's circuit_breaker_open alerts when it transitions to closed."""
-    rules = await _matching_cb_rules(org_id, agent_name, project, resource, db)
+    # Disabled rules too: no later event would close the alert
+    rules = await _matching_cb_rules(org_id, agent_name, project, resource, db, disabled_too=True)
     breaker = {"agent_name": agent_name, "project": project, "resource": resource}
     for rule in rules:
         await notify(await resolve_active_firings(rule, db, breaker), db)
@@ -325,16 +341,18 @@ async def _update_firing_state(
 
 
 async def _notify(rule: AlertRule, firing: AlertFiring, event: str, db: AsyncSession) -> list[Message]:
-    """The event's message. While a rule of HELD_TYPES is muted, hold it: the first check after the mute sends it."""
+    """The event's message. While a rule of HELD_TYPES is muted or disabled, hold it for the first check after that."""
     if event == "alert.resolved" and firing.held_event == "alert.firing":
         firing.held_event = None  # nobody was told about the alert, or _alert_sent sends this after it
         return []
-    if rule.type in HELD_TYPES and rule.muted_until and rule.muted_until > datetime.utcnow():
+    muted = rule.muted_until and rule.muted_until > datetime.utcnow()
+    if rule.type in HELD_TYPES and (muted or not rule.enabled):
         firing.held_event = event
         return []
-    # A polled rule's alert stays held until _alert_sent: if the worker stops during the send, the next check repeats it
+    # The worker's alert stays held until _alert_sent: if the worker stops during the send, the next check repeats it
+    by_worker = rule.type in POLLED_TYPES or firing.held_event == "alert.firing"
     messages = await prepare(rule, firing, event, db)
-    firing.held_event = event if messages and event == "alert.firing" and rule.type in POLLED_TYPES else None
+    firing.held_event = event if messages and event == "alert.firing" and by_worker else None
     return messages
 
 
@@ -348,6 +366,14 @@ async def _held_resolved(rule: AlertRule, db: AsyncSession) -> list[Message]:
         .with_for_update(key_share=True, skip_locked=True)  # locked: ingest is sending it right now
     )
     return [m for firing in result.scalars().all() for m in await _notify(rule, firing, "alert.resolved", db)]
+
+
+async def _held_alert(firing_id: str, rule: AlertRule, db: AsyncSession) -> list[Message]:
+    """A breaker's alert that a mute held back, if the breaker is still open and nobody acknowledged it."""
+    firing = await db.scalar(
+        select(AlertFiring).where(AlertFiring.id == firing_id, *HELD_ALERT).execution_options(populate_existing=True)
+    )
+    return await _notify(rule, firing, "alert.firing", db) if firing else []
 
 
 async def _create_firing(rule: AlertRule, context: dict, db: AsyncSession) -> list[Message]:
@@ -370,7 +396,7 @@ async def _create_firing(rule: AlertRule, context: dict, db: AsyncSession) -> li
 
 async def _resolve_firing(rule: AlertRule, firing: AlertFiring, db: AsyncSession) -> list[Message]:
     """
-    Mark a firing as resolved; a muted rule of HELD_TYPES sends the message after the mute.
+    Mark a firing as resolved; a muted or disabled rule of HELD_TYPES sends the message later.
     audit_integrity_failure and tool_output_flagged never auto-resolve.
     """
     if rule.type in ("audit_integrity_failure", "tool_output_flagged"):
@@ -402,7 +428,14 @@ async def resolve_active_firings(rule: AlertRule, db: AsyncSession, breaker: dic
     """Resolve every active firing, or every one of the breaker: one left behind would suppress the next alert."""
     # Ingest keeps a firing locked while it sends that it is resolved. Leave it to ingest: waiting would hold up
     # a PATCH behind a slow webhook, and then send the same message again.
-    firings = await _active_firings(rule.id, db, breaker, unless_locked=True)
+    # The worker locks a held alert too, but only for a moment, to record that it is out. Try again then: a close that
+    # is skipped never comes back. No plain wait for the lock: two requests could deadlock.
+    for _ in range(20):
+        held = {firing.id for firing in await _active_firings(rule.id, db, breaker) if firing.held_event}
+        firings = await _active_firings(rule.id, db, breaker, unless_locked=True)
+        if held <= {firing.id for firing in firings}:
+            break
+        await asyncio.sleep(0.05)
     return [m for firing in firings for m in await _resolve_firing(rule, firing, db)]
 
 
@@ -425,6 +458,7 @@ async def _active_firings(
         select(AlertFiring)
         .where(AlertFiring.rule_id == rule_id, AlertFiring.state == "firing")
         .order_by(AlertFiring.fired_at.desc())
+        .execution_options(populate_existing=True)  # the worker may have sent it since this session read it
     )
     if breaker is not None:
         # In the query, not afterwards: locking another breaker's firing would make that breaker's close skip it
@@ -446,20 +480,16 @@ async def _matching_cb_rules(
     project: str,
     resource: str,
     db: AsyncSession,
+    disabled_too: bool = False,
 ) -> list[AlertRule]:
-    now = datetime.utcnow()
-    result = await db.execute(
-        select(AlertRule).where(
-            AlertRule.org_id == org_id,
-            AlertRule.type == "circuit_breaker_open",
-            AlertRule.enabled == True,  # noqa: E712
-        )
-    )
+    """Muted rules too: _notify holds their messages back."""
+    query = select(AlertRule).where(AlertRule.org_id == org_id, AlertRule.type == "circuit_breaker_open")
+    if not disabled_too:
+        query = query.where(AlertRule.enabled == True)  # noqa: E712
+    result = await db.execute(query)
     rules = list(result.scalars().all())
     matched = []
     for rule in rules:
-        if rule.muted_until and rule.muted_until > now:
-            continue
         cfg = rule.config
         if not _matches_wildcard(cfg.get("agent_name", "*"), agent_name):
             continue
