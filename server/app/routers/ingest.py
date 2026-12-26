@@ -12,7 +12,9 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.exc import StaleDataError
 
 from app.alerting.dispatch import Message
 from app.alerting.evaluator import (
@@ -46,6 +48,8 @@ logger = logging.getLogger("agentkit.cloud.ingest")
 # false tamper alert or hide an open breaker.
 RUN_EVENTS = ("run_start", "turn_complete", "run_complete", "run_error")
 MAX_INT32 = 2**31 - 1  # the most turns, or milliseconds, one run may add to the 64-bit totals
+# A deadlock, or a row that a parallel request changed or deleted: the same request may pass on retry
+RETRY_LATER = (OperationalError, StaleDataError)
 
 
 @router.post("", response_model=IngestResponse, status_code=status.HTTP_202_ACCEPTED)
@@ -94,6 +98,14 @@ async def ingest_events(
             unsent += messages
             if raw.get("event_type") == "audit_flush":
                 audit_run_ids.add(raw.get("run_id", ""))
+        except RETRY_LATER:
+            # Not the event's fault: answer so that the SDK sends the batch again. Repeats of the events already
+            # committed are skipped then, so record their alerts now.
+            logger.warning("Asking to retry a batch at %s event %s", raw.get("event_type"), raw.get("event_id"),
+                           exc_info=True)
+            await db.rollback()
+            await record_and_send(unsent, db)
+            raise HTTPException(status_code=503, detail="Busy: send the batch again.", headers={"Retry-After": "1"})
         except Exception:
             logger.warning("Skipped malformed %s event %s", raw.get("event_type"), raw.get("event_id"), exc_info=True)
             continue
@@ -146,7 +158,7 @@ def _turn_count(value: object) -> int:
 
 async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> tuple[bool, list[Message]]:
     """
-    Store a single event and handle type-specific processing. Returns whether it holds a metric row or alert rules,
+    Store a single event and handle type-specific processing. Returns whether it holds a run, metric row or alert rules,
     which the caller must release with a commit, and the messages of the alerts it recorded.
     """
     event_type = raw.get("event_type", "")
@@ -194,7 +206,8 @@ async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> tuple[bool
         return True, []
     elif event_type == "turn_complete":
         # As sent: an infinite cost must be refused, not read as a missing one
-        return await _handle_turn_complete({**raw, "payload": sent_payload}, org_id, occurred_at, db), []
+        await _handle_turn_complete({**raw, "payload": sent_payload}, org_id, occurred_at, db)
+        return True, []
     elif event_type == "run_error":
         await _handle_run_error(raw, org_id, occurred_at, db)
         return True, []
@@ -205,10 +218,12 @@ async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> tuple[bool
     return False, []
 
 
-async def _ensure_active_run(raw: dict, org_id: str, started_at: datetime, db: AsyncSession) -> ActiveRunCache:
+async def _ensure_active_run(
+    raw: dict, org_id: str, started_at: datetime, db: AsyncSession, lock: bool = False
+) -> ActiveRunCache:
     """The run's in-progress row, created from the event when there is none."""
     run_id = raw.get("run_id", "")
-    cache = await find_active_run(org_id, run_id, db)
+    cache = await find_active_run(org_id, run_id, db, lock=lock)
     if cache is None:
         start = raw.get("payload", {})
         if raw.get("event_type") != "run_start":  # only run_start names the model
@@ -223,7 +238,7 @@ async def _ensure_active_run(raw: dict, org_id: str, started_at: datetime, db: A
             started_at=started_at,
             prompt_hash=start.get("prompt_hash") or "",
         ).on_conflict_do_nothing())
-        cache = await find_active_run(org_id, run_id, db)
+        cache = await find_active_run(org_id, run_id, db, lock=lock)
         assert cache is not None
     return cache
 
@@ -307,7 +322,7 @@ async def _handle_run_complete(
     await _upsert_metric_snapshot(run_id, org_id, occurred_at, total_turns, success=True, db=db)
 
 
-async def _handle_turn_complete(raw: dict, org_id: str, occurred_at: datetime, db: AsyncSession) -> bool:
+async def _handle_turn_complete(raw: dict, org_id: str, occurred_at: datetime, db: AsyncSession) -> None:
     payload = raw.get("payload", {})
     cost_usd = float(payload.get("cost_usd") or 0.0)
     input_tokens = int(payload.get("input_tokens") or 0)
@@ -319,23 +334,27 @@ async def _handle_turn_complete(raw: dict, org_id: str, occurred_at: datetime, d
             or max(input_tokens, output_tokens) > MAX_CALL_TOKENS):
         raise ValueError(f"impossible cost or token count: {cost_usd}, {input_tokens}, {output_tokens}")
     # A run resumed after run_error sends no new run_start. Its new row starts at 0: the earlier
-    # cost is already in a metric snapshot, and the next snapshot adds only the new turns.
-    cache = await _ensure_active_run(raw, org_id, occurred_at, db)
-    booked = await record_activity(cache, datetime.utcnow(), db)
+    # cost is already in a metric snapshot, and the next snapshot adds only the new turns. Locked from the start:
+    # a parallel finish may delete the row first, and then this turn starts a new one, as after the finish.
+    cache = await _ensure_active_run(raw, org_id, occurred_at, db, lock=True)
+    await record_activity(cache, datetime.utcnow(), db)
     cache.turns_so_far += 1
     cache.input_tokens += input_tokens
     cache.output_tokens += output_tokens
     cache.cost_so_far_usd = max(0.0, cache.cost_so_far_usd + cost_usd)  # a correction cannot lower other runs' cost
-    return booked
 
 
-async def record_activity(cache: ActiveRunCache, now: datetime, db: AsyncSession) -> bool:
-    """Set the run's last activity: fleet budgets count it in this period. True if it wrote to a metric row."""
-    # Reload it: a parallel request that started later may have been here first
-    await find_active_run(cache.org_id, cache.run_id, db, lock=True)
-    booked = await book_earlier_days(cache, now, db)
+async def lock_active_run(cache: ActiveRunCache, db: AsyncSession) -> None:
+    """Reload the run's row and lock it. StaleDataError if a parallel request has finished the run meanwhile."""
+    if await find_active_run(cache.org_id, cache.run_id, db, lock=True) is None:
+        raise StaleDataError(f"run {cache.run_id} was finished by a parallel request")
+
+
+async def record_activity(cache: ActiveRunCache, now: datetime, db: AsyncSession) -> None:
+    """Set the run's last activity: fleet budgets count it in this period."""
+    await lock_active_run(cache, db)  # a parallel request that started later may have been here first
+    await book_earlier_days(cache, now, db)
     cache.last_event_at = max(now, cache.last_event_at or now)
-    return booked
 
 
 async def book_earlier_days(cache: ActiveRunCache, now: datetime, db: AsyncSession) -> bool:
@@ -344,8 +363,7 @@ async def book_earlier_days(cache: ActiveRunCache, now: datetime, db: AsyncSessi
     today = period_start("daily", now)
     if (cache.last_event_at or cache.started_at) >= today:
         return False
-    # Reload it: a parallel request may have just done this
-    await find_active_run(cache.org_id, cache.run_id, db, lock=True)
+    await lock_active_run(cache, db)  # a parallel request may have just done this
     last_active = cache.last_event_at or cache.started_at  # release 0.5.2 did not record SDK turns' time
     if last_active >= today:
         return False
@@ -362,7 +380,7 @@ async def rename_run(cache: ActiveRunCache, agent_name: str, db: AsyncSession) -
     counts on the day before the last activity, also when the run began earlier. True if it wrote to metric rows."""
     if agent_name == cache.agent_name:
         return False
-    await find_active_run(cache.org_id, cache.run_id, db, lock=True)
+    await lock_active_run(cache, db)
     booked, old_name = cache.booked_cost_usd, cache.agent_name
     cache.agent_name = agent_name
     if not booked or cache.last_event_at is None or agent_name == old_name:

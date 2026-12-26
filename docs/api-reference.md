@@ -66,7 +66,7 @@ Payload shapes by `event_type`:
 {"accepted": 5, "message": "ok"}
 ```
 
-A line that is not a JSON object, or an event that cannot be stored (such as a `turn_complete` whose `cost_usd` is infinite, `NaN` or, without `reconciliation`, negative, or with a token count that is negative or above 2147483647), is skipped and logged on the server; the rest of the batch is kept and `accepted` counts it. `message` says how many lines were skipped. If no line is a JSON object the answer is `400`.
+A line that is not a JSON object, or an event that cannot be stored (such as a `turn_complete` whose `cost_usd` is infinite, `NaN` or, without `reconciliation`, negative, or with a token count that is negative or above 2147483647), is skipped and logged on the server; the rest of the batch is kept and `accepted` counts it. `message` says how many lines were skipped. If no line is a JSON object the answer is `400`. If the batch meets a concurrent write it cannot finish, such as a deadlock, the answer is `503` with `Retry-After`: send the whole batch again. Events already stored are recognized by `event_id` and not counted twice.
 
 ---
 
@@ -95,7 +95,7 @@ export OTEL_RESOURCE_ATTRIBUTES="agentkit.project=support"
 | `400` | Body isn't a decodable OTLP export |
 | `401` | Missing or invalid API key |
 | `415` | Content type other than protobuf or JSON |
-| `503` | Concurrent write to the same run — exporters retry automatically |
+| `503` | Concurrent write to the same run, such as a span that arrives while another request finishes its run — exporters retry automatically |
 
 ---
 

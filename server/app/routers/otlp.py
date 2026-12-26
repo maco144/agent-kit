@@ -12,6 +12,7 @@ from app.database import get_db
 from app.models import Organization
 from app.otlp.assembler import assemble
 from app.otlp.decode import JSON, PROTOBUF, DecodeError, decode_request, encode_response
+from app.routers.ingest import RETRY_LATER
 
 router = APIRouter(tags=["otlp"])
 
@@ -41,8 +42,8 @@ async def export_traces(
 
     try:
         await assemble(batch.spans, org.id, db)
-    except IntegrityError:
-        # Another request extended the same run concurrently; exporters retry 5xx.
+    except (IntegrityError, *RETRY_LATER):
+        # Another request extended or finished the same run concurrently; exporters retry 503, not 500.
         await db.rollback()
         return Response(status_code=503, headers={"Retry-After": "1"})
 
