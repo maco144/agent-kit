@@ -229,7 +229,13 @@ metadata:
   name: agentkit-server
 spec:
   replicas: 2
+  selector:
+    matchLabels:
+      app: agentkit-server
   template:
+    metadata:
+      labels:
+        app: agentkit-server
     spec:
       initContainers:
         - name: migrate
