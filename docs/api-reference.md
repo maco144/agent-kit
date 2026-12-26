@@ -575,6 +575,8 @@ Setting `muted_until` suppresses notifications until that time.
 
 Changing the `config` of a `cost_anomaly`, `error_rate` or `circuit_breaker_open` rule resolves its open alert (for `circuit_breaker_open`, the alerts of all its breakers), so the rule can alert for the new config. For `cost_anomaly` and `error_rate` this includes an acknowledged alert. The `alert.resolved` message goes out at once, or, if the rule is muted or disabled, once that is over. Sending the same `config` again changes nothing.
 
+Pointing a `budget_exceeded` rule at another budget resolves the open alert for the old one, and its `alert.resolved` message goes out at once, also during a mute; a disabled rule sends nothing. The alert stays open if the new `budget_id` still covers its budget, for example `*`, and that budget is still over its limit. A rule pointed at a budget that is already over its limit stays quiet until the next trip.
+
 #### DELETE /v1/alerts/rules/{id}
 
 Delete a rule and all its associated `AlertFiring` records.

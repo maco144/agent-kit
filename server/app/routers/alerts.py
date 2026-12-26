@@ -204,7 +204,7 @@ async def update_rule(
     for ch_id in body.channel_ids or []:
         await _get_channel_or_404(ch_id, org.id, db)
 
-    # First, so a request that also changes the config sends nothing during its own mute
+    # First, so a request that also changes the config sends nothing during its own mute (budget rules still do)
     if body.muted_until is not None:
         rule.muted_until = naive_utc(body.muted_until)
     # Enabling comes before the message below, disabling after it: held back, it would go to the new channels
@@ -215,7 +215,7 @@ async def update_rule(
     # Resolve it before changing the rule: the message names the old agent and goes to the old channels.
     messages = []
     if body.config is not None and body.config != rule.config:
-        messages = await resolve_for_new_config(rule, db)
+        messages = await resolve_for_new_config(rule, body.config, db)
 
     if body.name is not None:
         rule.name = body.name
