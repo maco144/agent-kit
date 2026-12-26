@@ -317,16 +317,12 @@ async def get_agents(
         if a["last_bucket"] is None or row.bucket > a["last_bucket"]:
             a["last_bucket"] = row.bucket
 
-    # Get most recent CB state per agent
-    cb_result = await db.execute(
-        select(CircuitBreakerEvent)
-        .where(CircuitBreakerEvent.org_id == org.id)
-        .order_by(CircuitBreakerEvent.occurred_at.desc())
-    )
-    cb_events = list(cb_result.scalars().all())
-    latest_cb: dict[str, str] = {}  # agent_name -> current state
-    for ev in reversed(cb_events):
-        latest_cb[ev.agent_name] = ev.new_state
+    # Get most recent CB state per (agent_name, project)
+    cb_q = select(CircuitBreakerEvent).where(CircuitBreakerEvent.org_id == org.id)
+    if project:
+        cb_q = cb_q.where(CircuitBreakerEvent.project == project)
+    cb_result = await db.execute(cb_q.order_by(CircuitBreakerEvent.occurred_at))
+    latest_cb = {(ev.agent_name, ev.project): ev.new_state for ev in cb_result.scalars()}
 
     agents = []
     for (agent_name, proj), a in sorted(agg.items()):
@@ -342,7 +338,7 @@ async def get_agents(
             total_cost_usd=round(cost, 6),
             avg_cost_per_run_usd=round(cost / n, 6) if n > 0 else 0.0,
             avg_turns=round(a["total_turns"] / n, 2) if n > 0 else 0.0,
-            circuit_breaker_state=latest_cb.get(agent_name, "closed"),
+            circuit_breaker_state=latest_cb.get((agent_name, proj), "closed"),
             last_seen=a["last_bucket"],
         ))
 
