@@ -30,8 +30,8 @@ HELD_TYPES = (*POLLED_TYPES, "circuit_breaker_open")
 # What tells one circuit breaker from another. A rule keeps one alert per breaker; the alert's context names it.
 BREAKER_KEYS = ("agent_name", "project", "resource")
 
-# The held_event of a breaker alert that ingest is sending right now. The worker sends it only if ingest stopped before
-# it was out, so after longer than a batch of slow webhooks takes.
+# The held_event of an alert that ingest is sending, or will once its batch is stored. After the limit, ingest must have
+# stopped, and the worker takes over.
 SENDING = "alert.sending"
 SENDING_LIMIT = timedelta(minutes=10)
 
@@ -58,7 +58,7 @@ async def evaluate_all_rules(db: AsyncSession) -> None:
     held_alerts = await db.execute(
         select(AlertFiring.rule_id, AlertFiring.id)
         .join(AlertRule, AlertRule.id == AlertFiring.rule_id)
-        .where(AlertRule.type == "circuit_breaker_open", AlertRule.enabled == True, *_unsent_alert())  # noqa: E712
+        .where(AlertRule.type.not_in(POLLED_TYPES), AlertRule.enabled == True, *_unsent_alert())  # noqa: E712
         .order_by(AlertFiring.fired_at)
     )
     for rule_id, firing_id in held_alerts.all():
@@ -91,9 +91,28 @@ async def record_and_send(messages: list[Message], db: AsyncSession) -> None:
     """Commit what the messages are about, then send them in order, without holding a lock."""
     await db.commit()  # if this fails, nothing was sent
     for message in messages:
-        await commit_and_send([message], db)
-        if message.event == "alert.firing":
+        if message.event != "alert.firing":
+            await commit_and_send([message], db)
+        elif await _still_wanted(message, db):
+            await commit_and_send([message], db)
             await commit_and_send(await _alert_sent(message, db), db)
+
+
+async def _still_wanted(alert: Message, db: AsyncSession) -> bool:
+    """
+    Whether to send the alert now: slow messages before it can take minutes. One that is skipped stays held, so the
+    worker sends it after a mute.
+    """
+    row = (await db.execute(
+        select(AlertRule, AlertFiring)
+        .join(AlertFiring, AlertFiring.rule_id == AlertRule.id)
+        .where(AlertFiring.id == alert.payload["alert_id"])
+        .execution_options(populate_existing=True)
+    )).one_or_none()
+    if row is None:  # deleted with its rule
+        return False
+    rule, firing = row
+    return rule.enabled and not _is_muted(rule) and firing.state != "acked" and firing.held_event is not None
 
 
 async def _alert_sent(alert: Message, db: AsyncSession) -> list[Message]:
@@ -354,7 +373,9 @@ async def _update_firing_state(
 
 async def _notify(rule: AlertRule, firing: AlertFiring, event: str, db: AsyncSession) -> list[Message]:
     """The event's message. While a rule of HELD_TYPES is muted or disabled, hold it for the first check after that."""
-    if event == "alert.resolved" and firing.held_event in ("alert.firing", SENDING):
+    if event == "alert.resolved" and firing.held_event == SENDING:
+        return []  # _alert_sent sends this after the alert or, if ingest stopped, _held_resolved does
+    if event == "alert.resolved" and firing.held_event == "alert.firing":
         firing.held_event = None  # nobody was told about the alert, or _alert_sent sends this after it
         return []
     if rule.type in HELD_TYPES and (_is_muted(rule) or not rule.enabled):
@@ -364,7 +385,7 @@ async def _notify(rule: AlertRule, firing: AlertFiring, event: str, db: AsyncSes
     by_worker = rule.type in POLLED_TYPES or firing.held_event is not None
     messages = await prepare(rule, firing, event, db)
     firing.held_event = None
-    if messages and event == "alert.firing" and rule.type in HELD_TYPES:
+    if messages and event == "alert.firing":
         firing.held_event = event if by_worker else SENDING
     return messages
 
@@ -378,21 +399,30 @@ async def _held_resolved(rule: AlertRule, db: AsyncSession) -> list[Message]:
         select(AlertFiring).where(
             AlertFiring.rule_id == rule.id,
             AlertFiring.state == "resolved",
-            AlertFiring.held_event.is_not(None),
+            or_(AlertFiring.held_event == "alert.resolved", _sender_stopped()),
         )
         .execution_options(populate_existing=True)  # clearing a stale held_event would save nothing, and send it again
     )
-    return [m for firing in result.scalars().all() for m in await _notify(rule, firing, "alert.resolved", db)]
+    messages: list[Message] = []
+    for firing in result.scalars().all():
+        firing.held_event = "alert.resolved"  # also if ingest stopped: its alert may have reached a channel
+        messages += await _notify(rule, firing, "alert.resolved", db)
+    return messages
+
+
+def _sender_stopped() -> ColumnElement[bool]:
+    return and_(AlertFiring.held_event == SENDING, AlertFiring.fired_at < datetime.utcnow() - SENDING_LIMIT)
 
 
 def _unsent_alert() -> tuple[ColumnElement[bool], ...]:
     """An alert that a mute held back, or whose sender stopped, and that is still wanted: an acknowledged one is not."""
-    stopped = and_(AlertFiring.held_event == SENDING, AlertFiring.fired_at < datetime.utcnow() - SENDING_LIMIT)
-    return AlertFiring.state == "firing", or_(AlertFiring.held_event == "alert.firing", stopped)
+    return AlertFiring.state == "firing", or_(AlertFiring.held_event == "alert.firing", _sender_stopped())
 
 
 async def _held_alert(firing_id: str, rule: AlertRule, db: AsyncSession) -> list[Message]:
-    """A breaker's alert that is not sent yet, if the breaker is still open and nobody acknowledged it."""
+    """An event-driven alert that is not sent yet, if it is still open and nobody acknowledged it."""
+    if _is_muted(rule):
+        return []
     firing = await db.scalar(
         select(AlertFiring).where(AlertFiring.id == firing_id, *_unsent_alert()).execution_options(populate_existing=True)
     )

@@ -232,7 +232,7 @@ A background worker process runs the evaluation loop.
 
 **`circuit_breaker_open`** rules are event-driven too, with one `AlertFiring` per breaker (agent, project and resource). While such a rule is muted, opens and closes are recorded and their messages kept in `held_event`; the loop sends what still applies after the mute. A close is also recorded while the rule is disabled, and its message is sent once the rule is enabled again. A close also resolves the breaker's `acked` firings without `resolved_at`; these do not stop a new alert.
 
-**Event-driven alerts are saved before they are sent.** Ingest locks the rules, records the firing, commits, and sends once the batch is stored, so a slow channel holds up neither a rule change nor the loop. If a breaker's alert is resolved during its send, its "resolved" message goes out right after it.
+**Event-driven alerts are saved before they are sent.** Ingest locks the rules, records the firing, commits, and sends once the batch is stored, so a slow channel holds up neither a rule change nor the loop. If a breaker's alert is resolved during its send, its "resolved" message goes out right after it. An alert that ingest did not finish sending within 10 minutes is sent by the loop.
 
 ---
 

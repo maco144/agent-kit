@@ -846,13 +846,24 @@ async def test_a_broken_breaker_rule_does_not_stop_the_others(sessions, sent):
     assert await alerts(sessions, rules["broken"]) == []
 
 
-async def test_the_worker_sends_a_breaker_alert_only_if_ingest_stopped(sessions, sent, monkeypatch):
+@pytest.mark.parametrize(("event", "closes", "repeated"), [
+    (breaker("open"), False, "firing"), (breaker("open"), True, "resolved"), (flagged_event("a"), False, "firing"),
+], ids=["breaker", "closed breaker", "flagged"])
+async def test_the_worker_takes_over_an_alert_only_if_ingest_stopped(
+    sessions, sent, monkeypatch, event, closes, repeated
+):
     rule = await add_breaker_rule(sessions)
+    async with sessions() as db:
+        await db.execute(update(AlertRule).values(type="circuit_breaker_open" if "circuit" in event["event_type"]
+                                                  else "tool_output_flagged"))
+        await db.commit()
     async with asyncio.timeout(30):
         with monkeypatch.context() as patch:
             reached, _ = pause_after(patch, dispatch, "send_to_channel")
-            stopped = asyncio.create_task(ingest(sessions, rule.org_id, breaker("open")))
+            stopped = asyncio.create_task(ingest(sessions, rule.org_id, event))
             await reached.wait()
+        if closes:
+            await ingest(sessions, rule.org_id, breaker("closed"))
         await worker.run_cycle()
         assert sent == [("rule", "firing")]  # ingest is still sending it
         stopped.cancel()
@@ -865,8 +876,35 @@ async def test_the_worker_sends_a_breaker_alert_only_if_ingest_stopped(sessions,
         for _ in range(2):
             await worker.run_cycle()
 
+    assert sent == [("rule", repeated)]
+    assert await alerts(sessions, rule) == [("a", "resolved" if closes else "firing")]
+
+
+@pytest.mark.parametrize("change", ["delete", "mute", "acknowledge"])
+async def test_an_alert_that_waits_behind_a_slow_one_is_sent_only_if_still_wanted(sessions, sent, monkeypatch, change):
+    rule = await add_breaker_rule(sessions, agent="*")
+    async with asyncio.timeout(30), asyncio.TaskGroup() as tasks:
+        with monkeypatch.context() as patch:
+            reached, resume = pause_after(patch, dispatch, "send_to_channel")
+            tasks.create_task(ingest(sessions, rule.org_id, breaker("open", "a"), breaker("open", "b")))
+            await reached.wait()
+        if change == "delete":
+            await delete_rule(sessions, rule)
+        async with sessions() as db:
+            if change == "mute":
+                await db.execute(update(AlertRule).values(muted_until=datetime.utcnow() + timedelta(hours=1)))
+            if change == "acknowledge":
+                await db.execute(update(AlertFiring).values(state="acked", acked_at=NOW))
+            await db.commit()
+        resume.set()
     assert sent == [("rule", "firing")]
-    assert await alerts(sessions, rule) == [("a", "firing")]
+
+    async with sessions() as db:  # the mute ends
+        await db.execute(update(AlertRule).values(muted_until=None))
+        await db.execute(update(AlertFiring).values(fired_at=datetime.utcnow() - evaluator.SENDING_LIMIT))
+        await db.commit()
+    await worker.run_cycle()
+    assert len(sent) == (2 if change == "mute" else 1)
 
 
 async def test_a_slow_breaker_message_does_not_lose_the_close_of_another_breaker(sessions, sent, monkeypatch):
