@@ -66,10 +66,26 @@ docker compose ps                      # service state and health
 docker compose logs -f worker          # alert/budget/retention cycles (60s)
 docker compose logs --tail 50 api
 
-git pull && docker compose up -d --build   # upgrade; the entrypoint migrates
 docker compose exec db pg_dump -U agentkit agentkit > ~/agentkit-$(date +%F).sql   # backup
 docker compose down                    # stop (the agentkit-db volume persists)
 ```
+
+### Upgrading
+
+Stop, back up, migrate, start. Each step runs only if the one before it worked:
+
+```bash
+cd /opt/agentkit/server
+git pull && docker compose build &&
+docker compose stop api worker &&
+docker compose exec db pg_dump -U agentkit agentkit > ~/agentkit-$(date +%F-%H%M).sql &&
+docker compose run --rm api true &&    # migrates and exits
+docker compose up -d
+```
+
+Do not use `docker compose up -d --build` to upgrade: it starts the worker while the API is still migrating, and the
+two can deadlock. If the backup or the migration fails, the API and worker stay down. See
+[Upgrading](self-hosting.md#upgrading) in the self-hosting guide.
 
 Checks worth running after any upgrade:
 
@@ -88,4 +104,4 @@ curl -fsS -H "Authorization: Bearer $K" http://127.0.0.1:8020/v1/audit/runs
 - The `agentkit-db` volume holds the audit chains that evidence bundles are built from. Back it up on the
   schedule you would want for auditor-facing records.
 - Rolling back: `docker compose down`, `git checkout <previous tag>`, `docker compose up -d --build`. Database
-  migrations are forward-only; take a `pg_dump` before upgrading if a downgrade might be needed.
+  migrations are forward-only: to go back past one, you also need the backup made during the upgrade.
