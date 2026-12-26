@@ -270,8 +270,8 @@ def _email_body(event: str, payload: dict) -> str:
     lines = [
         f"Rule:    {payload.get('rule_name', '')}",
         f"Type:    {payload.get('type', '')}",
-        f"Agent:   {payload.get('agent_name', '*')}",
-        f"Project: {payload.get('project', '*')}",
+        f"Agent:   {_one_line(payload.get('agent_name', '*'))}",
+        f"Project: {_one_line(payload.get('project', '*'))}",
         f"Event:   {event}",
         f"Fired:   {payload.get('fired_at', '')}",
     ]
@@ -292,12 +292,17 @@ def _breaker_name(payload: dict) -> str:
     """The breaker that a circuit breaker alert is about; empty for other alerts."""
     if payload.get("type") != "circuit_breaker_open":
         return ""
-    return f"{payload['agent_name']} / {payload['project']} / {payload['context']['resource']}"
+    return " / ".join(map(_one_line, (payload["agent_name"], payload["project"], payload["context"]["resource"])))
+
+
+def _one_line(name: Any) -> str:
+    """A name for people to read. It comes from ingested events: it may be empty or hold line breaks."""
+    return " ".join(str(name).split()) or "unnamed"
 
 
 def _slack_code(value: Any) -> str:
-    """As code. Names come from ingested events: escaped, so that none can mention a channel or add a link."""
-    return "`" + html.escape(str(value), quote=False).replace("`", "'") + "`"
+    """As code. Escaped, so that no name can mention a channel or add a link."""
+    return "`" + html.escape(_one_line(value), quote=False).replace("`", "'") + "`"
 
 
 def _build_payload(rule: AlertRule, firing: AlertFiring, event: str) -> dict:

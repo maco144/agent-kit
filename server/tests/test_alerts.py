@@ -827,11 +827,10 @@ async def test_breaker_messages_name_their_own_breaker(client, db, monkeypatch, 
 async def test_other_messages_still_name_what_the_rule_covers(client, db, org_and_key, monkeypatch):
     ch = await _make_channel(client, "email")
     rule = await _make_rule(client, "audit_integrity_failure", [ch["channel"]["id"]])
-    with patch("app.alerting.dispatch.send_to_channel", new_callable=AsyncMock) as send:
-        await fire_audit_integrity_failure(org_and_key[0].id, "billing", "prod", "run-1", db)
-        await db.commit()
+    messages = await fire_audit_integrity_failure(org_and_key[0].id, "billing", "prod", "run-1", db)
+    await db.commit()
 
-    sends = [c.args for c in send.await_args_list if c.args[2]["rule_name"] == rule["name"]]
+    sends = [(None, m.event, m.payload) for m in messages if m.payload["rule_name"] == rule["name"]]
     assert await _outgoing(sends, monkeypatch) == [
         "*Type:* `audit_integrity_failure` *Agent:* `*` *Project:* `*`",
         f"[agent-kit] ALERT: audit_integrity_failure — {rule['name']} (*)",
@@ -842,9 +841,20 @@ async def test_other_messages_still_name_what_the_rule_covers(client, db, org_an
 async def test_odd_breaker_names_do_not_break_a_message(monkeypatch):
     payload = {**_EMAIL_PAYLOAD, "agent_name": "R&D\nbot", "project": "`<!channel>`"}
     slack, subject, _ = await _outgoing([(None, "alert.firing", payload)], monkeypatch)
-    assert "`R&amp;D\nbot`" in slack
+    assert "`R&amp;D bot`" in slack
     assert "`'&lt;!channel&gt;'`" in slack
     assert "(R&D bot / `<!channel>` / anthropic)" in subject
+
+
+async def test_a_breaker_without_an_agent_name_is_shown_as_unnamed(monkeypatch):
+    from app.alerting.dispatch import _email_body
+
+    payload = {**_EMAIL_PAYLOAD, "agent_name": ""}  # the SDK's default
+    slack, subject, title = await _outgoing([(None, "alert.firing", payload)], monkeypatch)
+    assert "*Agent:* `unnamed`" in slack
+    assert "(unnamed / production / anthropic)" in subject
+    assert "(unnamed / production / anthropic)" in title
+    assert "Agent:   unnamed\n" in _email_body("alert.firing", payload)
 
 
 @pytest.mark.parametrize(("steps", "expected", "states"), [

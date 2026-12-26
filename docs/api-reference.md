@@ -912,7 +912,9 @@ A webhook channel receives a `POST` with this JSON when an alert fires (`alert.f
 }
 ```
 
-For `circuit_breaker_open`, `agent_name` and `project` are those of the breaker, also if the rule covers all agents or projects. Slack, the email subject and the PagerDuty title name the breaker's agent, project and resource too. For other types, both fields repeat the rule's `config`, with `*` if it does not set them; what set off the alert is in `context`.
+Creating or testing a channel sends the event `alert.test`, with `type` `test` and no `alert_id`.
+
+For `circuit_breaker_open`, `agent_name` and `project` are those of the breaker, also if the rule covers all agents or projects. `agent_name` is empty if the SDK reported none; the other channels then show `unnamed`. Slack, the email subject and the PagerDuty title name the breaker's agent, project and resource too. For other types, both fields repeat the rule's `config`, with `*` if it does not set them; what set off the alert is in `context`.
 
 ---
 
