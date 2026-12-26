@@ -222,7 +222,7 @@ add_trace_processor(AgentKitTraceProcessor(CloudReporter(project="support")))
 
 - Each Claude `observe()` call and each OpenAI trace is one run. Runs carry `harness` (`claude-agent-sdk` / `openai-agents`) in their `run_start` payload.
 - Claude cost is the SDK's own `total_cost_usd`, and each run counts only what it added to its session. OpenAI cost comes from agent-kit's pricing tables.
-- If you resume, continue or fork a Claude session, set that in the options before each query and pass those same options to `with_hooks()`. Otherwise the first run after a restart can count the whole session again.
+- If you resume, continue or fork a Claude session, build new options for each query, with that set, and pass them through `with_hooks()`. Otherwise the first run after a restart can count the whole session again.
 - Claude hooks without `observe()` record nothing — cost and completion come from the message stream.
 - The OpenAI processor records nothing while Agents SDK tracing is disabled. OpenAI's own trace exporter keeps running alongside it.
 - Adapters only observe: they never block tools, change outputs, or raise into your agent.

@@ -99,10 +99,12 @@ last one per `session_id` (the 10,000 most recent) and passes only the differenc
 
 - A lower total is used as it is: `/clear` restarted it.
 - A 0 on an error result, or a total that is not finite, is ignored and not remembered.
-- A resumed, continued or forked session starts from a saved total. A `UserPromptSubmit` or
-  `PreCompact` hook from `with_hooks(options)` sees that in `options`. If the total is not remembered,
-  the first result sends no correction and the estimate stays.
+- A resumed, continued or forked session starts from a saved total. The
+  `UserPromptSubmit` hook from `with_hooks(options)` sees that in `options`. If the total is not
+  remembered, the first result sends no correction and the estimate stays. So does the first result
+  of any session if the run used no tokens (`/cost` fires no hook).
 - The same holds for the first result after a run that ended without one: its total can include that run.
+- Only the first result in one `observe()` call counts; what later ones add counts in the next run.
 
 ## Claude Agent SDK mapping
 

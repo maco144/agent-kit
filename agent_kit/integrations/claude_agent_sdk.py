@@ -51,7 +51,7 @@ _HOOK_EVENTS = (
     "SubagentStop",
     "PreCompact",
 )
-_MAX_SESSION_TOTALS = 10_000
+_MAX_SESSION_TOTALS = 10_000  # a session dropped from these counts as new when it goes on
 
 
 class ClaudeAgentObserver:
@@ -98,8 +98,7 @@ class ClaudeAgentObserver:
         }
         for event, matchers in self.hooks().items():
             merged.setdefault(event, []).extend(matchers)
-        for event in ("UserPromptSubmit", "PreCompact"):  # a /compact prompt fires only the second
-            merged.setdefault(event, []).append(HookMatcher(hooks=[on_prompt]))
+        merged.setdefault("UserPromptSubmit", []).append(HookMatcher(hooks=[on_prompt]))
         options.hooks = merged
         if self._max_run_cost_usd is not None and getattr(options, "max_budget_usd", None) is None:
             options.max_budget_usd = self._max_run_cost_usd  # the SDK enforces per-run caps natively
@@ -211,12 +210,14 @@ class ClaudeAgentObserver:
     # Session totals
     # ------------------------------------------------------------------
 
-    def _own_cost(self, session_id: str, total: float | None) -> float | None:
+    def _own_cost(self, session_id: str, total: float | None, used_tokens: bool) -> float | None:
         """What this run added to its session's running total; None when that isn't known."""
         if total is None or not math.isfinite(total):
             return None
         with self._lock:
-            last = self._totals.get(session_id, 0.0)
+            # A run without tokens can't have added a new session's total: a local command such as
+            # /cost, which fires no prompt hook, came first in a resumed session.
+            last = self._totals.get(session_id, 0.0 if used_tokens else None)
             self._remember_total(session_id, total)
         if last is None:
             return None
@@ -228,10 +229,11 @@ class ClaudeAgentObserver:
             if session_id and session_id not in self._totals:
                 self._remember_total(session_id, None)
 
-    def _lose_total(self, session_id: str) -> None:
+    def _lose_total(self, session_id: str, observation: _Observation) -> None:
         """A run ended without a result, so the next total can include its cost."""
         with self._lock:
-            self._remember_total(session_id, None)
+            if self._sessions.get(session_id) is observation:  # else a newer run has taken over
+                self._remember_total(session_id, None)
 
     def _remember_total(self, session_id: str, total: float | None) -> None:
         self._totals.pop(session_id, None)
@@ -267,6 +269,7 @@ class _Observation:
         self._turn_usage: dict[str, Any] | None = None
         self._turn_tools: list[str] = []
         self._turn_open = False
+        self._used_tokens = False
 
     def on_message(self, message: Any) -> None:
         try:
@@ -305,16 +308,18 @@ class _Observation:
             self._turn_tools.extend(
                 block.name for block in message.content if type(block).__name__ == "ToolUseBlock"
             )
-        elif kind == "ResultMessage":
+        elif kind == "ResultMessage" and not self._finished:  # the next run counts what later ones add
             self.flush_turn()
             total = message.total_cost_usd
             if message.is_error:
                 detail = "; ".join(message.errors or []) or message.subtype
                 # The CLI can report 0 after a crash, whatever the run spent: then the estimate stays
-                cost = self._observer._own_cost(message.session_id, total or None)
+                cost = self._observer._own_cost(
+                    message.session_id, total or None, self._used_tokens
+                )
                 self._recorder.error(self.run_id, "ResultError", detail, harness_cost_usd=cost or None)
             else:
-                cost = self._observer._own_cost(message.session_id, total)
+                cost = self._observer._own_cost(message.session_id, total, self._used_tokens)
                 self._recorder.complete(
                     self.run_id, num_turns=message.num_turns, harness_cost_usd=cost
                 )
@@ -324,6 +329,7 @@ class _Observation:
         if not self._turn_open:
             return
         usage = self._turn_usage or {}
+        self._used_tokens |= bool(usage.get("input_tokens") or usage.get("output_tokens"))
         cost = self._recorder.llm_turn(
             self.run_id,
             self._turn_model,
@@ -345,7 +351,7 @@ class _Observation:
             return
         self._finished = True
         if self._session_id:
-            self._observer._lose_total(self._session_id)
+            self._observer._lose_total(self._session_id, self)
         try:
             self.flush_turn()
             if not self._started:
