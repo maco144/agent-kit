@@ -207,6 +207,9 @@ async def update_rule(
     # First, so a request that also changes the config sends nothing during its own mute
     if body.muted_until is not None:
         rule.muted_until = naive_utc(body.muted_until)
+    # Enabling comes before the message below, disabling after it: held back, it would go to the new channels
+    if body.enabled:
+        rule.enabled = True
 
     # An alert for the old config would block the first one for the new config.
     # Resolve it before changing the rule: the message names the old agent and goes to the old channels.
