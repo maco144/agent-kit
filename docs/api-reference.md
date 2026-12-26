@@ -52,7 +52,7 @@ Payload shapes by `event_type`:
 |---|---|
 | `run_start` | `model`, `prompt_hash` |
 | `turn_complete` | `turn_index`, `input_tokens`, `output_tokens`, `cost_usd`, `duration_ms`, `tool_names`, optional `reconciliation` |
-| `run_complete` | `total_cost_usd`, `total_tokens`, `total_turns`, `audit_root_hash` |
+| `run_complete` | `total_cost_usd`, `total_tokens`, `total_turns`, `audit_root_hash`, optional `provider` |
 | `run_error` | `error_type`, `error_message`, `turn_count` |
 | `circuit_state_change` | `resource`, `prev_state`, `new_state`, `failure_count` |
 | `audit_flush` | `final_root_hash`, `event_count`, `events[]` |
@@ -542,7 +542,7 @@ Rule types and their `config` fields:
 
 | Type | Config fields | Trigger |
 |---|---|---|
-| `circuit_breaker_open` | `agent_name`, `project`, `resource` (each optional, exact or `*`) | Event-driven: fires when a matching breaker opens, resolves when that breaker closes. One alert per agent, project and resource |
+| `circuit_breaker_open` | `agent_name`, `project`, `resource` (each optional, exact or `*`) | Event-driven: fires when a matching breaker opens, resolves when that breaker closes or a run of that agent and project completes with that `provider` in its `run_complete`. One alert per agent, project and resource |
 | `audit_integrity_failure` | `agent_name` (optional) | Event-driven, immediate |
 | `cost_anomaly` | `threshold_usd` (float), `window_hours` (int) | Polled every 60s |
 | `error_rate` | `threshold_pct` (float), `window_hours` (int), `min_runs` (int) | Polled every 60s |
@@ -622,7 +622,7 @@ Acknowledge a firing alert.
 
 Sets `state = "acked"`. The alert remains visible until resolved.
 
-An acknowledged `cost_anomaly` or `error_rate` alert does not repeat while its condition holds. When the condition clears, it resolves, and the rule can fire again. For the other types, a new event alerts even after an acknowledgement. An acknowledged `circuit_breaker_open` alert resolves, and sends its `alert.resolved` message, when its breaker closes.
+An acknowledged `cost_anomaly` or `error_rate` alert does not repeat while its condition holds. When the condition clears, it resolves, and the rule can fire again. For the other types, a new event alerts even after an acknowledgement. An acknowledged `circuit_breaker_open` alert resolves, and sends its `alert.resolved` message, when its breaker closes or a run that names its provider completes.
 
 ---
 

@@ -770,6 +770,34 @@ async def test_each_breaker_of_a_rule_has_its_own_alert(client, db, change):
         ("firing", first), ("firing", second), ("resolved", first), ("firing", third), ("resolved", second)]
 
 
+async def _run_ends(client, breaker: dict, event_type: str, payload: dict) -> None:
+    event = {
+        "event_id": str(uuid.uuid4()), "event_type": event_type, "run_id": str(uuid.uuid4()),
+        "agent_name": breaker["agent_name"], "project": breaker["project"],
+        "occurred_at": datetime.utcnow().isoformat(), "payload": payload,
+    }
+    resp = await client.post("/v1/events", content=ndjson_body([event]), headers=_ingest_headers())
+    assert resp.status_code == 202
+
+
+@pytest.mark.parametrize("event_type, payload, closes", [
+    ("run_complete", {"total_turns": 1, "provider": "anthropic"}, True),
+    ("run_complete", {"total_turns": 1, "provider": "openai"}, False),  # another provider's breaker
+    ("run_complete", {"total_turns": 1}, False),  # older SDKs and the Claude Agent SDK adapter
+    ("run_complete", {"total_turns": 1, "provider": ["anthropic"]}, False),
+    ("run_error", {"turn_count": 1, "provider": "anthropic"}, False),
+])
+async def test_a_completed_run_closes_the_alert_of_its_providers_breaker(client, db, event_type, payload, closes):
+    ch = await _make_channel(client, "email")
+    rule = await _make_rule(client, "circuit_breaker_open", [ch["channel"]["id"]])
+    with patch("app.alerting.dispatch.send_to_channel", new_callable=AsyncMock) as send:
+        await _breaker_opens(client, BREAKER)  # the run that opened it ended without a closed transition
+        await _breaker_opens(client, {**BREAKER, "agent_name": "support"})
+        await _run_ends(client, BREAKER, event_type, payload)
+    assert [f.state for f in await _firings(db, rule["id"])] == ["resolved" if closes else "firing", "firing"]
+    assert [c.args[1] for c in send.await_args_list][2:] == (["alert.resolved"] if closes else [])
+
+
 async def _outgoing(sends: list, monkeypatch) -> list[str]:
     """The Slack fields, email subject and PagerDuty title of each send, one text per message."""
     from app.alerting import dispatch

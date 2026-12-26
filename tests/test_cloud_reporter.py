@@ -125,6 +125,14 @@ async def test_reporter_enqueues_on_run_complete():
     assert event.event_type == EventType.RUN_COMPLETE
     assert event.payload["audit_root_hash"] == "abc123"
     assert event.payload["total_cost_usd"] == 0.001
+    assert "provider" not in event.payload
+
+
+@pytest.mark.asyncio
+async def test_run_complete_names_the_provider():
+    reporter = make_reporter()
+    await reporter.on_run_complete(run_id="r1", result=make_result(), provider="openai")
+    assert reporter._queue.get_nowait().payload["provider"] == "openai"
 
 
 @pytest.mark.asyncio
