@@ -21,6 +21,9 @@ SEVERITY_ORDER = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 # The other types fire once per event or budget trip: a new one must alert even after an ack.
 POLLED_TYPES = ("cost_anomaly", "error_rate")
 
+# While their rule is muted, _notify holds their messages back until after the mute.
+HELD_TYPES = (*POLLED_TYPES, "circuit_breaker_open")
+
 
 # ---------------------------------------------------------------------------
 # Background worker entry point
@@ -42,8 +45,7 @@ async def evaluate_all_rules(db: AsyncSession) -> None:
     for rule in rules:
         # First, so it does not follow the rule's next alert; and apart, so a failure there does not repeat it
         async with rule_savepoint(rule, db):
-            for firing in await _held_resolved(rule.id, db):
-                await _notify(rule, firing, "alert.resolved", db)
+            await _send_held_resolved(rule, db)
         async with rule_savepoint(rule, db):
             if rule.type == "cost_anomaly":
                 await _eval_cost_anomaly(rule, db)
@@ -79,6 +81,7 @@ async def fire_circuit_breaker_open(
     """Trigger circuit_breaker_open alert when CB transitions to open."""
     rules = await _matching_cb_rules(org_id, agent_name, project, resource, db)
     for rule in rules:
+        await _send_held_resolved(rule, db)  # the mute may have ended since the worker's last check
         ctx = {
             "agent_name": agent_name,
             "project": project,
@@ -271,27 +274,28 @@ async def _update_firing_state(
 
 
 async def _notify(rule: AlertRule, firing: AlertFiring, event: str, db: AsyncSession) -> None:
-    """Send the event. While a polled rule is muted, hold it instead: the first check after the mute sends it."""
+    """Send the event. While a rule of HELD_TYPES is muted, hold it: the first check after the mute sends it."""
     from app.alerting.dispatch import dispatch_alert
 
     if event == "alert.resolved" and firing.held_event == "alert.firing":
         firing.held_event = None  # nobody was told about the alert
-    elif rule.type in POLLED_TYPES and rule.muted_until and rule.muted_until > datetime.utcnow():
+    elif rule.type in HELD_TYPES and rule.muted_until and rule.muted_until > datetime.utcnow():
         firing.held_event = event
     else:
         firing.held_event = None
         await dispatch_alert(rule, firing, event=event, db=db)
 
 
-async def _held_resolved(rule_id: str, db: AsyncSession) -> list[AlertFiring]:
+async def _send_held_resolved(rule: AlertRule, db: AsyncSession) -> None:
     result = await db.execute(
         select(AlertFiring).where(
-            AlertFiring.rule_id == rule_id,
+            AlertFiring.rule_id == rule.id,
             AlertFiring.state == "resolved",
             AlertFiring.held_event.is_not(None),
         )
     )
-    return list(result.scalars().all())
+    for firing in result.scalars().all():
+        await _notify(rule, firing, "alert.resolved", db)
 
 
 async def _create_firing(
@@ -319,7 +323,7 @@ async def _resolve_firing(
     rule: AlertRule, firing: AlertFiring, db: AsyncSession
 ) -> None:
     """
-    Mark a firing as resolved; a muted cost or error-rate rule sends the message after the mute.
+    Mark a firing as resolved; a muted rule of HELD_TYPES sends the message after the mute.
     audit_integrity_failure and tool_output_flagged never auto-resolve.
     """
     if rule.type in ("audit_integrity_failure", "tool_output_flagged"):
@@ -349,6 +353,16 @@ async def resolve_active_firings(rule: AlertRule, db: AsyncSession) -> None:
     """Resolve every active firing: one left behind would suppress the rule's next alert."""
     for firing in await _active_firings(rule.id, db):
         await _resolve_firing(rule, firing, db)
+
+
+async def resolve_for_new_config(rule: AlertRule, db: AsyncSession) -> None:
+    """Resolve what is open for the rule's old config. Call it before the rule changes."""
+    if rule.type == "circuit_breaker_open":
+        await resolve_active_firings(rule, db)  # the old breaker's close may no longer match the rule
+    elif rule.type in POLLED_TYPES:
+        firing = await _get_unresolved_firing(rule, db)
+        if firing is not None:
+            await _resolve_firing(rule, firing, db)
 
 
 async def _active_firings(rule_id: str, db: AsyncSession) -> list[AlertFiring]:
