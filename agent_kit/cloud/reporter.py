@@ -168,13 +168,18 @@ class CloudReporter:
         await self._enqueue(event)
         return event.event_id
 
-    async def on_run_complete(self, run_id: str, result: AgentResult[Any]) -> None:
+    async def on_run_complete(
+        self, run_id: str, result: AgentResult[Any], provider: str | None = None
+    ) -> None:
+        """Report a finished run. ``provider`` names its circuit breaker, so the server can close that alert."""
         payload: dict[str, Any] = {
             "total_cost_usd": result.total_cost_usd,
             "total_tokens": result.total_tokens,
             "total_turns": len(result.turns),
             "audit_root_hash": result.audit_root_hash,
         }
+        if provider:
+            payload["provider"] = provider
         if self._include_output:
             payload["output_hash"] = _sha256(result.output)
         await self._enqueue(CloudEvent(

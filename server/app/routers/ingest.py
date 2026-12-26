@@ -190,8 +190,7 @@ async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> tuple[bool
     elif event_type == "run_start":
         await _handle_run_start(raw, org_id, occurred_at, db)
     elif event_type == "run_complete":
-        await _handle_run_complete(raw, org_id, occurred_at, db)
-        return True, []
+        return True, await _handle_run_complete(raw, org_id, occurred_at, db)
     elif event_type == "turn_complete":
         # As sent: an infinite cost must be refused, not read as a missing one
         return await _handle_turn_complete({**raw, "payload": sent_payload}, org_id, occurred_at, db), []
@@ -292,7 +291,7 @@ async def _handle_tool_output_flagged(raw: dict, org_id: str, db: AsyncSession) 
 
 async def _handle_run_complete(
     raw: dict, org_id: str, occurred_at: datetime, db: AsyncSession
-) -> None:
+) -> list[Message]:
     run_id = raw.get("run_id", "")
     run = await find_run(org_id, run_id, db)
     if run and run.completed_at is None:
@@ -305,6 +304,23 @@ async def _handle_run_complete(
         active = await find_active_run(org_id, run_id, db)
         total_turns = active.turns_so_far if active else 0
     await _upsert_metric_snapshot(run_id, org_id, occurred_at, total_turns, success=True, db=db)
+
+    # The run's calls to its provider worked, so close that breaker's alert: an earlier run may have ended
+    # while the breaker was open, and then no closed transition is ever reported
+    provider = payload.get("provider")
+    if not isinstance(provider, str) or not provider:
+        return []  # older SDKs and other recorders do not say which provider they used
+    try:
+        return await resolve_circuit_breaker(
+            org_id=org_id,
+            agent_name=raw.get("agent_name", ""),
+            project=raw.get("project", "default"),
+            resource=provider,
+            db=db,
+        )
+    except Exception as exc:
+        logger.debug("Alert trigger failed for run_complete: %s", exc)
+    return []
 
 
 async def _handle_turn_complete(raw: dict, org_id: str, occurred_at: datetime, db: AsyncSession) -> bool:
