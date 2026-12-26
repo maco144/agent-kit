@@ -55,7 +55,14 @@ _MAX_SESSION_TOTALS = 10_000  # a session dropped from these counts as new when 
 
 
 class ClaudeAgentObserver:
-    """Observes Claude Agent SDK runs through hooks and the message stream."""
+    """Observes Claude Agent SDK runs through hooks and the message stream.
+
+    ``max_run_cost_usd`` becomes the SDK's ``max_budget_usd`` in ``with_hooks()``, which the
+    CLI compares with the session's total. So for a client with several turns in one session
+    it is a cap per session, not per ``observe()`` run: with a cap of 0.01 and turns of
+    0.0045, the third turn is stopped once the session passes 0.01 and the fourth fails at
+    once. For a cap per turn, start a new session for each one.
+    """
 
     def __init__(
         self,
@@ -101,7 +108,7 @@ class ClaudeAgentObserver:
         merged.setdefault("UserPromptSubmit", []).append(HookMatcher(hooks=[on_prompt]))
         options.hooks = merged
         if self._max_run_cost_usd is not None and getattr(options, "max_budget_usd", None) is None:
-            options.max_budget_usd = self._max_run_cost_usd  # the SDK enforces per-run caps natively
+            options.max_budget_usd = self._max_run_cost_usd  # the CLI enforces it per session
         return options
 
     async def observe(
