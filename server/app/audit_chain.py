@@ -16,12 +16,15 @@ import hashlib
 import json
 import logging
 from datetime import datetime
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import AuditEvent, AuditRun
+
+if TYPE_CHECKING:
+    from app.alerting.dispatch import Message
 
 logger = logging.getLogger("agentkit.cloud.audit")
 
@@ -98,8 +101,11 @@ async def load_events(run: AuditRun, db: AsyncSession) -> list[AuditEvent]:
     return list(result.scalars().all())
 
 
-async def verify_run(run: AuditRun, db: AsyncSession) -> None:
-    """Verify a stored run, record the outcome, and fire audit_integrity_failure alerts when it fails."""
+async def verify_run(run: AuditRun, db: AsyncSession) -> list[Message]:
+    """
+    Verify a stored run and record the outcome. If it fails, returns the messages of its audit_integrity_failure
+    alerts, for record_and_send.
+    """
     events = await load_events(run, db)
     ok = verify_chain(run, events).ok
     run.integrity = "verified" if ok else "failed"
@@ -109,11 +115,12 @@ async def verify_run(run: AuditRun, db: AsyncSession) -> None:
         try:
             from app.alerting.evaluator import fire_audit_integrity_failure
 
-            await fire_audit_integrity_failure(
+            return await fire_audit_integrity_failure(
                 org_id=run.org_id, agent_name=run.agent_name, project=run.project, run_id=run.run_id, db=db
             )
         except Exception:
             logger.warning("audit_integrity_failure alert failed for run %s", run.run_id, exc_info=True)
+    return []
 
 
 def append_event(

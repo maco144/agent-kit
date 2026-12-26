@@ -281,14 +281,9 @@ async def _rules(org_id: str, db: AsyncSession) -> list[AlertRule]:
     The org's budget rules, locked until the next commit. Disabled ones too: their open alert must close with
     its budget, or it blocks the first alert after the rule is enabled again. _notifies keeps them out of a trip.
     """
-    result = await db.execute(
-        select(AlertRule)
-        .where(AlertRule.org_id == org_id, AlertRule.type == "budget_exceeded")
-        .order_by(AlertRule.id)
-        .with_for_update(key_share=True)
-        .execution_options(populate_existing=True)
-    )
-    return list(result.scalars().all())
+    from app.alerting.evaluator import locked_rules
+
+    return await locked_rules(org_id, "budget_exceeded", db)
 
 
 async def evaluate_after_ingest(org_id: str, db: AsyncSession) -> None:

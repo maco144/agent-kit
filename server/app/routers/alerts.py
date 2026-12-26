@@ -332,7 +332,6 @@ async def _get_channel_or_404(channel_id: str, org_id: str, db: AsyncSession) ->
 
 async def _get_rule_or_404(rule_id: str, org_id: str, db: AsyncSession, lock: bool = False) -> AlertRule:
     query = select(AlertRule).where(AlertRule.id == rule_id, AlertRule.org_id == org_id)
-    # key_share: ingest holds a foreign-key lock on the rule while it sends a new alert; do not wait for that
     result = await db.execute(query.with_for_update(key_share=True) if lock else query)
     rule = result.scalar_one_or_none()
     if rule is None:

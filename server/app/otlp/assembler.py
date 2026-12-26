@@ -17,6 +17,8 @@ from typing import Any
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.alerting.dispatch import Message
+from app.alerting.evaluator import record_and_send
 from app.audit_chain import CHAIN_VERSION, GENESIS_ROOTS, append_event, verify_run
 from app.models import ActiveRunCache, AuditEvent, AuditRun
 from app.otlp.decode import RawSpan
@@ -59,8 +61,7 @@ async def assemble(
     for span in sorted(spans, key=lambda s: s.end_ns):
         by_trace[span.trace_id].append(span)
     for trace_id, trace_spans in by_trace.items():
-        await _apply_trace(trace_id, trace_spans, org_id, db, current, result)
-        await db.commit()
+        await record_and_send(await _apply_trace(trace_id, trace_spans, org_id, db, current, result), db)
     return result
 
 
@@ -76,20 +77,22 @@ async def _apply_trace(
     db: AsyncSession,
     now: datetime,
     result: AssembleResult,
-) -> None:
+) -> list[Message]:
+    """Returns the messages of the alerts it recorded."""
     run_id = run_id_for_trace(trace_id)
     normalized = [(span, normalize(span)) for span in spans]
     genai = [g for _, g in normalized if g is not None]
 
     run = await find_run(org_id, run_id, db)
     if run is None and not genai:
-        return
+        return []
     cache = await find_active_run(org_id, run_id, db) if run is not None else None
 
     if cache is not None and await book_earlier_days(cache, now, db):
         await db.commit()
 
     late_events = False
+    messages: list[Message] = []
     for span, g in normalized:
         if g is not None:
             if run is None:
@@ -98,13 +101,14 @@ async def _apply_trace(
             applied = await _apply_span(run, cache, g, db, now)
             late_events = late_events or (applied and run.completed_at is not None)
         if not span.parent_span_id and run is not None and run.completed_at is None:
-            await _finish_run(run, cache, db, _timestamp(span.end_ns), root=span)
+            messages += await _finish_run(run, cache, db, _timestamp(span.end_ns), root=span)
             cache = None
             result.runs_finished.append(run_id)
             late_events = False
 
     if run is not None and late_events:
-        await verify_run(run, db)
+        messages += await verify_run(run, db)
+    return messages
 
 
 async def _start_run(
@@ -244,7 +248,7 @@ async def _finish_run(
     db: AsyncSession,
     finished_at: datetime,
     root: RawSpan | None,
-) -> None:
+) -> list[Message]:
     if cache is not None:  # before the audit event, as in _apply_span
         await find_active_run(cache.org_id, cache.run_id, db, lock=True)
     failure: tuple[str, str] | None = None
@@ -314,7 +318,7 @@ async def _finish_run(
         )
 
     run.completed_at = run.completed_at or finished_at
-    await verify_run(run, db)
+    return await verify_run(run, db)
 
 
 async def _finalize_idle_runs(
@@ -330,8 +334,7 @@ async def _finalize_idle_runs(
         )
     )
     for cache, run in rows.all():
-        await _finish_run(run, cache, db, cache.last_event_at or now, root=None)
-        await db.commit()
+        await record_and_send(await _finish_run(run, cache, db, cache.last_event_at or now, root=None), db)
         result.runs_finished.append(run.run_id)
 
 
