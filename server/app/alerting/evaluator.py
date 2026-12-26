@@ -400,16 +400,17 @@ async def _get_unresolved_firing(
 
 async def resolve_active_firings(rule: AlertRule, db: AsyncSession, breaker: dict | None = None) -> list[Message]:
     """Resolve every active firing, or every one of the breaker: one left behind would suppress the next alert."""
-    # Ingest keeps a firing locked while it sends that it is resolved. Leave it to ingest: waiting would hold up
-    # a PATCH behind a slow webhook, and then send the same message again.
-    firings = await _active_firings(rule.id, db, breaker, unless_locked=True)
+    # Ingest keeps a breaker's firing locked while it sends that it is resolved. Leave it to ingest: waiting would
+    # hold up a PATCH behind a slow webhook, and then send the same message again.
+    # A budget's firing is never locked during a send, only while its count is saved: skipped, it would stay open.
+    firings = await _active_firings(rule.id, db, breaker, unless_locked=rule.type == "circuit_breaker_open")
     return [m for firing in firings for m in await _resolve_firing(rule, firing, db)]
 
 
 async def resolve_for_new_config(rule: AlertRule, db: AsyncSession) -> list[Message]:
     """Resolve what is open for the rule's old config. Call it before the rule changes, with the rule locked."""
-    if rule.type == "circuit_breaker_open":
-        return await resolve_active_firings(rule, db)  # the old breaker's close may no longer match the rule
+    if rule.type in ("circuit_breaker_open", "budget_exceeded"):
+        return await resolve_active_firings(rule, db)  # the old breaker's or budget's close may no longer match the rule
     if rule.type in POLLED_TYPES:
         firing = await _get_unresolved_firing(rule, db)
         if firing is not None:

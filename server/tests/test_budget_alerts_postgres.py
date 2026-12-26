@@ -431,6 +431,78 @@ async def change_config(sessions, rule: AlertRule, config: dict) -> None:
         await alerts_router.update_rule(rule.id, UpdateRuleRequest(config=config), Organization(id=rule.org_id), db)
 
 
+async def add_open_budget_alert(sessions) -> tuple[Budget, Budget, AlertRule]:
+    """A tripped budget whose rule has alerted, and a second budget under its limit."""
+    async with sessions() as db:
+        old, rules = await add_tripped_budget(db, "rule")
+        rule = rules["rule"]
+        rule.config = {"budget_id": old.id}
+        new = Budget(org_id=old.org_id, name="new", period="daily", limit_usd=100.0)
+        db.add(new)
+        await db.commit()
+    await evaluate(sessions, old.org_id)
+    return old, new, rule
+
+
+async def set_limit(sessions, budget: Budget, limit_usd: float) -> None:
+    async with sessions() as db:
+        await db.execute(update(Budget).where(Budget.id == budget.id).values(limit_usd=limit_usd))
+        await db.commit()
+    await evaluate(sessions, budget.org_id)
+
+
+async def test_a_rule_pointed_at_another_budget_alerts_for_that_one(sessions, sent, monkeypatch):
+    old, new, rule = await add_open_budget_alert(sessions)
+    assert sent == [("rule", "firing")]
+
+    async with asyncio.timeout(30), asyncio.TaskGroup() as tasks:
+        with monkeypatch.context() as patch:
+            reached, resume = pause_after(patch, dispatch, "send_to_channel")
+            tasks.create_task(change_config(sessions, rule, {"budget_id": new.id}))
+            await reached.wait()
+        trip = tasks.create_task(set_limit(sessions, new, 0.0))
+        state = await done_or_blocked(trip, sessions)  # it needs the rule: the slow channel must not keep it locked
+        resume.set()
+
+    assert state == "done"
+    assert sent == [("rule", "firing"), ("rule", "resolved"), ("rule", "firing")]
+    await set_limit(sessions, old, 100.0)  # the old budget no longer concerns the rule
+    assert len(sent) == 3
+    async with sessions() as db:
+        firings = await db.scalars(select(AlertFiring).where(AlertFiring.rule_id == rule.id))
+        assert {f.context["budget_id"]: f.state for f in firings} == {old.id: "resolved", new.id: "firing"}
+
+
+async def test_a_budget_that_closes_during_a_config_change_sends_one_resolved(sessions, sent, monkeypatch):
+    old, new, rule = await add_open_budget_alert(sessions)
+
+    async with asyncio.timeout(30), asyncio.TaskGroup() as tasks:
+        with monkeypatch.context() as patch:  # the evaluation has locked the rule, but not its firing yet
+            reached, resume = pause_after(patch, budgets, "_rules")
+            tasks.create_task(set_limit(sessions, old, 100.0))
+            await reached.wait()
+        change = tasks.create_task(change_config(sessions, rule, {"budget_id": new.id}))
+        assert await done_or_blocked(change, sessions) == "blocked"
+        resume.set()  # a config change that holds the firing now would be a deadlock
+
+    assert sent == [("rule", "firing"), ("rule", "resolved")]
+    assert await firing_states(sessions, rule) == ["resolved"]
+
+
+async def test_a_config_change_closes_a_budget_alert_whose_count_is_being_saved(sessions, sent):
+    _, new, rule = await add_open_budget_alert(sessions)
+
+    async with asyncio.timeout(30), asyncio.TaskGroup() as tasks, sessions() as db:
+        await db.execute(update(AlertFiring).values(notifications_sent=2))  # as notify does, without the rule's lock
+        change = tasks.create_task(change_config(sessions, rule, {"budget_id": new.id}))
+        state = await done_or_blocked(change, sessions)
+        await db.commit()
+
+    assert state == "blocked"  # a skipped alert would stay open
+    assert sent == [("rule", "firing"), ("rule", "resolved")]
+    assert await firing_states(sessions, rule) == ["resolved"]
+
+
 async def test_an_error_rate_rule_can_be_deleted_while_its_config_changes(sessions, sent, monkeypatch):
     """Both lock the rule before its firing: in another order they would deadlock."""
     async with sessions() as db:
