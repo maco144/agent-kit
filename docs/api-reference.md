@@ -380,7 +380,7 @@ Run volume and error rate time-series.
 
 ### GET /v1/metrics/agents
 
-One row per agent and project, with the latest circuit breaker state of that agent in that project.
+One row per agent and project. Each provider an agent uses has its own circuit breaker; `circuit_breaker_state` is the worst of their latest states in that project: `open`, then `half_open`, then `closed`. So an open breaker still shows after another provider's breaker closes. It is `closed` if no breaker has changed state. `GET /v1/metrics/circuit-breaker` lists the breakers one by one.
 
 **Response** `200 OK`
 

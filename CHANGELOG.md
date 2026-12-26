@@ -42,6 +42,7 @@ Migrations 011 and 012 only add columns and do not rewrite a table. For a run un
 - **Server: a circuit breaker that closes in one project no longer resolves the alert of a rule limited to another project.** The `project` of a `circuit_breaker_open` rule was checked when a breaker opened but not when it closed, so a breaker closing in staging resolved the alert of a rule limited to prod.
 - **Server: changing a circuit breaker rule no longer blocks its next alert.** After `PATCH /v1/alerts/rules/{id}` changed the `agent_name`, `project` or `resource` of a `circuit_breaker_open` rule, the old breaker's close no longer matched the rule, so its alert stayed open and held back the next one. A real change of `config` now resolves the open alert and sends its `alert.resolved` message, or holds it until the mute ends.
 - **Server: `GET /v1/metrics/agents` shows each project's own circuit breaker state.** An agent with the same name in two projects got the latest state of either, so a breaker open in staging showed as open in prod, and one closing in staging hid an open one in prod.
+- **Server: `GET /v1/metrics/agents` no longer hides an open circuit breaker behind another provider's.** An agent that uses two providers has two breakers, but showed the state that changed last: with the `anthropic` breaker open, an `openai` breaker that opened and closed made the agent show `closed`. It now shows the worst state per agent and project: `open`, then `half_open`, then `closed`.
 
 ## [0.5.2] — 2026-12-25
 
