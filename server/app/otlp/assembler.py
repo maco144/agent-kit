@@ -24,7 +24,7 @@ from app.models import ActiveRunCache, AuditEvent, AuditRun
 from app.otlp.decode import RawSpan
 from app.otlp.normalize import GenAISpan, normalize
 from app.otlp.pricing import estimate_cost
-from app.routers.ingest import _process_event, book_earlier_days, record_activity, rename_run
+from app.routers.ingest import _process_event, book_earlier_days, lock_active_run, record_activity, rename_run
 from app.runs import find_active_run, find_run
 
 IDLE_TIMEOUT = timedelta(minutes=5)
@@ -250,7 +250,7 @@ async def _finish_run(
     root: RawSpan | None,
 ) -> list[Message]:
     if cache is not None:  # before the audit event, as in _apply_span
-        await find_active_run(cache.org_id, cache.run_id, db, lock=True)
+        await lock_active_run(cache, db)
     failure: tuple[str, str] | None = None
     if root is not None and root.status_error:
         failure = ("TraceError", root.status_message or f"root span {root.name!r} failed")

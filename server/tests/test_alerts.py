@@ -168,6 +168,34 @@ async def test_mute_rule(client):
 
 
 @pytest.mark.asyncio
+async def test_a_mute_with_an_offset_ends_at_that_time_in_utc(client, db):
+    ch = await _make_channel(client, "email")
+    rule = await _make_rule(client, "circuit_breaker_open", [ch["channel"]["id"]])
+
+    resp = await client.patch(f"/v1/alerts/rules/{rule['id']}", json={"muted_until": "2030-01-01T20:00:00-05:00"})
+    assert resp.status_code == 200
+    row = (await db.execute(select(AlertRule).where(AlertRule.id == rule["id"]))).scalar_one()
+    await db.refresh(row)
+    assert row.muted_until == datetime(2030, 1, 2, 1, 0)
+
+
+@pytest.mark.asyncio
+async def test_the_firing_date_filter_converts_an_offset_to_utc(client, db, org_and_key):
+    org, _ = org_and_key
+    ch = await _make_channel(client, "email")
+    rule = await _make_rule(client, "circuit_breaker_open", [ch["channel"]["id"]])
+    db.add(AlertFiring(rule_id=rule["id"], org_id=org.id, state="firing",
+                       fired_at=datetime(2030, 1, 2, 0, 30), context={}))  # 19:30 at -05:00
+    await db.commit()
+
+    for params, count in [({"from": "2030-01-01T19:00:00-05:00"}, 1), ({"from": "2030-01-01T20:00:00-05:00"}, 0),
+                          ({"to": "2030-01-01T19:00:00-05:00"}, 0), ({"to": "2030-01-01T20:00:00-05:00"}, 1)]:
+        resp = await client.get("/v1/alerts/firing", params=params)
+        assert resp.status_code == 200
+        assert len(resp.json()["firings"]) == count, params
+
+
+@pytest.mark.asyncio
 async def test_delete_rule_cascades_firings(client, db, org_and_key):
     org, _ = org_and_key
     ch = await _make_channel(client, "email")
@@ -770,6 +798,34 @@ async def test_each_breaker_of_a_rule_has_its_own_alert(client, db, change):
         ("firing", first), ("firing", second), ("resolved", first), ("firing", third), ("resolved", second)]
 
 
+async def _run_ends(client, breaker: dict, event_type: str, payload: dict) -> None:
+    event = {
+        "event_id": str(uuid.uuid4()), "event_type": event_type, "run_id": str(uuid.uuid4()),
+        "agent_name": breaker["agent_name"], "project": breaker["project"],
+        "occurred_at": datetime.utcnow().isoformat(), "payload": payload,
+    }
+    resp = await client.post("/v1/events", content=ndjson_body([event]), headers=_ingest_headers())
+    assert resp.status_code == 202
+
+
+@pytest.mark.parametrize("event_type, payload, closes", [
+    ("run_complete", {"total_turns": 1, "provider": "anthropic"}, True),
+    ("run_complete", {"total_turns": 1, "provider": "openai"}, False),  # another provider's breaker
+    ("run_complete", {"total_turns": 1}, False),  # older SDKs and the Claude Agent SDK adapter
+    ("run_complete", {"total_turns": 1, "provider": ["anthropic"]}, False),
+    ("run_error", {"turn_count": 1, "provider": "anthropic"}, False),
+])
+async def test_a_completed_run_closes_the_alert_of_its_providers_breaker(client, db, event_type, payload, closes):
+    ch = await _make_channel(client, "email")
+    rule = await _make_rule(client, "circuit_breaker_open", [ch["channel"]["id"]])
+    with patch("app.alerting.dispatch.send_to_channel", new_callable=AsyncMock) as send:
+        await _breaker_opens(client, BREAKER)  # the run that opened it ended without a closed transition
+        await _breaker_opens(client, {**BREAKER, "agent_name": "support"})
+        await _run_ends(client, BREAKER, event_type, payload)
+    assert [f.state for f in await _firings(db, rule["id"])] == ["resolved" if closes else "firing", "firing"]
+    assert [c.args[1] for c in send.await_args_list][2:] == (["alert.resolved"] if closes else [])
+
+
 async def _outgoing(sends: list, monkeypatch) -> list[str]:
     """The Slack fields, email subject and PagerDuty title of each send, one text per message."""
     from app.alerting import dispatch
@@ -962,6 +1018,29 @@ async def test_an_alert_from_before_the_upgrade_closes_with_its_own_breaker(clie
         assert [f.state for f in await _firings(db, rule["id"])] == ["firing"]
     await _breaker_closes(client, BREAKER)
     assert [f.state for f in await _firings(db, rule["id"])] == ["resolved"]
+
+
+@pytest.mark.parametrize("config", [{"agent_name": "billing"}, {}])
+async def test_an_alert_stored_without_its_breaker_names_is_still_sent(monkeypatch, config):
+    from app.alerting import dispatch
+
+    rule = AlertRule(id="r-1", name="billing CB", type="circuit_breaker_open", config=config)
+    firing = AlertFiring(id="f-1", rule_id="r-1", context={"failure_count": 5})  # as stored before PR #42
+    payload = dispatch._build_payload(rule, firing, "alert.resolved")
+    agent = config.get("agent_name", "*")
+    assert (payload["agent_name"], payload["project"]) == (agent, "*")
+
+    sends = [(None, event, {**payload, "event": event}) for event in ("alert.firing", "alert.resolved")]
+    assert await _outgoing(sends, monkeypatch) == [
+        f"*Type:* `circuit_breaker_open` *Agent:* `{agent}` *Project:* `*` *Resource:* `unknown`",
+        f"[agent-kit] ALERT: circuit_breaker_open — billing CB ({agent} / * / unknown)",
+        f"[agent-kit] billing CB — circuit_breaker_open ({agent} / * / unknown)",
+        f"*Type:* `circuit_breaker_open` *Agent:* `{agent}` *Project:* `*` *Resource:* `unknown`",
+        f"[agent-kit] RESOLVED: circuit_breaker_open — billing CB ({agent} / * / unknown)",
+    ]
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as post:
+        await dispatch._send_webhook({"url": "https://hooks.example.com"}, "alert.resolved", payload)
+    assert json.loads(post.call_args.kwargs["content"])["agent_name"] == agent
 
 
 @pytest.mark.parametrize("muted", [False, True])

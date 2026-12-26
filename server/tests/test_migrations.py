@@ -1,4 +1,4 @@
-"""Migrations 008 to 011 keep existing rows. MIGRATION_TEST_DATABASE_URL runs 008 on an empty PostgreSQL database."""
+"""Migrations 008 to 013 keep existing rows. MIGRATION_TEST_DATABASE_URL runs 008 on an empty PostgreSQL database."""
 
 from __future__ import annotations
 
@@ -174,4 +174,39 @@ async def test_64_bit_totals_keep_existing_rows(postgres_url, old, new, tables, 
     await add(-MAX_INT32)
     assert (back := _alembic(url, "downgrade", old)).returncode == 0, back.stderr
     assert await rows() == before
+    await engine.dispose()
+
+
+@pytest.mark.parametrize("database", ["sqlite", pytest.param("postgres", marks=needs_postgres)])
+async def test_acknowledged_budget_alerts_whose_budget_closed_before_013_stay_quiet(database, tmp_path, request):
+    url = f"sqlite+aiosqlite:///{tmp_path / 'm.db'}"
+    if database == "postgres":
+        url = await _create_database(request.getfixturevalue("postgres_url"), "acked_budget_alerts")
+    engine = create_async_engine(url, poolclass=NullPool)
+    assert (old := _alembic(url, "upgrade", "012")).returncode == 0, old.stderr
+    earlier = "2026-11-30 00:00:00"
+    firings = {  # id: rule, state, budget, fired_at
+        "open": ("budget", "acked", "tripped", NOW), "earlier-trip": ("budget", "acked", "tripped", earlier),
+        "closed": ("budget", "acked", "closed", earlier), "firing": ("budget", "firing", "closed", earlier),
+        "cost": ("cost", "acked", "closed", earlier),
+    }
+    async with engine.begin() as conn:
+        for budget, tripped_at in (("tripped", f"'{NOW}'"), ("closed", "NULL")):
+            await conn.execute(text("INSERT INTO budgets (id, org_id, name, period, limit_usd, tripped_at, created_at,"
+                                    f" updated_at) VALUES ('{budget}', 'A', 'b', 'daily', 1, {tripped_at}, '{NOW}', '{NOW}')"))
+        for rule, rule_type in (("budget", "budget_exceeded"), ("cost", "cost_anomaly")):
+            await conn.execute(text("INSERT INTO alert_rules (id, org_id, name, type, config, channel_ids, created_at,"
+                                    f" updated_at) VALUES ('{rule}', 'A', 'r', '{rule_type}', '{{}}', '[]', '{NOW}', '{NOW}')"))
+        for firing, (rule, state, budget, fired_at) in firings.items():
+            await conn.execute(text("INSERT INTO alert_firings (id, rule_id, org_id, state, fired_at, context) VALUES"
+                                    f" ('{firing}', '{rule}', 'A', '{state}', '{fired_at}', '{{\"budget_id\": \"{budget}\"}}')"))
+
+    assert (new := _alembic(url, "upgrade", "013")).returncode == 0, new.stderr
+    async with engine.connect() as conn:
+        rows = (await conn.execute(text("SELECT id, state, resolved_at IS NOT NULL FROM alert_firings ORDER BY id"))).all()
+    assert [tuple(row) for row in rows] == [
+        ("closed", "resolved", True), ("cost", "acked", False), ("earlier-trip", "resolved", True),
+        ("firing", "firing", False), ("open", "acked", False),  # it resolves when its budget closes
+    ]
+    assert (back := _alembic(url, "downgrade", "012")).returncode == 0, back.stderr
     await engine.dispose()

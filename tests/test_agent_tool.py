@@ -370,6 +370,8 @@ async def test_child_reports_as_its_own_run_linked_to_the_parent():
     assert starts[child_id]["parent_run_id"] == result.run_id
     assert "parent_run_id" not in starts[result.run_id]
     assert {e.run_id for e in events if e.event_type.value == "run_complete"} == {result.run_id, child_id}
+    # Each run names its provider, the breaker's resource, so the server can close that breaker's alert
+    assert {e.payload["provider"] for e in events if e.event_type.value == "run_complete"} == {"scripted"}
 
 
 async def test_stream_yields_only_the_parent_text():

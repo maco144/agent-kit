@@ -269,9 +269,9 @@ async def list_firings(
     if rule_id:
         q = q.where(AlertFiring.rule_id == rule_id)
     if from_:
-        q = q.where(AlertFiring.fired_at >= from_)
+        q = q.where(AlertFiring.fired_at >= naive_utc(from_))
     if to:
-        q = q.where(AlertFiring.fired_at <= to)
+        q = q.where(AlertFiring.fired_at <= naive_utc(to))
     q = q.order_by(AlertFiring.fired_at.desc()).limit(limit)
 
     result = await db.execute(q)

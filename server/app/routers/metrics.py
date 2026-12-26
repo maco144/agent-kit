@@ -11,6 +11,7 @@ from sqlalchemy import Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import get_current_org
+from app.breakers import breaker_states
 from app.database import get_db
 from app.models import ActiveRunCache, AgentMetricSnapshot, CircuitBreakerEvent, Organization
 from app.runs import is_active
@@ -30,12 +31,11 @@ from app.schemas import (
     RunsResponse,
     RunsSeries,
 )
+from app.timestamps import naive_utc
 
 router = APIRouter(prefix="/v1/metrics", tags=["metrics"])
 
 _DEFAULT_WINDOW_HOURS = 24
-# Worst first. Ingest stores any state a client sends: an unknown one (2) must not pass for closed.
-_CB_STATE_RANK = {"open": 0, "half_open": 1, "closed": 3}
 
 
 def _parse_window(
@@ -43,8 +43,8 @@ def _parse_window(
     to: datetime | None,
 ) -> tuple[datetime, datetime]:
     now = datetime.utcnow()
-    end = to or now
-    start = from_ or (now - timedelta(hours=_DEFAULT_WINDOW_HOURS))
+    end = naive_utc(to) if to else now
+    start = naive_utc(from_) if from_ else now - timedelta(hours=_DEFAULT_WINDOW_HOURS)
     return start, end
 
 
@@ -319,15 +319,7 @@ async def get_agents(
         if a["last_bucket"] is None or row.bucket > a["last_bucket"]:
             a["last_bucket"] = row.bucket
 
-    # Each provider has its own breaker: take the latest state of each, then show the worst per (agent_name, project)
-    cb_q = select(CircuitBreakerEvent).where(CircuitBreakerEvent.org_id == org.id)
-    if project:
-        cb_q = cb_q.where(CircuitBreakerEvent.project == project)
-    cb_result = await db.execute(cb_q.order_by(CircuitBreakerEvent.occurred_at))
-    latest_cb = {(ev.agent_name, ev.project, ev.resource): ev.new_state for ev in cb_result.scalars()}
-    cb_states: dict[tuple[str, str], set[str]] = defaultdict(set)
-    for (agent_name, proj, _), state in latest_cb.items():
-        cb_states[(agent_name, proj)].add(state)
+    cb_states = await breaker_states(org.id, db, project)
 
     agents = []
     for (agent_name, proj), a in sorted(agg.items()):
@@ -343,9 +335,7 @@ async def get_agents(
             total_cost_usd=round(cost, 6),
             avg_cost_per_run_usd=round(cost / n, 6) if n > 0 else 0.0,
             avg_turns=round(a["total_turns"] / n, 2) if n > 0 else 0.0,
-            circuit_breaker_state=min(
-                cb_states[(agent_name, proj)], key=lambda s: (_CB_STATE_RANK.get(s, 2), s), default="closed"
-            ),
+            circuit_breaker_state=cb_states.get((agent_name, proj), "closed"),
             last_seen=a["last_bucket"],
         ))
 
@@ -377,18 +367,18 @@ async def get_circuit_breaker(
         q = q.where(CircuitBreakerEvent.project == project)
     if agent_name:
         q = q.where(CircuitBreakerEvent.agent_name == agent_name)
-    q = q.order_by(CircuitBreakerEvent.agent_name, CircuitBreakerEvent.occurred_at)
+    q = q.order_by(CircuitBreakerEvent.occurred_at)
 
     result = await db.execute(q)
     all_events = list(result.scalars().all())
 
-    # Group by (agent_name, resource)
-    groups: dict[tuple[str, str], list[CircuitBreakerEvent]] = defaultdict(list)
+    # One breaker per agent, project and resource
+    groups: dict[tuple[str, str, str], list[CircuitBreakerEvent]] = defaultdict(list)
     for ev in all_events:
-        groups[(ev.agent_name, ev.resource)].append(ev)
+        groups[(ev.agent_name, ev.project, ev.resource)].append(ev)
 
     agents = []
-    for (ag_name, resource), events in sorted(groups.items()):
+    for (ag_name, proj, resource), events in sorted(groups.items()):
         current_state = events[-1].new_state if events else "closed"
         event_details: list[CBEventDetail] = []
         for i, ev in enumerate(events):
@@ -410,6 +400,7 @@ async def get_circuit_breaker(
             ))
         agents.append(CBAgentDetail(
             agent_name=ag_name,
+            project=proj,
             resource=resource,
             current_state=current_state,
             events=event_details,

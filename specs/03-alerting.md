@@ -147,7 +147,7 @@ This alert type is **not auto-resolving.** It requires manual acknowledgement. I
    ┌────▼──────┐         ┌────▼──────┐
    │ resolved  │◄────────│  acked    │
    └───────────┘         └───────────┘
-       condition resolves (cost_anomaly, error_rate, circuit_breaker_open)
+       condition resolves (cost_anomaly, error_rate, circuit_breaker_open, budget_exceeded)
 ```
 
 **Deduplication:** An alert in `firing` state does not send a second notification if the condition remains true. For `cost_anomaly` and `error_rate`, neither does an `acked` one. It sends a second notification only on re-fire after resolving, or if the alert escalates (future feature).
