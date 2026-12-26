@@ -807,6 +807,8 @@ may use up what is left, it waits for one of them to finish. What this does not 
   A response cut off at the output limit is.
 - **Claude Agent SDK and OpenAI Agents SDK adapters** check before a call but reserve nothing, so calls running
   in parallel can each pass the ceiling.
+- **Claude Agent SDK `max_run_cost_usd` is a cap per session.** It becomes the SDK's `max_budget_usd`, which the
+  CLI compares with the session's total, so a client with several turns in one session shares one cap across them.
 
 Calls run one at a time under a ceiling when their maximum cost is unknown: with `compaction` or
 `provider_options` set, or a custom provider without `max_call_cost()`.

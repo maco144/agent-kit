@@ -206,7 +206,8 @@ async def _record_close(org_id: str, budget_id: str, rules: list[AlertRule], db:
     for rule in rules:
         target = rule.config.get("budget_id")
         if target == budget_id or (target == "*" and not any_tripped):
-            firings += await _active_firings(rule.id, db)
+            # Acknowledged ones too: "resolved" also closes the PagerDuty incident
+            firings += await _active_firings(rule.id, db, acked=True)
     for firing in firings:
         firing.state = "resolving"
         firing.resolved_at = datetime.utcnow()
