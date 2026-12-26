@@ -538,7 +538,7 @@ async def _resolve_replaced_budgets(rule: AlertRule, target: str | None, db: Asy
     covered = {budget_id for budget_id in tripped if target in (budget_id, "*")}
     messages: list[Message] = []
     # Locked firings too: a budget's is locked only while its count is saved, never during a send
-    for firing in await _active_firings(rule.id, db):
+    for firing in await _active_firings(rule.id, db, acked=True):
         if firing.context.get("budget_id") not in covered:
             messages += await _resolve_firing(rule, firing, db)
     return messages if rule.enabled else []  # a disabled budget rule sends nothing

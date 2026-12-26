@@ -521,6 +521,53 @@ async def test_a_disabled_budget_rule_closes_its_alert_without_a_message(session
     assert await firing_states(sessions, rule) == ["resolved"]
 
 
+async def acknowledge(sessions, rule: AlertRule) -> None:
+    async with sessions() as db:
+        firing_id = await db.scalar(select(AlertFiring.id).where(AlertFiring.rule_id == rule.id))
+        await alerts_router.ack_firing(firing_id, AckFiringRequest(), Organization(id=rule.org_id), db)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("close", ["limit", "delete", "config"])
+async def test_an_acknowledged_budget_alert_is_resolved_when_its_budget_closes(sessions, sent, close, enabled):
+    old, new, rule = await add_open_budget_alert(sessions)
+    await acknowledge(sessions, rule)
+    async with sessions() as db:
+        await db.execute(update(AlertRule).where(AlertRule.id == rule.id).values(enabled=enabled))
+        await db.commit()
+
+    if close == "limit":
+        await set_limit(sessions, old, 100.0)
+    elif close == "delete":
+        async with sessions() as db:
+            await budgets_router.delete_budget(old.id, Organization(id=old.org_id), db)
+    else:
+        await change_config(sessions, rule, {"budget_id": new.id})
+    await worker.run_cycle()
+
+    assert await firing_states(sessions, rule) == ["resolved"]
+    assert sent == [("rule", "firing"), *([("rule", "resolved")] if enabled else [])]  # a disabled rule sends nothing
+
+
+async def test_an_acknowledged_alert_for_any_budget_waits_until_none_is_over(sessions, sent):
+    async with sessions() as db:
+        budget, rules = await add_tripped_budget(db, "rule")
+    rule = rules["rule"]
+    await evaluate(sessions, budget.org_id)
+    await acknowledge(sessions, rule)
+    await trip_another_budget(sessions, budget.org_id)  # an acknowledged alert does not stop a new one
+
+    await set_limit(sessions, budget, 100.0)
+    assert sorted(await firing_states(sessions, rule)) == ["acked", "firing"]
+    async with sessions() as db:
+        await db.execute(update(Budget).where(Budget.org_id == budget.org_id).values(limit_usd=100.0))
+        await db.commit()
+    await evaluate(sessions, budget.org_id)
+
+    assert await firing_states(sessions, rule) == ["resolved", "resolved"]
+    assert sent == [("rule", "firing"), ("rule", "firing"), ("rule", "resolved"), ("rule", "resolved")]
+
+
 async def test_a_budget_that_closes_during_a_config_change_sends_one_resolved(sessions, sent, monkeypatch):
     old, new, rule = await add_open_budget_alert(sessions)
 
