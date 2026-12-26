@@ -337,6 +337,35 @@ async def test_a_run_that_ends_after_a_reset_counts_once_on_the_days_it_spent(ov
     assert [point["runs_total"] for point in series["data"]] == [1]
 
 
+async def check_a_finish_dated_yesterday(run: OvernightRun, finish, spent_yesterday: float) -> None:
+    """The server receives a turn at 00:01. The client's clock is slow, so it dates the end of the run 23:59."""
+    await run.start_yesterday(spent_yesterday)
+    await run.turn(1.25)
+    row = await run.row()
+    row.last_event_at = last_turn = run.today + timedelta(minutes=1)
+    await run.db.commit()
+    expected = (1.25, True, spent_yesterday + 1.25)
+    assert await run.spent() == expected
+
+    finished = finish(run.run_id, agent=run.agent)
+    finished["occurred_at"] = (run.today - timedelta(minutes=1)).isoformat()
+    for _ in range(2):  # a resent event must not count again
+        await run.send(finished)
+        assert await run.spent() == expected
+
+    (snap,) = (await run.db.execute(select(AgentMetricSnapshot).where(
+        AgentMetricSnapshot.org_id == run.org_id, AgentMetricSnapshot.runs_total > 0))).scalars()
+    assert (snap.bucket, snap.runs_total, snap.cost_usd) == (last_turn, 1, spent_yesterday + 1.25)
+    # Both ends of the duration are on the client's clock
+    assert snap.total_duration_ms == (run.today - timedelta(minutes=1) - run.last_turn) // timedelta(milliseconds=1)
+
+
+@pytest.mark.parametrize("finish", [make_run_complete, make_run_error])
+@pytest.mark.parametrize("spent_yesterday", [0.0, 5.0])
+async def test_a_slow_client_clock_does_not_move_spend_to_yesterday(overnight, finish, spent_yesterday):
+    await check_a_finish_dated_yesterday(overnight, finish, spent_yesterday)
+
+
 async def test_a_correction_does_not_push_the_new_periods_spend_below_zero(overnight):
     await overnight.start_yesterday(5.0)
     await overnight.turn(0.01)
