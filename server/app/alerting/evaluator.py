@@ -142,16 +142,14 @@ async def fire_circuit_breaker_open(
 ) -> None:
     """Trigger circuit_breaker_open alert when CB transitions to open."""
     rules = await _matching_cb_rules(org_id, agent_name, project, resource, db)
+    breaker = {"agent_name": agent_name, "project": project, "resource": resource}
     for rule in rules:
+        if not rule.enabled:
+            await _reopen(rule, breaker, db)
+            continue
         # The mute may have ended since the worker's last check
         await notify(await _held_resolved(rule, db), db)
-        ctx = {
-            "agent_name": agent_name,
-            "project": project,
-            "resource": resource,
-            "failure_count": failure_count,
-            "occurred_at": occurred_at.isoformat(),
-        }
+        ctx = {**breaker, "failure_count": failure_count, "occurred_at": occurred_at.isoformat()}
         await notify(await _create_firing(rule, ctx, db), db)
 
 
@@ -163,8 +161,7 @@ async def resolve_circuit_breaker(
     db: AsyncSession,
 ) -> None:
     """Resolve this breaker's circuit_breaker_open alerts when it transitions to closed."""
-    # Disabled rules too: no later event would close the alert
-    rules = await _matching_cb_rules(org_id, agent_name, project, resource, db, disabled_too=True)
+    rules = await _matching_cb_rules(org_id, agent_name, project, resource, db)
     breaker = {"agent_name": agent_name, "project": project, "resource": resource}
     for rule in rules:
         await notify(await resolve_active_firings(rule, db, breaker), db)
@@ -376,6 +373,26 @@ async def _held_alert(firing_id: str, rule: AlertRule, db: AsyncSession) -> list
     return await _notify(rule, firing, "alert.firing", db) if firing else []
 
 
+async def _reopen(rule: AlertRule, breaker: dict, db: AsyncSession) -> None:
+    """
+    A disabled rule records no new alert. But if this breaker's alert closed while the rule was disabled, and nobody
+    was told yet, it is open again: "resolved" would be wrong once the rule is enabled.
+    """
+    if await _get_active_firing(rule.id, db, breaker) is not None:
+        return
+    firing = await db.scalar(
+        select(AlertFiring)
+        .where(AlertFiring.rule_id == rule.id, AlertFiring.state == "resolved",
+               AlertFiring.held_event == "alert.resolved", *_of_breaker(breaker))
+        .order_by(AlertFiring.fired_at.desc())
+        .limit(1)
+        .with_for_update(key_share=True, skip_locked=True)  # locked: "resolved" is being sent right now
+        .execution_options(populate_existing=True)
+    )
+    if firing is not None:
+        firing.state, firing.resolved_at, firing.held_event = "firing", None, None
+
+
 async def _create_firing(rule: AlertRule, context: dict, db: AsyncSession) -> list[Message]:
     """Create a new AlertFiring if none already active (deduplication); for a breaker, none of that breaker."""
     existing = await _get_unresolved_firing(rule, db, context if rule.type == "circuit_breaker_open" else None)
@@ -450,6 +467,10 @@ async def resolve_for_new_config(rule: AlertRule, db: AsyncSession) -> list[Mess
     return []
 
 
+def _of_breaker(breaker: dict) -> list:
+    return [AlertFiring.context[key].as_string() == breaker[key] for key in BREAKER_KEYS]
+
+
 async def _active_firings(
     rule_id: str, db: AsyncSession, breaker: dict | None = None, unless_locked: bool = False
 ) -> list[AlertFiring]:
@@ -462,7 +483,7 @@ async def _active_firings(
     )
     if breaker is not None:
         # In the query, not afterwards: locking another breaker's firing would make that breaker's close skip it
-        query = query.where(*(AlertFiring.context[key].as_string() == breaker[key] for key in BREAKER_KEYS))
+        query = query.where(*_of_breaker(breaker))
     if unless_locked:
         query = query.with_for_update(key_share=True, skip_locked=True)
     result = await db.execute(query)
@@ -480,13 +501,11 @@ async def _matching_cb_rules(
     project: str,
     resource: str,
     db: AsyncSession,
-    disabled_too: bool = False,
 ) -> list[AlertRule]:
-    """Muted rules too: _notify holds their messages back."""
-    query = select(AlertRule).where(AlertRule.org_id == org_id, AlertRule.type == "circuit_breaker_open")
-    if not disabled_too:
-        query = query.where(AlertRule.enabled == True)  # noqa: E712
-    result = await db.execute(query)
+    """Muted and disabled rules too: no later event would close their alerts. _notify holds the messages back."""
+    result = await db.execute(
+        select(AlertRule).where(AlertRule.org_id == org_id, AlertRule.type == "circuit_breaker_open")
+    )
     rules = list(result.scalars().all())
     matched = []
     for rule in rules:

@@ -784,6 +784,10 @@ async def test_each_breaker_of_a_rule_has_its_own_alert(client, db, change):
     ("opens disable enable", [], ["firing"]),
     ("opens disable closes enable", [("enable", "resolved", 0)], ["resolved"]),
     ("opens disable closes enable opens", [("enable", "resolved", 0), ("opens", "firing", 1)], ["resolved", "firing"]),
+    ("opens disable closes opens enable", [], ["firing"]),
+    ("opens disable closes opens enable closes", [("closes", "resolved", 0)], ["resolved"]),
+    ("opens mute closes opens disable opens unmute enable",
+     [("enable", "resolved", 0), ("enable", "firing", 1)], ["resolved", "firing"]),
     ("disable opens enable", [], []),
     ("mute opens disable unmute enable", [("enable", "firing", 0)], ["firing"]),
     ("mute opens disable closes unmute enable", [], ["resolved"]),
@@ -910,9 +914,8 @@ async def test_config_change_resolves_the_old_breaker_alert(client, db, change, 
     assert [f.state for f in await _firings(db, rule["id"])] == ["resolved", "firing"]
 
 
-@pytest.mark.parametrize("together", [False, True])
 @pytest.mark.parametrize("rule_type", ["cost_anomaly", "circuit_breaker_open"])
-async def test_config_change_of_a_disabled_rule_is_sent_once_it_is_enabled(client, db, org_and_key, rule_type, together):
+async def test_config_change_of_a_disabled_rule_is_sent_once_it_is_enabled(client, db, org_and_key, rule_type):
     rule, snap = await _polled_rule(client, db, org_and_key[0], "cost_anomaly")
     if rule_type == "circuit_breaker_open":
         ch = await _make_channel(client, "email")
@@ -921,10 +924,9 @@ async def test_config_change_of_a_disabled_rule_is_sent_once_it_is_enabled(clien
     else:
         await _cycle(db, rule)
     [old] = await _firings(db, rule["id"])
-    disable, change = {"enabled": False}, {"config": {**rule["config"], "agent_name": "new"}}
 
     with patch("app.alerting.dispatch.send_to_channel", new_callable=AsyncMock) as send:
-        for body in [{**disable, **change}] if together else [disable, change]:
+        for body in ({"enabled": False}, {"config": {**rule["config"], "agent_name": "new"}}):
             assert (await client.patch(f"/v1/alerts/rules/{rule['id']}", json=body)).status_code == 200
     send.assert_not_awaited()
     assert [f.state for f in await _firings(db, rule["id"])] == ["resolved"]
@@ -932,6 +934,22 @@ async def test_config_change_of_a_disabled_rule_is_sent_once_it_is_enabled(clien
 
     assert (await client.patch(f"/v1/alerts/rules/{rule['id']}", json={"enabled": True})).status_code == 200
     assert [(p["event"], p["alert_id"]) for p in await _cycle(db, rule)] == [("alert.resolved", old.id)]
+    assert await _cycle(db, rule) == []
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_turning_a_rule_on_or_off_with_a_new_config_tells_the_old_channel(client, db, enabled):
+    old, new = [(await _make_channel(client, "email"))["channel"]["id"] for _ in range(2)]
+    rule = await _make_rule(client, "circuit_breaker_open", [old])
+    await _breaker_opens(client, BREAKER)
+    url = f"/v1/alerts/rules/{rule['id']}"
+    assert (await client.patch(url, json={"enabled": not enabled})).status_code == 200
+
+    with patch("app.alerting.dispatch.send_to_channel", new_callable=AsyncMock) as send:
+        resp = await client.patch(url, json={"enabled": enabled, "config": {"agent_name": "new"}, "channel_ids": [new]})
+    assert resp.json()["enabled"] is enabled
+    assert [(c.args[0].id, c.args[1], c.args[2]["agent_name"]) for c in send.await_args_list] == [
+        (old, "alert.resolved", "*")]
     assert await _cycle(db, rule) == []
 
 
