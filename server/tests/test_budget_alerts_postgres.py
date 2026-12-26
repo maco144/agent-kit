@@ -10,13 +10,14 @@ import asyncio
 from datetime import datetime, timedelta
 
 import pytest
-from sqlalchemy import select, text, update
+from sqlalchemy import case, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app import budgets, worker
 from app.budgets import evaluate_budgets
 from app.database import Base
-from app.models import AlertChannel, AlertFiring, AlertRule, Budget
+from app.models import AlertChannel, AlertFiring, AlertRule, Budget, Organization
+from app.routers import budgets as budgets_router
 from tests.conftest import needs_postgres, new_org
 from tests.test_budgets import NOW, active, snapshot
 from tests.test_compliance_postgres import done_or_blocked, pause_after
@@ -322,3 +323,42 @@ async def test_two_evaluations_at_once_send_one_alert_even_if_the_first_fails(se
     assert first.cancelled() == first_fails
     assert sent == [("rule", "firing")]
     assert await firing_states(sessions, rules["rule"]) == ["firing"]
+
+
+async def test_a_delete_does_not_deadlock_with_an_evaluation_of_the_same_org(sessions, sent, monkeypatch):
+    async with sessions() as db:
+        doomed, _ = await add_tripped_budget(db, "broken")  # its unsent alert is locked by every trip in the org
+        await evaluate(sessions, doomed.org_id)
+        older = Budget(org_id=doomed.org_id, name="older", period="daily", limit_usd=100.0,
+                       created_at=doomed.created_at - timedelta(days=1))
+        db.add(older)
+        await db.commit()
+
+    async def delete() -> None:
+        async with sessions() as db:
+            await budgets_router.delete_budget(doomed.id, Organization(id=doomed.org_id), db)
+
+    async def evaluate_both() -> dict[str, bool]:
+        async with sessions() as db:
+            return {s.budget.id: s.tripped for s in await evaluate_budgets(doomed.org_id, db)}
+
+    async with asyncio.timeout(30), asyncio.TaskGroup() as tasks:
+        with monkeypatch.context() as patch:
+            evaluated, delete_now = pause_after(patch, budgets_router, "_evaluate")
+            deletion = tasks.create_task(delete())
+            await evaluated.wait()
+        async with sessions() as db:  # the next evaluation trips the older budget, then closes the other
+            await db.execute(update(Budget).values(limit_usd=case((Budget.id == older.id, 0.0), else_=100.0)))
+            await db.commit()
+        with monkeypatch.context() as patch:
+            tripped, go_on = pause_after(patch, budgets, "_record_trip")
+            evaluation = tasks.create_task(evaluate_both())
+            await tripped.wait()
+        delete_now.set()
+        assert await done_or_blocked(deletion, sessions) == "blocked"
+        go_on.set()
+
+    assert evaluation.result() == {older.id: True, doomed.id: False}
+    async with sessions() as db:
+        (left,) = await db.scalars(select(Budget))
+    assert left.id == older.id and left.tripped_at is not None

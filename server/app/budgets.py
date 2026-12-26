@@ -17,7 +17,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import func, select, update
+from sqlalchemy import Select, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import set_committed_value
 
@@ -97,12 +97,17 @@ async def budget_status(budget: Budget, db: AsyncSession, now: datetime) -> Budg
     )
 
 
+def org_budgets(org_id: str) -> Select[tuple[Budget]]:
+    """In the order to lock them in: a request that locks two of them in another order would deadlock."""
+    return select(Budget).where(Budget.org_id == org_id).order_by(Budget.created_at, Budget.id)
+
+
 async def evaluate_budgets(
     org_id: str, db: AsyncSession, now: datetime | None = None
 ) -> list[BudgetStatus]:
     """Compute live status for every budget in the org and reconcile trip state + alerts. Commits."""
     current = now or datetime.utcnow()
-    budgets = (await db.execute(select(Budget).where(Budget.org_id == org_id).order_by(Budget.created_at))).scalars().all()
+    budgets = (await db.scalars(org_budgets(org_id))).all()
     statuses = [await budget_status(b, db, current) for b in budgets]
 
     unsent: list[AlertFiring] = []

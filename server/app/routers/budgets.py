@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import get_current_org
-from app.budgets import PERIODS, BudgetStatus, evaluate_budgets, matches, resolve_budget_alerts
+from app.budgets import PERIODS, BudgetStatus, evaluate_budgets, matches, org_budgets, resolve_budget_alerts
 from app.database import get_db
 from app.models import Budget, Organization
 from app.schemas import BudgetList, BudgetOut, CreateBudgetRequest, UpdateBudgetRequest
@@ -108,6 +108,8 @@ async def delete_budget(
 ) -> Response:
     budget = await _get_budget(budget_id, org.id, db)
     statuses = await _evaluate(org.id, db)
+    # All of them first: the delete also waits for alerts that an evaluation, which may want this budget next, has locked
+    await db.execute(org_budgets(org.id).with_for_update())
     await db.delete(budget)  # committed together with the closing of its alerts
     await resolve_budget_alerts(
         org.id, budget_id, db, any_tripped=any(s.tripped for s in statuses if s.budget.id != budget_id)
