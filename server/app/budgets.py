@@ -105,7 +105,9 @@ async def evaluate_budgets(
 ) -> list[BudgetStatus]:
     """Compute live status for every budget in the org and reconcile trip state + alerts. Commits."""
     current = now or datetime.utcnow()
-    budgets = (await db.execute(select(Budget).where(Budget.org_id == org_id).order_by(Budget.created_at))).scalars().all()
+    # Claimed in this order: a request that claims two of them in another order would deadlock
+    ordered = select(Budget).where(Budget.org_id == org_id).order_by(Budget.created_at, Budget.id)
+    budgets = (await db.scalars(ordered)).all()
     statuses = [await budget_status(b, db, current) for b in budgets]
 
     claimed: list[BudgetStatus] = []
