@@ -247,8 +247,10 @@ A background worker process runs the evaluation loop.
 }
 ```
 
-**Firing email subject:** `[agent-kit] ALERT: circuit_breaker_open — billing-assistant (production)`
-**Resolved email subject:** `[agent-kit] RESOLVED: circuit_breaker_open — billing-assistant (production)`
+**Firing email subject:** `[agent-kit] ALERT: circuit_breaker_open — any breaker (billing-assistant / production / anthropic)`
+**Resolved email subject:** `[agent-kit] RESOLVED: circuit_breaker_open — any breaker (billing-assistant / production / anthropic)`
+
+The subject holds the rule's name and, in brackets, the breaker's agent, project and resource; for other alert types, the rule's agent.
 
 Body: plain-text summary of the alert context (agent, project, metric values, link to dashboard).
 

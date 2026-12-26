@@ -770,6 +770,83 @@ async def test_each_breaker_of_a_rule_has_its_own_alert(client, db, change):
         ("firing", first), ("firing", second), ("resolved", first), ("firing", third), ("resolved", second)]
 
 
+async def _outgoing(sends: list, monkeypatch) -> list[str]:
+    """The Slack fields, email subject and PagerDuty title of each send, one text per message."""
+    from app.alerting import dispatch
+
+    texts = []
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
+    for _, event, payload in sends:
+        with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as post, \
+                patch("app.alerting.dispatch._smtp_send") as smtp:
+            await dispatch._send_slack({"webhook_url": "https://slack.example.com"}, event, payload)
+            await dispatch._send_pagerduty({"routing_key": "key"}, event, payload)
+            await dispatch._send_email({"to": "ops@example.com"}, event, payload)
+        slack, pagerduty = (c.kwargs["json"] for c in post.call_args_list)
+        texts.append(" ".join(f["text"] for f in slack["attachments"][0]["blocks"][1]["fields"]))
+        texts.append(smtp.call_args.args[1]["Subject"])
+        if event == "alert.firing":  # "resolved" has no title: PagerDuty finds the incident by its dedup_key
+            texts.append(pagerduty["payload"]["summary"])
+    return texts
+
+
+@pytest.mark.parametrize("muted", [False, True])
+async def test_breaker_messages_name_their_own_breaker(client, db, monkeypatch, muted):
+    ch = await _make_channel(client, "email")
+    rule = await _make_rule(client, "circuit_breaker_open", [ch["channel"]["id"]])
+    other = {"agent_name": "support", "project": "staging", "resource": "openai"}
+    with patch("app.alerting.dispatch.send_to_channel", new_callable=AsyncMock) as send:
+        for breaker in (BREAKER, other):
+            await _breaker_opens(client, breaker)
+        if muted:  # then the worker sends "resolved"
+            await _mute(db, rule, 1)
+        await _breaker_closes(client, other)
+        if muted:
+            await _mute(db, rule, -1)
+            await evaluate_all_rules(db)
+
+    sends = [c.args for c in send.await_args_list]
+    assert [(event, p["agent_name"], p["project"]) for _, event, p in sends] == [
+        ("alert.firing", "billing", "prod"),
+        ("alert.firing", "support", "staging"),
+        ("alert.resolved", "support", "staging"),
+    ]
+    name = rule["name"]
+    assert await _outgoing(sends, monkeypatch) == [
+        "*Type:* `circuit_breaker_open` *Agent:* `billing` *Project:* `prod` *Resource:* `anthropic`",
+        f"[agent-kit] ALERT: circuit_breaker_open — {name} (billing / prod / anthropic)",
+        f"[agent-kit] {name} — circuit_breaker_open (billing / prod / anthropic)",
+        "*Type:* `circuit_breaker_open` *Agent:* `support` *Project:* `staging` *Resource:* `openai`",
+        f"[agent-kit] ALERT: circuit_breaker_open — {name} (support / staging / openai)",
+        f"[agent-kit] {name} — circuit_breaker_open (support / staging / openai)",
+        "*Type:* `circuit_breaker_open` *Agent:* `support` *Project:* `staging` *Resource:* `openai`",
+        f"[agent-kit] RESOLVED: circuit_breaker_open — {name} (support / staging / openai)",
+    ]
+
+
+async def test_other_messages_still_name_what_the_rule_covers(client, db, org_and_key, monkeypatch):
+    ch = await _make_channel(client, "email")
+    rule = await _make_rule(client, "audit_integrity_failure", [ch["channel"]["id"]])
+    with patch("app.alerting.dispatch.send_to_channel", new_callable=AsyncMock) as send:
+        await fire_audit_integrity_failure(org_and_key[0].id, "billing", "prod", "run-1", db)
+        await db.commit()
+
+    sends = [c.args for c in send.await_args_list if c.args[2]["rule_name"] == rule["name"]]
+    assert await _outgoing(sends, monkeypatch) == [
+        "*Type:* `audit_integrity_failure` *Agent:* `*` *Project:* `*`",
+        f"[agent-kit] ALERT: audit_integrity_failure — {rule['name']} (*)",
+        f"[agent-kit] {rule['name']} — audit_integrity_failure",
+    ]
+
+
+async def test_odd_breaker_names_do_not_break_a_message(monkeypatch):
+    payload = {**_EMAIL_PAYLOAD, "agent_name": "R&D\nbot", "project": "`<!channel>`"}
+    slack, subject, _ = await _outgoing([(None, "alert.firing", payload)], monkeypatch)
+    assert "`R&amp;D\nbot`" in slack
+    assert "`'&lt;!channel&gt;'`" in slack
+    assert "(R&D bot / `<!channel>` / anthropic)" in subject
+
+
 @pytest.mark.parametrize(("steps", "expected", "states"), [
     # The alert was sent before the mute
     ("opens mute unmute", [], ["firing"]),
@@ -965,7 +1042,7 @@ async def test_turning_a_rule_on_or_off_with_a_new_config_tells_the_old_channel(
         resp = await client.patch(url, json={"enabled": enabled, "config": {"agent_name": "new"}, "channel_ids": [new]})
     assert resp.json()["enabled"] is enabled
     assert [(c.args[0].id, c.args[1], c.args[2]["agent_name"]) for c in send.await_args_list] == [
-        (old, "alert.resolved", "*")]
+        (old, "alert.resolved", BREAKER["agent_name"])]
     assert await _cycle(db, rule) == []
 
 
@@ -1152,7 +1229,7 @@ _EMAIL_PAYLOAD = {
     "agent_name": "billing-assistant",
     "project": "production",
     "fired_at": "2026-09-13T12:00:00",
-    "context": {"failure_count": 5},
+    "context": {"resource": "anthropic", "failure_count": 5},
 }
 
 
@@ -1192,7 +1269,7 @@ async def test_email_sends_via_smtp_starttls(fake_smtp, monkeypatch):
     (msg,) = smtp.sent
     assert msg["To"] == "a@example.com, b@example.com"
     assert msg["From"] == "agent-kit <alerts@example.com>"
-    assert msg["Subject"] == "[agent-kit] ALERT: circuit_breaker_open — billing CB (billing-assistant)"
+    assert msg["Subject"] == "[agent-kit] ALERT: circuit_breaker_open — billing CB (billing-assistant / production / anthropic)"
     body = msg.get_content()
     assert "Project: production" in body
     assert '"failure_count": 5' in body
