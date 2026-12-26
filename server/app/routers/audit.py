@@ -26,6 +26,7 @@ from app.schemas import (
     VerifyFailure,
     VerifySuccess,
 )
+from app.timestamps import naive_utc
 
 router = APIRouter(prefix="/v1/audit", tags=["audit"])
 
@@ -60,9 +61,9 @@ async def list_runs(
         else:
             q = q.where(AuditRun.agent_name == agent_name)
     if from_:
-        q = q.where(AuditRun.created_at >= from_)
+        q = q.where(AuditRun.created_at >= naive_utc(from_))
     if to:
-        q = q.where(AuditRun.created_at <= to)
+        q = q.where(AuditRun.created_at <= naive_utc(to))
     if integrity:
         q = q.where(AuditRun.integrity == integrity)
     if cursor:
@@ -240,9 +241,9 @@ async def list_events(
     if actor:
         q = q.where(AuditEvent.actor == actor)
     if from_:
-        q = q.where(AuditEvent.timestamp >= from_)
+        q = q.where(AuditEvent.timestamp >= naive_utc(from_))
     if to:
-        q = q.where(AuditEvent.timestamp <= to)
+        q = q.where(AuditEvent.timestamp <= naive_utc(to))
     if project:
         # Join to AuditRun for project filter
         q = q.join(AuditEvent.run).where(
