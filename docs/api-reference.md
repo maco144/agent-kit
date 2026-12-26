@@ -382,7 +382,9 @@ Run volume and error rate time-series.
 
 One row per agent and project. Each provider an agent uses has its own circuit breaker; `circuit_breaker_state` is the worst of their latest states in that project: `open`, then `half_open`, then `closed`. So an open breaker still shows after another provider's breaker closes. It is `closed` if no breaker has changed state.
 
-The state does not depend on `from` and `to`. A breaker that was open when its process stopped, or when the agent moved to another provider, keeps showing as `open` until a breaker for that provider reports `closed`. To see which provider it is, call `GET /v1/metrics/circuit-breaker` with the `project` and a `from` before the breaker opened; its default is the last 24 hours.
+The state does not depend on `from` and `to`. A breaker that was open when its process stopped, or when the agent moved to another provider, keeps showing as `open` until a breaker for that provider reports `closed`, or until that breaker has had no event for 7 days: such a breaker is ignored. To see which provider it is, call `GET /v1/metrics/circuit-breaker` with the `project` and a `from` before the breaker opened; its default is the last 24 hours.
+
+`GET /v1/support/context` shows the same state in `agents`, and lists an agent in `open_agents` if any of its breakers is open.
 
 **Response** `200 OK`
 
@@ -409,7 +411,7 @@ The state does not depend on `from` and `to`. A breaker that was open when its p
 
 ### GET /v1/metrics/circuit-breaker
 
-Circuit breaker event history grouped by (agent, resource).
+Circuit breaker event history between `from` and `to`, one row per agent, project and resource. `current_state` is the last state in that window. Filters: `project`, `agent_name`.
 
 **Response** `200 OK`
 
@@ -418,6 +420,7 @@ Circuit breaker event history grouped by (agent, resource).
   "agents": [
     {
       "agent_name": "billing-agent",
+      "project": "production",
       "resource": "anthropic",
       "current_state": "closed",
       "events": [
@@ -793,6 +796,8 @@ Rich operational snapshot for support sidebar widgets. Aggregates fleet state ac
 | Param | Type | Default | Description |
 |---|---|---|---|
 | `period_hours` | int | 24 | Lookback window (1–168) |
+
+`period_hours` limits `metrics`, `alerts`, `audit`, `agents` and `circuit_breaker.recent_events`. The breaker states in `agents[].circuit_breaker_state` and `circuit_breaker.open_agents` do not depend on it: they are worked out as in [`GET /v1/metrics/agents`](#get-v1metricsagents), so a breaker without any event for 7 days is ignored.
 
 **Response** `200 OK`
 

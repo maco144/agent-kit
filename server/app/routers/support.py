@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import get_admin_org, get_current_org
+from app.breakers import breaker_states
 from app.database import get_db
 from app.models import (
     ActiveRunCache,
@@ -212,12 +213,9 @@ async def _build_cb_status(
     )
     events = list(result.scalars().all())
 
-    # Determine which agents are currently "open" (most recent state per agent)
-    latest_state: dict[str, str] = {}
-    for ev in reversed(events):
-        latest_state[ev.agent_name] = ev.new_state
-
-    open_agents = [ag for ag, state in latest_state.items() if state == "open"]
+    # An agent is open if any of its breakers is, in any project and whenever it opened
+    states = await breaker_states(org_id, db)
+    open_agents = sorted({agent for (agent, _), state in states.items() if state == "open"})
 
     recent = [
         {
@@ -322,16 +320,7 @@ async def _build_agents(
         if a["last_bucket"] is None or s.bucket > a["last_bucket"]:
             a["last_bucket"] = s.bucket
 
-    # Latest CB state per agent
-    cb_result = await db.execute(
-        select(CircuitBreakerEvent)
-        .where(CircuitBreakerEvent.org_id == org_id)
-        .order_by(CircuitBreakerEvent.occurred_at.desc())
-    )
-    cb_events = list(cb_result.scalars().all())
-    latest_cb: dict[str, str] = {}
-    for ev in reversed(cb_events):
-        latest_cb[ev.agent_name] = ev.new_state
+    latest_cb = await breaker_states(org_id, db)
 
     rows = []
     for (agent_name, project), a in sorted(agg.items()):
@@ -342,7 +331,7 @@ async def _build_agents(
             runs_total=n,
             error_rate_pct=round(a["runs_error"] / n * 100, 2) if n > 0 else 0.0,
             total_cost_usd=round(a["cost_usd"], 6),
-            circuit_breaker_state=latest_cb.get(agent_name, "closed"),
+            circuit_breaker_state=latest_cb.get((agent_name, project), "closed"),
             last_seen=a["last_bucket"],
         ))
     return rows
