@@ -321,8 +321,10 @@ async def _handle_turn_complete(raw: dict, org_id: str, occurred_at: datetime, d
 
 async def record_activity(cache: ActiveRunCache, now: datetime, db: AsyncSession) -> bool:
     """Set the run's last activity: fleet budgets count it in this period. True if it wrote to a metric row."""
+    # Reload it: a parallel request that started later may have been here first
+    await find_active_run(cache.org_id, cache.run_id, db, lock=True)
     booked = await book_earlier_days(cache, now, db)
-    cache.last_event_at = now
+    cache.last_event_at = max(now, cache.last_event_at or now)
     return booked
 
 

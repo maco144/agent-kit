@@ -184,6 +184,8 @@ async def _apply_span(
         if span.kind == "llm"
         else 0.0
     )
+    if cache is not None:  # before the audit event: requests locking the two rows in another order would deadlock
+        await record_activity(cache, now, db)
     db.add(
         append_event(
             run,
@@ -197,7 +199,6 @@ async def _apply_span(
     if cache is None:  # run already finished: a late span extends the chain only
         return True
 
-    await record_activity(cache, now, db)
     if span.kind == "llm":
         if not cache.model and span.model:
             cache.model = span.model
@@ -244,6 +245,8 @@ async def _finish_run(
     finished_at: datetime,
     root: RawSpan | None,
 ) -> None:
+    if cache is not None:  # before the audit event, as in _apply_span
+        await find_active_run(cache.org_id, cache.run_id, db, lock=True)
     failure: tuple[str, str] | None = None
     if root is not None and root.status_error:
         failure = ("TraceError", root.status_message or f"root span {root.name!r} failed")
