@@ -315,8 +315,8 @@ async def test_cb_close_in_another_project_keeps_alert(client, db):
 
 
 @pytest.mark.asyncio
-async def test_muted_rule_no_firing(client, db, org_and_key):
-    """A muted rule does not create a firing."""
+async def test_muted_rule_sends_nothing(client, db, org_and_key):
+    """A muted rule records its alert and holds the message back."""
     org, _ = org_and_key
     ch = await _make_channel(client, "email")
     agent = f"cb-muted-{uuid.uuid4().hex[:6]}"
@@ -331,16 +331,16 @@ async def test_muted_rule_no_firing(client, db, org_and_key):
     )
 
     run_id = str(uuid.uuid4())
-    await client.post(
-        "/v1/events",
-        content=ndjson_body([_cb_event(run_id, "closed", "open", agent=agent)]),
-        headers=_ingest_headers(),
-    )
+    with patch("app.alerting.dispatch.send_to_channel", new_callable=AsyncMock) as send:
+        await client.post(
+            "/v1/events",
+            content=ndjson_body([_cb_event(run_id, "closed", "open", agent=agent)]),
+            headers=_ingest_headers(),
+        )
 
-    firings_result = await db.execute(
-        select(AlertFiring).where(AlertFiring.rule_id == rule_resp["id"])
-    )
-    assert firings_result.scalar_one_or_none() is None
+    send.assert_not_awaited()
+    [firing] = await _firings(db, rule_resp["id"])
+    assert (firing.state, firing.held_event, firing.notifications_sent) == ("firing", "alert.firing", 0)
 
 
 # ---------------------------------------------------------------------------
@@ -770,6 +770,75 @@ async def test_each_breaker_of_a_rule_has_its_own_alert(client, db, change):
         ("firing", first), ("firing", second), ("resolved", first), ("firing", third), ("resolved", second)]
 
 
+@pytest.mark.parametrize(("steps", "expected", "states"), [
+    # The alert was sent before the mute
+    ("opens mute unmute", [], ["firing"]),
+    ("opens mute closes unmute", [("unmute", "resolved", 0)], ["resolved"]),
+    ("opens mute closes opens unmute", [("unmute", "resolved", 0), ("unmute", "firing", 1)], ["resolved", "firing"]),
+    # The breaker opened during the mute
+    ("mute opens unmute", [("unmute", "firing", 0)], ["firing"]),
+    ("mute opens unmute closes", [("unmute", "firing", 0), ("closes", "resolved", 0)], ["resolved"]),
+    ("mute opens closes unmute", [], ["resolved"]),
+    ("mute opens ack unmute", [], ["acked"]),
+    # A disabled rule: what is open still closes, but nothing new opens
+    ("opens disable enable", [], ["firing"]),
+    ("opens disable closes enable", [("enable", "resolved", 0)], ["resolved"]),
+    ("opens disable closes enable opens", [("enable", "resolved", 0), ("opens", "firing", 1)], ["resolved", "firing"]),
+    ("opens disable closes opens enable", [], ["firing"]),
+    ("opens disable closes opens enable closes", [("closes", "resolved", 0)], ["resolved"]),
+    ("opens mute closes opens disable opens unmute enable",
+     [("enable", "resolved", 0), ("enable", "firing", 1)], ["resolved", "firing"]),
+    ("disable opens enable", [], []),
+    ("mute opens disable unmute enable", [("enable", "firing", 0)], ["firing"]),
+    ("mute opens disable closes unmute enable", [], ["resolved"]),
+])
+async def test_muted_or_disabled_breaker_rule_sends_what_is_left_afterwards(client, db, steps, expected, states):
+    ch = await _make_channel(client, "email")
+    rule = await _make_rule(client, "circuit_breaker_open", [ch["channel"]["id"]])
+    if steps.startswith("opens"):
+        expected = [("opens", "firing", 0), *expected]
+    sent = []
+    for step in steps.split():
+        with patch("app.alerting.dispatch.send_to_channel", new_callable=AsyncMock) as send:
+            if step in ("opens", "closes"):
+                await (_breaker_opens if step == "opens" else _breaker_closes)(client, BREAKER)
+            elif step == "ack":
+                [firing] = await _firings(db, rule["id"])
+                assert (await client.post(f"/v1/alerts/firing/{firing.id}/ack", json={})).status_code == 200
+            elif step in ("mute", "unmute"):
+                await _mute(db, rule, 1 if step == "mute" else -1)
+            else:
+                resp = await client.patch(f"/v1/alerts/rules/{rule['id']}", json={"enabled": step == "enable"})
+                assert resp.status_code == 200
+        payloads = [c.args[2] for c in send.await_args_list]
+        # Twice: the second check must not repeat anything
+        for payload in payloads + await _cycle(db, rule) + await _cycle(db, rule):
+            sent.append((step, payload["event"].removeprefix("alert."), payload["alert_id"]))
+
+    firings = await _firings(db, rule["id"])
+    assert [f.state for f in firings] == states
+    assert sent == [(step, event, firings[i].id) for step, event, i in expected]
+
+
+@pytest.mark.parametrize("change", OTHER_BREAKERS)
+async def test_a_muted_rule_keeps_its_breakers_apart(client, db, change):
+    ch = await _make_channel(client, "email")
+    rule = await _make_rule(client, "circuit_breaker_open", [ch["channel"]["id"]])
+    other = {**BREAKER, **change}
+    await _breaker_opens(client, BREAKER)
+    await _mute(db, rule, 1)
+    await _breaker_opens(client, other)
+    await _breaker_closes(client, BREAKER)
+    assert await _cycle(db, rule) == []
+
+    await _mute(db, rule, -1)
+    first, second = await _firings(db, rule["id"])
+    assert (first.state, second.state) == ("resolved", "firing")
+    assert [(p["event"], p["alert_id"]) for p in await _cycle(db, rule)] == [
+        ("alert.resolved", first.id), ("alert.firing", second.id)]
+    assert await _cycle(db, rule) == []
+
+
 async def test_an_alert_from_before_the_upgrade_closes_with_its_own_breaker(client, db, org_and_key):
     ch = await _make_channel(client, "email")
     rule = await _make_rule(client, "circuit_breaker_open", [ch["channel"]["id"]])
@@ -843,6 +912,45 @@ async def test_config_change_resolves_the_old_breaker_alert(client, db, change, 
     # A breaker that matches the new config is no longer dropped as a duplicate
     await _breaker_opens(client, {**config, **change})
     assert [f.state for f in await _firings(db, rule["id"])] == ["resolved", "firing"]
+
+
+@pytest.mark.parametrize("rule_type", ["cost_anomaly", "circuit_breaker_open"])
+async def test_config_change_of_a_disabled_rule_is_sent_once_it_is_enabled(client, db, org_and_key, rule_type):
+    rule, snap = await _polled_rule(client, db, org_and_key[0], "cost_anomaly")
+    if rule_type == "circuit_breaker_open":
+        ch = await _make_channel(client, "email")
+        rule = await _make_rule(client, rule_type, [ch["channel"]["id"]])
+        await _breaker_opens(client, BREAKER)
+    else:
+        await _cycle(db, rule)
+    [old] = await _firings(db, rule["id"])
+
+    with patch("app.alerting.dispatch.send_to_channel", new_callable=AsyncMock) as send:
+        for body in ({"enabled": False}, {"config": {**rule["config"], "agent_name": "new"}}):
+            assert (await client.patch(f"/v1/alerts/rules/{rule['id']}", json=body)).status_code == 200
+    send.assert_not_awaited()
+    assert [f.state for f in await _firings(db, rule["id"])] == ["resolved"]
+    assert await _cycle(db, rule) == []
+
+    assert (await client.patch(f"/v1/alerts/rules/{rule['id']}", json={"enabled": True})).status_code == 200
+    assert [(p["event"], p["alert_id"]) for p in await _cycle(db, rule)] == [("alert.resolved", old.id)]
+    assert await _cycle(db, rule) == []
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_turning_a_rule_on_or_off_with_a_new_config_tells_the_old_channel(client, db, enabled):
+    old, new = [(await _make_channel(client, "email"))["channel"]["id"] for _ in range(2)]
+    rule = await _make_rule(client, "circuit_breaker_open", [old])
+    await _breaker_opens(client, BREAKER)
+    url = f"/v1/alerts/rules/{rule['id']}"
+    assert (await client.patch(url, json={"enabled": not enabled})).status_code == 200
+
+    with patch("app.alerting.dispatch.send_to_channel", new_callable=AsyncMock) as send:
+        resp = await client.patch(url, json={"enabled": enabled, "config": {"agent_name": "new"}, "channel_ids": [new]})
+    assert resp.json()["enabled"] is enabled
+    assert [(c.args[0].id, c.args[1], c.args[2]["agent_name"]) for c in send.await_args_list] == [
+        (old, "alert.resolved", "*")]
+    assert await _cycle(db, rule) == []
 
 
 async def test_mute_and_config_change_in_one_request(client, db):

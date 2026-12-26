@@ -204,7 +204,7 @@ AlertFiring
   acked_by        text, nullable         -- user email
   context         jsonb                  -- snapshot of triggering data
   notifications_sent  int, default 0
-  held_event      text, nullable         -- message held back while the rule is muted
+  held_event      text, nullable         -- message held back while the rule is muted or disabled
 
 INDEX: (rule_id, state)
 INDEX: (org_id, state, fired_at DESC)
@@ -229,6 +229,8 @@ A background worker process runs the evaluation loop.
    - **Condition not met + no existing firing:** No-op.
 
 **`audit_integrity_failure`** rules are evaluated differently — they're event-driven (triggered by the ingest worker), not polled. They also never auto-resolve.
+
+**`circuit_breaker_open`** rules are event-driven too, with one `AlertFiring` per breaker (agent, project and resource). While such a rule is muted, opens and closes are recorded and their messages kept in `held_event`; the loop sends what still applies after the mute. A close is also recorded while the rule is disabled, and its message is sent once the rule is enabled again.
 
 ---
 

@@ -405,13 +405,15 @@ async def test_a_run_resumed_after_an_error_adds_its_new_turns(client, db, org_a
     assert sum(s.total_turns for s in snaps) == 3  # the SDK reports the whole run's turns each time
 
 
-async def test_delete_resolves_active_alerts(client, db):
+@pytest.mark.parametrize("rule_enabled", [True, False])
+async def test_delete_resolves_active_alerts(client, db, rule_enabled):
     budget = (await client.post("/v1/budgets", json={"name": "b", "period": "daily", "limit_usd": 0.5,
                                                       "agent_name": "support"})).json()
     rule = (await client.post("/v1/alerts/rules", json={"name": "r", "type": "budget_exceeded",
                                                          "config": {"budget_id": budget["id"]}, "channel_ids": []})).json()
     await client.post("/v1/events", content=_events(str(uuid.uuid4()), 1.0),
                       headers={"Content-Encoding": "gzip", "Content-Type": "application/x-ndjson"})
+    await client.patch(f"/v1/alerts/rules/{rule['id']}", json={"enabled": rule_enabled})
 
     await client.delete(f"/v1/budgets/{budget['id']}")
 

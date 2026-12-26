@@ -194,6 +194,24 @@ async def test_only_the_rule_that_failed_is_retried(sessions, sent):
         assert await firing_states(sessions, broken) == ["resolved"] * 2
 
 
+async def test_a_rule_disabled_during_its_alert_alerts_again_once_enabled(sessions, sent):
+    async with sessions() as db:
+        budget, rules = await add_tripped_budget(db, "rule")
+        rule = rules["rule"]
+        assert await cycle(db, sent) == [("rule", "firing")]
+
+        # The budget closes while the rule is disabled: the alert closes too, without a message
+        assert await cycle(db, sent, (rule, "enabled", False), (budget, "limit_usd", 100.0)) == []
+        assert await firing_states(sessions, rule) == ["resolved"]
+
+        # A trip while the rule is disabled leaves no alert behind
+        assert await cycle(db, sent, (budget, "limit_usd", 0.0)) == []
+        assert await firing_states(sessions, rule) == ["resolved"]
+
+        assert await cycle(db, sent, (budget, "limit_usd", 100.0), (rule, "enabled", True)) == []
+        assert await cycle(db, sent, (budget, "limit_usd", 0.0)) == [("rule", "firing")]
+
+
 async def test_an_alert_that_never_went_out_is_dropped_when_the_budget_closes(sessions, sent):
     async with sessions() as db:
         budget, rules = await add_tripped_budget(db, "healthy", "broken")
@@ -774,3 +792,65 @@ async def test_the_worker_does_not_repeat_a_held_message_that_ingest_is_sending(
 
     assert state == "done"
     assert sent == [("rule", "resolved"), ("rule", "firing")]
+
+
+async def add_held_breaker_alert(sessions) -> AlertRule:
+    """A breaker rule whose mute is over, with an alert that the mute held back."""
+    async with sessions() as db:
+        _, rules = await add_tripped_budget(db, "rule")
+        rule = rules["rule"]
+        rule.type, rule.config = "circuit_breaker_open", {"agent_name": "a"}
+        firing = breaker_firing(rule, "a")
+        firing.held_event = "alert.firing"
+        db.add(firing)
+        await db.commit()
+        return rule
+
+
+async def breaker_closes(sessions, rule: AlertRule) -> None:
+    async with sessions() as db:
+        await evaluator.resolve_circuit_breaker(rule.org_id, "a", "p", "r", db)
+        await db.commit()
+
+
+@pytest.mark.parametrize("change", ["close", "config"])
+@pytest.mark.parametrize(("module", "name"), [(dispatch, "send_to_channel"), (evaluator, "_alert_sent")])
+async def test_a_held_breaker_alert_that_ends_while_it_is_sent_is_resolved_after_it(
+    sessions, sent, monkeypatch, module, name, change
+):
+    """Also in the moment that the worker has the alert locked, to record that it is out."""
+    rule = await add_held_breaker_alert(sessions)
+    async with asyncio.timeout(30), asyncio.TaskGroup() as tasks:
+        with monkeypatch.context() as patch:
+            reached, resume = pause_after(patch, module, name)
+            tasks.create_task(worker.run_cycle())
+            await reached.wait()
+        ends = tasks.create_task(
+            breaker_closes(sessions, rule) if change == "close" else change_config(sessions, rule, {"agent_name": "b"}))
+        if name == "send_to_channel":
+            assert await done_or_blocked(ends, sessions) == "done"  # the slow channel does not hold it up
+        else:
+            await asyncio.sleep(0.2)  # it finds the alert locked
+            assert not ends.done()
+        resume.set()
+
+    assert await alerts(sessions, rule) == [("a", "resolved")]
+    await worker.run_cycle()
+    assert sent == [("rule", "firing"), ("rule", "resolved")]
+
+
+async def test_a_held_breaker_alert_is_not_lost_if_the_worker_stops_while_it_sends(sessions, sent, monkeypatch):
+    rule = await add_held_breaker_alert(sessions)
+    async with asyncio.timeout(30):
+        with monkeypatch.context() as patch:
+            reached, _ = pause_after(patch, dispatch, "send_to_channel")
+            stopped = asyncio.create_task(worker.run_cycle())
+            await reached.wait()
+            stopped.cancel()
+            await asyncio.wait([stopped])
+        sent.clear()
+        for _ in range(2):
+            await worker.run_cycle()
+
+    assert sent == [("rule", "firing")]
+    assert await alerts(sessions, rule) == [("a", "firing")]

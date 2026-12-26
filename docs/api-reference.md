@@ -570,9 +570,10 @@ Update a rule. All fields are optional.
 Setting `muted_until` suppresses notifications until that time.
 
 - `cost_anomaly` and `error_rate`: the rule is still checked, and its alerts are recorded and resolved, but nothing is sent. The first check after the mute sends what is left: "resolved" for an alert that was sent before the mute and cleared during it, and an alert for a problem that began during the mute and is still going on, unless you acknowledged it. A problem that began and cleared during the mute is only recorded. A disabled rule sends nothing until it is enabled again.
+- `circuit_breaker_open`: the same, for each circuit breaker. If the rule is disabled, a breaker that closes still resolves its alert, and "resolved" goes out once the rule is enabled again. A breaker that opens while the rule is disabled gets no alert; if it only closed for a while, its earlier alert stays open.
 - Other types: something that would set off the rule during the mute is not recorded and sends no alert, also not later. The "resolved" message of a `budget_exceeded` alert is still sent during the mute.
 
-Changing the `config` of a `cost_anomaly`, `error_rate` or `circuit_breaker_open` rule resolves its open alert (for `circuit_breaker_open`, the alerts of all its breakers), so the rule can alert for the new config. For `cost_anomaly` and `error_rate` this includes an acknowledged alert. The `alert.resolved` message goes out at once, or after the mute if the rule is muted. Sending the same `config` again changes nothing.
+Changing the `config` of a `cost_anomaly`, `error_rate` or `circuit_breaker_open` rule resolves its open alert (for `circuit_breaker_open`, the alerts of all its breakers), so the rule can alert for the new config. For `cost_anomaly` and `error_rate` this includes an acknowledged alert. The `alert.resolved` message goes out at once, or, if the rule is muted or disabled, once that is over. Sending the same `config` again changes nothing.
 
 Pointing a `budget_exceeded` rule at another budget resolves the open alert for the old one, and its `alert.resolved` message goes out at once, also during a mute; a disabled rule sends nothing. The alert stays open if the new `budget_id` still covers its budget, for example `*`, and that budget is still over its limit. A rule pointed at a budget that is already over its limit stays quiet until the next trip.
 
@@ -683,7 +684,7 @@ The enabled budgets covering one agent, with live status — what SDKs poll to e
 
 ### `budget_exceeded` alerts
 
-Create an alert rule with `"type": "budget_exceeded"` and `"config": {"budget_id": "<id>"}` (or `"*"` for every budget). It fires once when the budget trips, with context `budget_id`, `budget_name`, `project`, `agent_name`, `period`, `limit_usd`, `spent_usd`, `resets_at`, and resolves when the budget closes. A `*` rule resolves once no budget is tripped.
+Create an alert rule with `"type": "budget_exceeded"` and `"config": {"budget_id": "<id>"}` (or `"*"` for every budget). It fires once when the budget trips, with context `budget_id`, `budget_name`, `project`, `agent_name`, `period`, `limit_usd`, `spent_usd`, `resets_at`, and resolves when the budget closes. A `*` rule resolves once no budget is tripped. If the rule is disabled by then, its alert resolves without a message, also not later: close an open PagerDuty incident by hand.
 
 If a rule fails, for example on a short database error, the worker retries only that rule every minute. Meanwhile its firing has the state `pending` (the alert is not sent yet) or `resolving` (the budget closed, but the "resolved" message is not sent yet). An alert that is still `pending` cannot be acknowledged; when the budget closes, or its rule is muted, disabled or pointed at another budget, it is removed. A rule created or unmuted while the budget is already over its limit stays quiet until the next trip. A channel that refuses a message is not a failed rule: that message is not retried every minute. A retry never repeats a message that went out: if the server stops at the very moment it sends one, that message can be lost instead.
 
