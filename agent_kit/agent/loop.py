@@ -713,9 +713,9 @@ class AgentLoop:
         """Cost and tokens of this run's turns and the delegated runs they started."""
         cost = sum(t.cost.cost_usd + sum(r.cost_usd for r in t.tool_results) for t in self._turns)
         tokens = sum(t.cost.total_tokens + sum(r.tokens for r in t.tool_results) for t in self._turns)
-        if self._pending is not None:  # delegations of the unresolved turn
-            cost += sum(self._pending.delegated_cost_usd.values())
-            tokens += sum(self._pending.delegated_tokens.values())
+        if self._pending is not None:  # the unresolved turn's own call and its delegations
+            cost += self._pending.turn.cost.cost_usd + sum(self._pending.delegated_cost_usd.values())
+            tokens += self._pending.turn.cost.total_tokens + sum(self._pending.delegated_tokens.values())
         return cost, tokens
 
     def spend(self) -> tuple[float, int]:
