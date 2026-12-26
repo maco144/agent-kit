@@ -27,8 +27,7 @@ async def run_cycle() -> None:
 
     async with SessionLocal() as db:
         # Commit after each step: if a later one fails, alerts already sent must stay recorded or they go out again
-        await evaluate_all_rules(db)
-        await db.commit()
+        await evaluate_all_rules(db)  # commits per rule
         await evaluate_all_budgets(db)
         await db.commit()
         await retry_unsent_alerts(db)  # commits around each message

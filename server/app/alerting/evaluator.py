@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.alerting.dispatch import Message, commit_and_send, notify, prepare
 from app.models import AgentMetricSnapshot, AlertFiring, AlertRule
 
 logger = logging.getLogger("agentkit.cloud.alerts")
@@ -32,26 +34,68 @@ HELD_TYPES = (*POLLED_TYPES, "circuit_breaker_open")
 
 async def evaluate_all_rules(db: AsyncSession) -> None:
     """
-    Evaluate all polled alert rules (cost_anomaly, error_rate).
+    Check every polled rule (cost_anomaly, error_rate), and send what a mute held back. Commits per rule.
     Called by the background worker every 60 seconds.
-    circuit_breaker_open and audit_integrity_failure are event-driven.
     A muted rule is checked and recorded too; _notify holds its messages back.
     """
-    result = await db.execute(
-        select(AlertRule).where(AlertRule.enabled == True)  # noqa: E712
+    rule_ids = await db.scalars(
+        select(AlertRule.id).where(AlertRule.enabled == True, AlertRule.type.in_(HELD_TYPES))  # noqa: E712
     )
-    rules = list(result.scalars().all())
-
-    for rule in rules:
+    for rule_id in rule_ids.all():
         # First, so it does not follow the rule's next alert; and apart, so a failure there does not repeat it
-        async with rule_savepoint(rule, db):
-            await _send_held_resolved(rule, db)
-        async with rule_savepoint(rule, db):
-            if rule.type == "cost_anomaly":
-                await _eval_cost_anomaly(rule, db)
-            elif rule.type == "error_rate":
-                await _eval_error_rate(rule, db)
-            # circuit_breaker_open + audit_integrity_failure are event-driven
+        await _with_locked_rule(rule_id, _held_resolved, db)
+        await _with_locked_rule(rule_id, _check_condition, db)
+
+
+async def _with_locked_rule(
+    rule_id: str, step: Callable[[AlertRule, AsyncSession], Awaitable[list[Message]]], db: AsyncSession
+) -> None:
+    """
+    Run the step on the rule as it is now, not as it was when the cycle began, and send its messages.
+    Until the commit, update_rule waits, so the step cannot open an alert for a config that is already replaced.
+    """
+    try:
+        rule = await db.scalar(
+            select(AlertRule)
+            .where(AlertRule.id == rule_id, AlertRule.enabled == True)  # noqa: E712
+            .with_for_update(key_share=True)
+            .execution_options(populate_existing=True)
+        )
+        messages = await step(rule, db) if rule else []
+        await commit_and_send(messages, db)
+        for message in messages:
+            if message.event == "alert.firing":
+                await commit_and_send(await _alert_sent(message, db), db)
+    except Exception as exc:
+        await db.rollback()  # only this step: the others are committed
+        logger.warning("Rule %s evaluation failed: %s", rule_id, exc)
+
+
+async def _alert_sent(alert: Message, db: AsyncSession) -> list[Message]:
+    """
+    Record that a polled rule's alert is out. If update_rule resolved it during the send, it left the "resolved"
+    message to us: sent from there, it could arrive before the alert and leave an incident open.
+    """
+    firing = await db.scalar(
+        select(AlertFiring)
+        .where(AlertFiring.id == alert.payload["alert_id"])
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if firing is None:  # deleted with its rule
+        return []
+    firing.held_event = None
+    if firing.state != "resolved":
+        return []
+    return [replace(alert, event="alert.resolved", payload={**alert.payload, "event": "alert.resolved"})]
+
+
+async def _check_condition(rule: AlertRule, db: AsyncSession) -> list[Message]:
+    if rule.type == "cost_anomaly":
+        return await _eval_cost_anomaly(rule, db)
+    if rule.type == "error_rate":
+        return await _eval_error_rate(rule, db)
+    return []  # circuit_breaker_open is event-driven
 
 
 @asynccontextmanager
@@ -81,7 +125,8 @@ async def fire_circuit_breaker_open(
     """Trigger circuit_breaker_open alert when CB transitions to open."""
     rules = await _matching_cb_rules(org_id, agent_name, project, resource, db)
     for rule in rules:
-        await _send_held_resolved(rule, db)  # the mute may have ended since the worker's last check
+        # The mute may have ended since the worker's last check
+        await notify(await _held_resolved(rule, db), db)
         ctx = {
             "agent_name": agent_name,
             "project": project,
@@ -89,7 +134,7 @@ async def fire_circuit_breaker_open(
             "failure_count": failure_count,
             "occurred_at": occurred_at.isoformat(),
         }
-        await _create_firing(rule, ctx, db)
+        await notify(await _create_firing(rule, ctx, db), db)
 
 
 async def resolve_circuit_breaker(
@@ -102,7 +147,7 @@ async def resolve_circuit_breaker(
     """Resolve circuit_breaker_open alerts when CB transitions to closed."""
     rules = await _matching_cb_rules(org_id, agent_name, project, resource, db)
     for rule in rules:
-        await resolve_active_firings(rule, db)
+        await notify(await resolve_active_firings(rule, db), db)
 
 
 async def fire_audit_integrity_failure(
@@ -131,7 +176,7 @@ async def fire_audit_integrity_failure(
         if not _matches_wildcard(cfg.get("project", "*"), project):
             continue
         ctx = {"run_id": run_id, "agent_name": agent_name, "project": project}
-        await _create_firing(rule, ctx, db)
+        await notify(await _create_firing(rule, ctx, db), db)
 
 
 async def fire_tool_output_flagged(
@@ -175,7 +220,7 @@ async def fire_tool_output_flagged(
             "rules": sorted({str(f["rule"]) for f in findings if f.get("rule")}),
             "indicators": sorted({str(f["indicator"]) for f in findings if f.get("indicator")}),
         }
-        await _create_firing(rule, ctx, db)
+        await notify(await _create_firing(rule, ctx, db), db)
 
 
 # ---------------------------------------------------------------------------
@@ -183,7 +228,7 @@ async def fire_tool_output_flagged(
 # ---------------------------------------------------------------------------
 
 
-async def _eval_cost_anomaly(rule: AlertRule, db: AsyncSession) -> None:
+async def _eval_cost_anomaly(rule: AlertRule, db: AsyncSession) -> list[Message]:
     cfg = rule.config
     agent = cfg.get("agent_name", "*")
     window = int(cfg.get("window_minutes", 60))
@@ -215,10 +260,10 @@ async def _eval_cost_anomaly(rule: AlertRule, db: AsyncSession) -> None:
         }
     # relative mode (baseline comparison) deferred to a later iteration
 
-    await _update_firing_state(rule, condition_met, context, db)
+    return await _update_firing_state(rule, condition_met, context, db)
 
 
-async def _eval_error_rate(rule: AlertRule, db: AsyncSession) -> None:
+async def _eval_error_rate(rule: AlertRule, db: AsyncSession) -> list[Message]:
     cfg = rule.config
     agent = cfg.get("agent_name", "*")
     window = int(cfg.get("window_minutes", 15))
@@ -252,59 +297,60 @@ async def _eval_error_rate(rule: AlertRule, db: AsyncSession) -> None:
         "window_minutes": window,
         "agent_name": agent,
     }
-    await _update_firing_state(rule, condition_met, context, db)
+    return await _update_firing_state(rule, condition_met, context, db)
 
 
 # ---------------------------------------------------------------------------
 # Firing lifecycle helpers
+# They record a change and return its messages. The caller sends them, if it can after its commit.
 # ---------------------------------------------------------------------------
 
 
 async def _update_firing_state(
     rule: AlertRule, condition_met: bool, context: dict, db: AsyncSession
-) -> None:
+) -> list[Message]:
     existing = await _get_unresolved_firing(rule, db)
     if condition_met and existing is None:
-        await _create_firing(rule, context, db)
-    elif condition_met and existing.held_event and existing.state == "firing":  # an acked one needs no alert
+        return await _create_firing(rule, context, db)
+    if condition_met and existing.held_event and existing.state == "firing":  # an acked one needs no alert
         existing.context = context  # the numbers of now, not of when the problem began
-        await _notify(rule, existing, existing.held_event, db)
-    elif not condition_met and existing is not None:
-        await _resolve_firing(rule, existing, db)
+        return await _notify(rule, existing, existing.held_event, db)
+    if not condition_met and existing is not None:
+        return await _resolve_firing(rule, existing, db)
+    return []
 
 
-async def _notify(rule: AlertRule, firing: AlertFiring, event: str, db: AsyncSession) -> None:
-    """Send the event. While a rule of HELD_TYPES is muted, hold it: the first check after the mute sends it."""
-    from app.alerting.dispatch import dispatch_alert
-
+async def _notify(rule: AlertRule, firing: AlertFiring, event: str, db: AsyncSession) -> list[Message]:
+    """The event's message. While a rule of HELD_TYPES is muted, hold it: the first check after the mute sends it."""
     if event == "alert.resolved" and firing.held_event == "alert.firing":
-        firing.held_event = None  # nobody was told about the alert
-    elif rule.type in HELD_TYPES and rule.muted_until and rule.muted_until > datetime.utcnow():
+        firing.held_event = None  # nobody was told about the alert, or _alert_sent sends this after it
+        return []
+    if rule.type in HELD_TYPES and rule.muted_until and rule.muted_until > datetime.utcnow():
         firing.held_event = event
-    else:
-        firing.held_event = None
-        await dispatch_alert(rule, firing, event=event, db=db)
+        return []
+    # A polled rule's alert stays held until _alert_sent: if the worker stops during the send, the next check repeats it
+    messages = await prepare(rule, firing, event, db)
+    firing.held_event = event if messages and event == "alert.firing" and rule.type in POLLED_TYPES else None
+    return messages
 
 
-async def _send_held_resolved(rule: AlertRule, db: AsyncSession) -> None:
+async def _held_resolved(rule: AlertRule, db: AsyncSession) -> list[Message]:
     result = await db.execute(
         select(AlertFiring).where(
             AlertFiring.rule_id == rule.id,
             AlertFiring.state == "resolved",
             AlertFiring.held_event.is_not(None),
         )
+        .with_for_update(key_share=True, skip_locked=True)  # locked: ingest is sending it right now
     )
-    for firing in result.scalars().all():
-        await _notify(rule, firing, "alert.resolved", db)
+    return [m for firing in result.scalars().all() for m in await _notify(rule, firing, "alert.resolved", db)]
 
 
-async def _create_firing(
-    rule: AlertRule, context: dict, db: AsyncSession
-) -> AlertFiring | None:
+async def _create_firing(rule: AlertRule, context: dict, db: AsyncSession) -> list[Message]:
     """Create a new AlertFiring if none already active (deduplication)."""
     existing = await _get_unresolved_firing(rule, db)
     if existing is not None:
-        return None  # deduplicated
+        return []  # deduplicated
 
     firing = AlertFiring(
         rule_id=rule.id,
@@ -314,24 +360,21 @@ async def _create_firing(
         context=context,
     )
     db.add(firing)
-    await db.flush()  # assign ID before dispatch
-    await _notify(rule, firing, "alert.firing", db)
-    return firing
+    await db.flush()  # the message needs its ID
+    return await _notify(rule, firing, "alert.firing", db)
 
 
-async def _resolve_firing(
-    rule: AlertRule, firing: AlertFiring, db: AsyncSession
-) -> None:
+async def _resolve_firing(rule: AlertRule, firing: AlertFiring, db: AsyncSession) -> list[Message]:
     """
     Mark a firing as resolved; a muted rule of HELD_TYPES sends the message after the mute.
     audit_integrity_failure and tool_output_flagged never auto-resolve.
     """
     if rule.type in ("audit_integrity_failure", "tool_output_flagged"):
-        return
+        return []
 
     firing.state = "resolved"
     firing.resolved_at = datetime.utcnow()
-    await _notify(rule, firing, "alert.resolved", db)
+    return await _notify(rule, firing, "alert.resolved", db)
 
 
 async def _get_unresolved_firing(rule: AlertRule, db: AsyncSession) -> AlertFiring | None:
@@ -349,29 +392,35 @@ async def _get_unresolved_firing(rule: AlertRule, db: AsyncSession) -> AlertFiri
     return newest if newest is not None and newest.resolved_at is None else None
 
 
-async def resolve_active_firings(rule: AlertRule, db: AsyncSession) -> None:
+async def resolve_active_firings(rule: AlertRule, db: AsyncSession) -> list[Message]:
     """Resolve every active firing: one left behind would suppress the rule's next alert."""
-    for firing in await _active_firings(rule.id, db):
-        await _resolve_firing(rule, firing, db)
+    # Ingest keeps a firing locked while it sends that it is resolved. Leave it to ingest: waiting would hold up
+    # a PATCH behind a slow webhook, and then send the same message again.
+    firings = await _active_firings(rule.id, db, unless_locked=True)
+    return [m for firing in firings for m in await _resolve_firing(rule, firing, db)]
 
 
-async def resolve_for_new_config(rule: AlertRule, db: AsyncSession) -> None:
-    """Resolve what is open for the rule's old config. Call it before the rule changes."""
+async def resolve_for_new_config(rule: AlertRule, db: AsyncSession) -> list[Message]:
+    """Resolve what is open for the rule's old config. Call it before the rule changes, with the rule locked."""
     if rule.type == "circuit_breaker_open":
-        await resolve_active_firings(rule, db)  # the old breaker's close may no longer match the rule
-    elif rule.type in POLLED_TYPES:
+        return await resolve_active_firings(rule, db)  # the old breaker's close may no longer match the rule
+    if rule.type in POLLED_TYPES:
         firing = await _get_unresolved_firing(rule, db)
         if firing is not None:
-            await _resolve_firing(rule, firing, db)
+            return await _resolve_firing(rule, firing, db)
+    return []
 
 
-async def _active_firings(rule_id: str, db: AsyncSession) -> list[AlertFiring]:
+async def _active_firings(rule_id: str, db: AsyncSession, unless_locked: bool = False) -> list[AlertFiring]:
     """Newest first. Two requests that fire a rule at the same moment can leave several."""
-    result = await db.execute(
+    query = (
         select(AlertFiring)
         .where(AlertFiring.rule_id == rule_id, AlertFiring.state == "firing")
         .order_by(AlertFiring.fired_at.desc())
     )
+    if unless_locked:
+        query = query.with_for_update(key_share=True, skip_locked=True)
+    result = await db.execute(query)
     return list(result.scalars().all())
 
 

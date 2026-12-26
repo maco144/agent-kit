@@ -24,7 +24,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import set_committed_value
 
-from app.models import ActiveRunCache, AgentMetricSnapshot, AlertChannel, AlertFiring, AlertRule, Budget
+from app.models import ActiveRunCache, AgentMetricSnapshot, AlertFiring, AlertRule, Budget
 from app.runs import active_since
 
 logger = logging.getLogger("agentkit.cloud.budgets")
@@ -237,7 +237,7 @@ async def _send(firing_id: str, db: AsyncSession) -> None:
     Send what a firing still owes. If its rule fails, nothing was sent and the firing stays unsent.
     The new state is committed first: a crash right after it can lose the message, but never repeats it.
     """
-    from app.alerting.dispatch import notify, rule_channels
+    from app.alerting.dispatch import Message, commit_and_send, prepare
     from app.alerting.evaluator import _get_active_firing, rule_savepoint
 
     # Locked and read again: another process may have sent it or closed the budget.
@@ -253,20 +253,17 @@ async def _send(firing_id: str, db: AsyncSession) -> None:
         await db.commit()  # the rule may be locked all the same
         return
     rule, firing = row
-    channels: list[AlertChannel] = []
+    messages: list[Message] = []
     async with rule_savepoint(rule, db):
         if firing.state == "resolving":
-            firing.state = event = "resolved"
-            channels = await rule_channels(rule, db) if rule.enabled else []
+            firing.state = "resolved"
+            messages = await prepare(rule, firing, "alert.resolved", db) if rule.enabled else []
         elif not _notifies(rule, firing.context["budget_id"]) or await _get_active_firing(rule.id, db):
             await db.delete(firing)  # muted or changed since, or another budget already set off this rule
         elif not await _owes_resolved(rule.id, db):  # else it waits: the older message goes first
-            firing.state = event = "firing"
-            channels = await rule_channels(rule, db)
-    await db.commit()
-    if channels:
-        await notify(channels, rule, firing, f"alert.{event}", db)
-        await db.commit()
+            firing.state = "firing"
+            messages = await prepare(rule, firing, "alert.firing", db)
+    await commit_and_send(messages, db)
 
 
 async def _owes_resolved(rule_id: str, db: AsyncSession) -> bool:
