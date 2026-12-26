@@ -61,7 +61,7 @@ class RunRecorder:
                   error: str | None = None, duration_ms: int = 0) -> None
     def audit(self, run_id: str, event_type: str, actor: str, payload: dict[str, Any]) -> None
     def complete(self, run_id: str, num_turns: int | None = None, harness_cost_usd: float | None = None) -> None
-    def error(self, run_id: str, error_type: str, message: str) -> None
+    def error(self, run_id: str, error_type: str, message: str, harness_cost_usd: float | None = None) -> None
 ```
 
 - `start` is idempotent per `run_id`; any other call for an unknown `run_id` is dropped with a
@@ -89,8 +89,9 @@ for aggregation. So:
 1. Each `llm_turn` prices tokens with the existing tables (`anthropic._estimate_cost` for
    `claude-*` models, `openai._estimate_cost` otherwise; unknown models log once and cost 0).
 2. When the harness reports an authoritative total (`ResultMessage.total_cost_usd`), `complete`
-   emits one extra `turn_complete` with `cost_usd = harness_total − priced_sum`, zero tokens, and
+   and `error` emit one extra `turn_complete` with `cost_usd = harness_total − priced_sum`, zero tokens, and
    `payload.reconciliation = true` — only if the difference exceeds $0.000001.
+   A total that is not finite is ignored.
 3. `run_complete.total_cost_usd` carries the authoritative figure.
 
 ## Claude Agent SDK mapping
@@ -109,7 +110,7 @@ in run metadata. Hook events for a session with no observed run are dropped with
 | `PostToolUseFailure` hook | `tool_call(..., success=False, error=error)` |
 | `SubagentStart` / `SubagentStop` hooks | `audit("subagent_start" / "subagent_stop", actor=agent_type, {agent_id})` |
 | `PreCompact` hook | `audit("context_compaction", actor="claude-agent-sdk", {trigger})` |
-| `ResultMessage` | `is_error` → `error("ResultError", subtype/errors)`; else `complete(num_turns, harness_cost_usd=total_cost_usd)` |
+| `ResultMessage` | `is_error` → `error("ResultError", subtype/errors, harness_cost_usd=total_cost_usd)`, without a cost of 0 (the CLI can report that after a crash); else `complete(num_turns, harness_cost_usd=total_cost_usd)` |
 | Exception raised by the wrapped iterator | `error(type(exc).__name__, str(exc))`, then re-raise unchanged |
 | Iterator exhausted with no `ResultMessage` | `error("IncompleteRun", "message stream ended without a result")` |
 
