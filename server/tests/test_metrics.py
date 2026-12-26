@@ -539,8 +539,9 @@ async def test_agents_endpoint_with_cb_state(client, db):
     ([("prod", "anthropic", "half_open"), ("prod", "openai", "closed")], {"prod": "half_open", "staging": "closed"}),
     ([("prod", "anthropic", "open"), ("prod", "openai", "open"), ("prod", "openai", "closed"),
       ("prod", "anthropic", "closed")], {"prod": "closed", "staging": "closed"}),
+    ([("prod", "anthropic", "OPEN"), ("prod", "openai", "closed")], {"prod": "OPEN", "staging": "closed"}),
 ], ids=["opened-in-staging-only", "closed-in-staging-only", "open-beats-later-closed", "open-beats-later-half-open",
-        "half-open-beats-later-closed", "closed-when-all-are"])
+        "half-open-beats-later-closed", "closed-when-all-are", "unknown-beats-closed"])
 async def test_agents_endpoint_shows_the_worst_breaker_state_per_project(
     client, db, org_and_key, transitions, expected
 ):

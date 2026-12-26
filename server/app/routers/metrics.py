@@ -34,7 +34,8 @@ from app.schemas import (
 router = APIRouter(prefix="/v1/metrics", tags=["metrics"])
 
 _DEFAULT_WINDOW_HOURS = 24
-_CB_STATES_WORST_FIRST = ("open", "half_open", "closed")
+# Worst first. Ingest stores any state a client sends: an unknown one (2) must not pass for closed.
+_CB_STATE_RANK = {"open": 0, "half_open": 1, "closed": 3}
 
 
 def _parse_window(
@@ -342,8 +343,8 @@ async def get_agents(
             total_cost_usd=round(cost, 6),
             avg_cost_per_run_usd=round(cost / n, 6) if n > 0 else 0.0,
             avg_turns=round(a["total_turns"] / n, 2) if n > 0 else 0.0,
-            circuit_breaker_state=next(
-                (s for s in _CB_STATES_WORST_FIRST if s in cb_states[(agent_name, proj)]), "closed"
+            circuit_breaker_state=min(
+                cb_states[(agent_name, proj)], key=lambda s: (_CB_STATE_RANK.get(s, 2), s), default="closed"
             ),
             last_seen=a["last_bucket"],
         ))
