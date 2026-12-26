@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.alerting.dispatch import commit_and_send
 from app.alerting.evaluator import resolve_for_new_config
 from app.auth import get_current_org
 from app.database import get_db
@@ -195,7 +196,8 @@ async def update_rule(
     org: Organization = Depends(get_current_org),
     db: AsyncSession = Depends(get_db),
 ) -> AlertRuleSchema:
-    rule = await _get_rule_or_404(rule_id, org.id, db)
+    # Locked: the worker may be checking the old config right now, and must not open an alert for it afterwards
+    rule = await _get_rule_or_404(rule_id, org.id, db, lock=True)
 
     if body.config is not None:
         _validate_rule_config(rule.type, body.config)
@@ -208,8 +210,9 @@ async def update_rule(
 
     # An alert for the old config would block the first one for the new config.
     # Resolve it before changing the rule: the message names the old agent and goes to the old channels.
+    messages = []
     if body.config is not None and body.config != rule.config:
-        await resolve_for_new_config(rule, db)
+        messages = await resolve_for_new_config(rule, db)
 
     if body.name is not None:
         rule.name = body.name
@@ -221,8 +224,7 @@ async def update_rule(
         rule.channel_ids = body.channel_ids
     rule.updated_at = datetime.utcnow()
 
-    await db.commit()
-    await db.refresh(rule)
+    await commit_and_send(messages, db)
     return AlertRuleSchema.model_validate(rule)
 
 
@@ -232,9 +234,7 @@ async def delete_rule(
     org: Organization = Depends(get_current_org),
     db: AsyncSession = Depends(get_db),
 ) -> None:
-    rule = await _get_rule_or_404(rule_id, org.id, db)
-    if rule.type == "budget_exceeded":  # app.budgets locks a rule before its firings; for other types it is the reverse
-        rule = await _get_rule_or_404(rule_id, org.id, db, lock=True)
+    rule = await _get_rule_or_404(rule_id, org.id, db, lock=True)  # before its firings, as the worker does
     # Cascade: delete all firings for this rule
     firings_result = await db.execute(
         select(AlertFiring).where(AlertFiring.rule_id == rule.id)
@@ -329,7 +329,8 @@ async def _get_channel_or_404(channel_id: str, org_id: str, db: AsyncSession) ->
 
 async def _get_rule_or_404(rule_id: str, org_id: str, db: AsyncSession, lock: bool = False) -> AlertRule:
     query = select(AlertRule).where(AlertRule.id == rule_id, AlertRule.org_id == org_id)
-    result = await db.execute(query.with_for_update() if lock else query)
+    # key_share: ingest holds a foreign-key lock on the rule while it sends a new alert; do not wait for that
+    result = await db.execute(query.with_for_update(key_share=True) if lock else query)
     rule = result.scalar_one_or_none()
     if rule is None:
         raise HTTPException(status_code=404, detail=f"Rule '{rule_id}' not found.")

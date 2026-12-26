@@ -101,7 +101,7 @@ async def test_a_rule_only_notifies_its_own_orgs_channels(db, monkeypatch):
     rule = AlertRule(id="r", org_id="mine", name="r", type="error_rate", config={}, channel_ids=[c.id for c in channels])
     firing = AlertFiring(id="f", rule_id="r", org_id="mine", fired_at=datetime.utcnow(), context={}, notifications_sent=0)
 
-    await dispatch.dispatch_alert(rule, firing, "alert.firing", db)
+    await dispatch.notify(await dispatch.prepare(rule, firing, "alert.firing", db), db)
 
     assert sent == [channels[0].id]
 

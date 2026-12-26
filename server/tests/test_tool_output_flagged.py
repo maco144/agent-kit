@@ -72,7 +72,7 @@ def no_dispatch(monkeypatch):
     async def noop(*args, **kwargs) -> None:
         return None
 
-    monkeypatch.setattr("app.alerting.dispatch.dispatch_alert", noop)
+    monkeypatch.setattr("app.alerting.dispatch.send_to_channel", noop)
 
 
 async def test_fires_at_or_above_min_severity_with_context(client, db):

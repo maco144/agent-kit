@@ -1,5 +1,5 @@
-"""Budget alerts on a real Postgres: one broken rule next to healthy ones, a run that finishes during a check,
-and two evaluations at the same moment.
+"""Alerts on a real Postgres: one broken rule next to healthy ones, a run that finishes during a check,
+two evaluations at the same moment, and a rule that changes while it is checked.
 
 SQLite keeps the alert records despite a rollback and has no row locks, which hides these bugs.
 """
@@ -15,7 +15,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app import budgets, worker
-from app.alerting import dispatch
+from app.alerting import dispatch, evaluator
 from app.budgets import evaluate_budgets
 from app.database import Base
 from app.models import AlertChannel, AlertFiring, AlertRule, Budget, Organization
@@ -426,8 +426,13 @@ async def test_a_rule_can_be_deleted_while_its_alert_is_closed(sessions, sent, m
     assert await firing_states(sessions, rules["rule"]) == []
 
 
+async def change_config(sessions, rule: AlertRule, config: dict) -> None:
+    async with sessions() as db:
+        await alerts_router.update_rule(rule.id, UpdateRuleRequest(config=config), Organization(id=rule.org_id), db)
+
+
 async def test_an_error_rate_rule_can_be_deleted_while_its_config_changes(sessions, sent, monkeypatch):
-    """Such a rule is locked after its firing, not before it as a budget rule is."""
+    """Both lock the rule before its firing: in another order they would deadlock."""
     async with sessions() as db:
         budget, rules = await add_tripped_budget(db, "rule")
         rule, org = rules["rule"], await db.get(Organization, budget.org_id)
@@ -435,18 +440,14 @@ async def test_an_error_rate_rule_can_be_deleted_while_its_config_changes(sessio
         db.add(AlertFiring(rule_id=rule.id, org_id=org.id))
         await db.commit()
 
-    async def change() -> None:
-        async with sessions() as db:
-            await alerts_router.update_rule(rule.id, UpdateRuleRequest(config={"threshold_pct": 5}), org, db)
-
     async def delete() -> None:
         async with sessions() as db:
             await alerts_router.delete_rule(rule.id, org, db)
 
     async with asyncio.timeout(30):
         with monkeypatch.context() as patch:
-            reached, resume = pause_after(patch, dispatch, "send_to_channel")
-            changing = asyncio.create_task(change())
+            reached, resume = pause_after(patch, alerts_router, "resolve_for_new_config")
+            changing = asyncio.create_task(change_config(sessions, rule, {"threshold_pct": 5}))
             await reached.wait()
         deleting = asyncio.create_task(delete())
         assert await done_or_blocked(deleting, sessions) == "blocked"
@@ -495,3 +496,133 @@ async def test_a_delete_does_not_deadlock_with_an_evaluation_of_the_same_org(ses
         (left,) = await db.scalars(select(Budget))
     assert left.id == older.id and left.tripped_at is not None
     assert sent == [("healthy", "firing")]  # not resolved: the older budget is over its limit
+
+
+OLD, NEW = ({"agent_name": name, "threshold_usd": 1.0} for name in ("old-agent", "new-agent"))
+
+
+async def add_cost_rules(db, *names: str) -> dict[str, AlertRule]:
+    """Cost rules for the old agent. Both agents are over the threshold."""
+    budget, rules = await add_tripped_budget(db, *names)
+    for rule in rules.values():
+        rule.type, rule.config = "cost_anomaly", OLD
+    for config in (OLD, NEW):
+        spent = snapshot(budget.org_id, 5.0, datetime.utcnow())
+        spent.agent_name = config["agent_name"]
+        db.add(spent)
+    await db.commit()
+    return rules
+
+
+async def alerts(sessions, rule: AlertRule) -> list[tuple[str, str]]:
+    async with sessions() as db:
+        firings = await db.scalars(select(AlertFiring).where(AlertFiring.rule_id == rule.id)
+                                   .order_by(AlertFiring.fired_at))
+        return [(firing.context["agent_name"], firing.state) for firing in firings]
+
+
+async def test_rules_changed_during_a_worker_cycle_alert_for_the_new_config(sessions, sent, monkeypatch):
+    async with sessions() as db:
+        rules = await add_cost_rules(db, "one", "two")
+
+    async with asyncio.timeout(30), asyncio.TaskGroup() as tasks:
+        with monkeypatch.context() as patch:  # the cycle has loaded both rules and sends the first one's alert
+            reached, resume = pause_after(patch, dispatch, "send_to_channel")
+            tasks.create_task(worker.run_cycle())
+            await reached.wait()
+        [(first, _)] = sent
+        [second] = rules.keys() - {first}
+        for name in (first, second):
+            change = tasks.create_task(change_config(sessions, rules[name], NEW))
+            assert await done_or_blocked(change, sessions) == "done"  # the slow channel does not hold it up
+        resume.set()
+
+    assert await alerts(sessions, rules[first]) == [("old-agent", "resolved")]
+    assert await alerts(sessions, rules[second]) == [("new-agent", "firing")]
+    for _ in range(2):
+        await worker.run_cycle()
+    assert await alerts(sessions, rules[first]) == [("old-agent", "resolved"), ("new-agent", "firing")]
+    assert sent == [(first, "firing"), (first, "resolved"), (second, "firing"), (first, "firing")]
+
+
+async def test_a_config_change_waits_for_the_check_of_the_old_config(sessions, sent, monkeypatch):
+    async with sessions() as db:
+        rule = (await add_cost_rules(db, "rule"))["rule"]
+
+    async with asyncio.timeout(30), asyncio.TaskGroup() as tasks:
+        with monkeypatch.context() as patch:
+            reached, resume = pause_after(patch, evaluator, "_eval_cost_anomaly")
+            tasks.create_task(worker.run_cycle())
+            await reached.wait()
+        change = tasks.create_task(change_config(sessions, rule, NEW))
+        assert await done_or_blocked(change, sessions) == "blocked"
+        resume.set()
+
+    assert await alerts(sessions, rule) == [("old-agent", "resolved")]
+    await worker.run_cycle()
+    assert await alerts(sessions, rule) == [("old-agent", "resolved"), ("new-agent", "firing")]
+    assert sorted(sent) == [("rule", "firing")] * 2 + [("rule", "resolved")]
+
+
+async def test_a_cost_rule_that_failed_alerts_once_it_works(sessions, sent):
+    async with sessions() as db:
+        rules = await add_cost_rules(db, "healthy", "broken")
+        assert await cycle(db, sent) == [("healthy", "firing")]
+        assert await alerts(sessions, rules["broken"]) == []
+        assert await cycle(db, sent, (rules["broken"], "channel_ids", rules["healthy"].channel_ids)) == [("broken", "firing")]
+
+
+@pytest.mark.parametrize("new_state", ["open", "closed"])
+async def test_a_slow_breaker_message_does_not_hold_up_a_config_change(sessions, sent, monkeypatch, new_state):
+    async with sessions() as db:
+        _, rules = await add_tripped_budget(db, "rule")
+        rule = rules["rule"]
+        rule.type, rule.config = "circuit_breaker_open", {"agent_name": "a"}
+        if new_state == "closed":
+            db.add(AlertFiring(rule_id=rule.id, org_id=rule.org_id))
+        await db.commit()
+
+    async def ingest() -> None:
+        async with sessions() as db:
+            if new_state == "open":
+                await evaluator.fire_circuit_breaker_open(rule.org_id, "a", "p", "r", 5, NOW, db)
+            else:
+                await evaluator.resolve_circuit_breaker(rule.org_id, "a", "p", "r", db)
+            await db.commit()
+
+    async with asyncio.timeout(30), asyncio.TaskGroup() as tasks:
+        with monkeypatch.context() as patch:
+            reached, resume = pause_after(patch, dispatch, "send_to_channel")
+            tasks.create_task(ingest())
+            await reached.wait()
+        change = tasks.create_task(change_config(sessions, rule, {"agent_name": "b"}))
+        state = await done_or_blocked(change, sessions)
+        resume.set()
+
+    assert state == "done"
+    assert sent == [("rule", "firing" if new_state == "open" else "resolved")]
+
+
+async def test_the_worker_does_not_repeat_a_held_message_that_ingest_is_sending(sessions, sent, monkeypatch):
+    async with sessions() as db:
+        _, rules = await add_tripped_budget(db, "rule")
+        rule = rules["rule"]
+        rule.type, rule.config = "circuit_breaker_open", {"agent_name": "a"}
+        db.add(AlertFiring(rule_id=rule.id, org_id=rule.org_id, state="resolved", held_event="alert.resolved"))
+        await db.commit()
+
+    async def ingest() -> None:
+        async with sessions() as db:
+            await evaluator.fire_circuit_breaker_open(rule.org_id, "a", "p", "r", 5, NOW, db)
+            await db.commit()
+
+    async with asyncio.timeout(30), asyncio.TaskGroup() as tasks:
+        with monkeypatch.context() as patch:
+            reached, resume = pause_after(patch, dispatch, "send_to_channel")
+            tasks.create_task(ingest())
+            await reached.wait()
+        state = await done_or_blocked(tasks.create_task(worker.run_cycle()), sessions)
+        resume.set()
+
+    assert state == "done"
+    assert sent == [("rule", "resolved"), ("rule", "firing")]

@@ -9,11 +9,13 @@ import json
 import logging
 import os
 import smtplib
+from dataclasses import dataclass
 from datetime import datetime
 from email.message import EmailMessage
 from typing import TYPE_CHECKING, Any
 
 import httpx
+from sqlalchemy import select, update
 
 if TYPE_CHECKING:
     from app.models import AlertChannel, AlertFiring, AlertRule
@@ -28,24 +30,29 @@ _PAGERDUTY_URL = "https://events.pagerduty.com/v2/enqueue"
 # ---------------------------------------------------------------------------
 
 
-async def dispatch_alert(
-    rule: AlertRule,
-    firing: AlertFiring,
-    event: str,
-    db: Any,
-) -> None:
-    """
-    Send notification to all channels attached to the rule.
-    An exception means nothing was sent, so the caller can try again without repeating a notification.
-    """
+@dataclass(frozen=True)
+class Message:
+    """One notification, complete: the rule may change or be deleted before it is sent."""
+    channels: list[AlertChannel]
+    event: str
+    payload: dict
+
+
+async def prepare(rule: AlertRule, firing: AlertFiring, event: str, db: Any) -> list[Message]:
+    """The message for the rule's channels; none if it has no channels."""
     channels = await rule_channels(rule, db)
-    if channels:
-        await notify(channels, rule, firing, event, db)
+    return [Message(channels, event, _build_payload(rule, firing, event))] if channels else []
+
+
+async def commit_and_send(messages: list[Message], db: Any) -> None:
+    """Commit first: no lock is held during a slow send, and nothing goes out that is not recorded."""
+    await db.commit()  # if this fails, nothing was sent and the caller can try again
+    await notify(messages, db)
+    await db.commit()
 
 
 async def rule_channels(rule: AlertRule, db: Any) -> list[AlertChannel]:
     """The channels attached to the rule that still exist in its organization."""
-    from sqlalchemy import select
     from app.models import AlertChannel
 
     channels = []
@@ -57,22 +64,29 @@ async def rule_channels(rule: AlertRule, db: Any) -> list[AlertChannel]:
     return channels
 
 
-async def notify(channels: list[AlertChannel], rule: AlertRule, firing: AlertFiring, event: str, db: Any) -> None:
-    """Send to each channel and count the successes. A failure is logged, never raised."""
-    payload = _build_payload(rule, firing, event)
-    sent = 0
-    for channel in channels:
-        try:
-            await send_to_channel(channel, event, payload)
-            sent += 1
-        except Exception as exc:
-            logger.warning("Channel %s (%s) dispatch failed: %s", channel.id, channel.type, exc)
+async def notify(messages: list[Message], db: Any) -> None:
+    """Send each message to its channels, then count the successes. A failure is logged, never raised."""
+    from app.models import AlertFiring
 
-    try:
-        async with db.begin_nested():
-            firing.notifications_sent += sent
-    except Exception as exc:
-        logger.warning("Notification count of alert %s was not saved: %s", payload["alert_id"], exc)
+    counts = []
+    for message in messages:
+        sent = 0
+        for channel in message.channels:
+            try:
+                await send_to_channel(channel, message.event, message.payload)
+                sent += 1
+            except Exception as exc:
+                logger.warning("Channel %s (%s) dispatch failed: %s", channel.id, channel.type, exc)
+        if sent:
+            counts.append((message.payload["alert_id"], sent))
+
+    for alert_id, sent in counts:
+        try:
+            async with db.begin_nested():
+                await db.execute(update(AlertFiring).where(AlertFiring.id == alert_id)
+                                 .values(notifications_sent=AlertFiring.notifications_sent + sent))
+        except Exception as exc:
+            logger.warning("Notification count of alert %s was not saved: %s", alert_id, exc)
 
 
 async def send_to_channel(channel: AlertChannel, event: str, payload: dict) -> None:
