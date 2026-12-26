@@ -556,7 +556,7 @@ async def _handle_audit_flush(raw: dict, org_id: str, db: AsyncSession) -> None:
     else:
         # A later flush may redeliver the log, or extend it (a failed run resumed), never replace what it holds
         if run.final_root_hash and (run.final_root_hash, run.event_count) != (final_root_hash, event_count):
-            if not resumes_failed_log(run, await load_events(run, db), raw_events):
+            if not resumes_failed_log(run, await load_events(run, db), raw_events, final_root_hash, event_count):
                 raise ValueError(f"run {run_id} already has an audit log with a different root or event count")
             run.integrity = "pending"
         run.final_root_hash = final_root_hash

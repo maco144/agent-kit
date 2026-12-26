@@ -508,6 +508,17 @@ async def test_an_extension_with_a_broken_new_event_is_refused(client, flush):
     assert (await flush(make_audit_flush_event(run_id, build_audit_chain(2, after=failed))))[0] == "verified"
 
 
+@pytest.mark.parametrize("claim", [{"event_count": 9}, {"final_root_hash": "f" * 64}], ids=str)
+async def test_an_extension_that_claims_another_end_is_refused(client, flush, claim):
+    failed = build_audit_chain(3, last="agent_error")
+    run_id = str(uuid.uuid4())
+    await flush(make_audit_flush_event(run_id, failed))
+
+    event = make_audit_flush_event(run_id, build_audit_chain(2, after=failed))
+    event["payload"].update(claim)
+    await reject(client, event)
+
+
 async def test_an_extension_cannot_rewrite_the_failed_log(client, flush):
     failed = build_audit_chain(3, last="agent_error")
     run_id = str(uuid.uuid4())

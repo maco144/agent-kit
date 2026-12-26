@@ -93,14 +93,19 @@ def verify_chain(run: AuditRun, events: list[AuditEvent]) -> ChainCheck:
     return ChainCheck(True)
 
 
-def resumes_failed_log(run: AuditRun, stored: list[AuditEvent], raw_events: list[dict[str, Any]]) -> bool:
+def resumes_failed_log(
+    run: AuditRun, stored: list[AuditEvent], raw_events: list[dict[str, Any]], final_root_hash: str, event_count: int
+) -> bool:
     """
     Whether a flushed log is a resumed run's: the run's whole stored log, which ends in agent_error, then new
-    events that chain on from its root. Checked before storing, so a bad extension leaves the stored log as it was.
+    events that chain on from its root to the end the flush claims. Checked before storing, so a bad extension
+    leaves the stored log as it was.
     """
     count = len(stored)
     version = chain_version(run.genesis_root)
-    if version is None or count == 0 or count != run.event_count or len(raw_events) <= count:
+    if version is None or count == 0 or count != run.event_count:
+        return False
+    if len(raw_events) <= count or len(raw_events) != event_count:
         return False
     if stored[-1].event_type != "agent_error" or stored[-1].leaf_hash != run.final_root_hash:
         return False
@@ -117,7 +122,7 @@ def resumes_failed_log(run: AuditRun, stored: list[AuditEvent], raw_events: list
         root = _leaf_hash(version, root, *fields, parse_utc_or_now(ev.get("timestamp")))
         if ev.get("leaf_hash") != root:
             return False
-    return True
+    return root == final_root_hash
 
 
 async def load_events(run: AuditRun, db: AsyncSession) -> list[AuditEvent]:
