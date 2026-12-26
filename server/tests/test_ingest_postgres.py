@@ -166,6 +166,29 @@ async def test_spend_before_a_reset_is_booked_once_by_parallel_requests(server_u
         await engine.dispose()
 
 
+async def test_parallel_turns_of_one_run_are_all_counted(server_url, postgres_url):
+    """Each request adds its turn to the run's row; none overwrites another's with a stale total."""
+    run_id = str(uuid.uuid4())
+    engine = create_async_engine(postgres_url)
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as db:
+            org, key = await new_org(db)
+        async with httpx.AsyncClient(base_url=server_url, headers={**_headers(), "Authorization": f"Bearer {key}"},
+                                     timeout=60, limits=httpx.Limits(max_connections=None)) as client:
+            async def send(*events: dict) -> None:
+                resp = await client.post("/v1/events", content=ndjson_body(list(events)))
+                assert resp.json()["accepted"] == len(events)
+
+            await send(make_run_start(run_id))
+            await asyncio.gather(*(send(make_turn_complete(run_id, cost_usd=1.0, input_tokens=10, output_tokens=1))
+                                   for _ in range(40)))
+        async with AsyncSession(engine) as db:
+            cache = await find_active_run(org.id, run_id, db)
+        assert (cache.turns_so_far, cache.cost_so_far_usd, cache.input_tokens, cache.output_tokens) == (40, 40.0, 400, 40)
+    finally:
+        await engine.dispose()
+
+
 WAITING = "SELECT count(*) = {} FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0"
 WAITING_IN_LINE = """SELECT count(*) > 0 FROM pg_stat_activity a JOIN pg_stat_activity b ON b.pid = ANY(pg_blocking_pids(a.pid))
                      WHERE cardinality(pg_blocking_pids(b.pid)) > 0"""
