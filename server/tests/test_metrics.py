@@ -154,6 +154,14 @@ async def test_an_unusable_turn_count_after_a_resume_adds_only_the_new_turns(cli
     assert (sum(s.runs_total for s in snaps), sum(s.total_turns for s in snaps)) == (2, 3)
 
 
+async def test_a_resumed_run_that_fails_before_a_new_turn_counts_under_its_own_agent(client, db, org_and_key):
+    run_id, agent = str(uuid.uuid4()), "resumed-agent"
+    snaps = await _snapshots_after(client, db, org_and_key[0], make_run_start(run_id, agent=agent),
+                                   make_run_error(run_id, agent=agent), make_run_error(run_id, agent=agent, turn_count=2))
+    assert {(s.project, s.agent_name) for s in snaps} == {("test", agent)}
+    assert (sum(s.runs_total for s in snaps), sum(s.runs_error for s in snaps)) == (2, 2)
+
+
 @pytest.mark.parametrize("odd", ["3", [3], True, 2.5, 2**31, 1e300, INF], ids=str)
 async def test_a_failed_run_with_an_unusable_turn_count_counts_no_turns(client, db, org_and_key, odd):
     run_id = str(uuid.uuid4())

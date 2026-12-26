@@ -327,7 +327,7 @@ async def _handle_run_complete(
     else:  # the active run holds only the turns since an earlier run_error
         active = await find_active_run(org_id, run_id, db)
         total_turns = active.turns_so_far if active else 0
-    await _upsert_metric_snapshot(run_id, org_id, occurred_at, total_turns, success=True, db=db)
+    await _upsert_metric_snapshot(raw, org_id, occurred_at, total_turns, success=True, db=db)
 
     # The run's calls to its provider worked, so close that breaker's alert: an earlier run may have ended
     # while the breaker was open, and then no closed transition is ever reported
@@ -418,11 +418,10 @@ async def rename_run(cache: ActiveRunCache, agent_name: str, db: AsyncSession) -
 async def _handle_run_error(
     raw: dict, org_id: str, occurred_at: datetime, db: AsyncSession
 ) -> None:
-    run_id = raw.get("run_id", "")
     payload = raw.get("payload", {})
     # Without a usable count this stays 0: a resumed run reports all its turns again when it ends
     total_turns = await _new_turns(raw, org_id, _turn_count(payload.get("turn_count")), db)
-    await _upsert_metric_snapshot(run_id, org_id, occurred_at, total_turns, success=False, db=db)
+    await _upsert_metric_snapshot(raw, org_id, occurred_at, total_turns, success=False, db=db)
 
 
 async def _handle_circuit_state_change(
@@ -471,7 +470,7 @@ async def _handle_circuit_state_change(
 
 
 async def _upsert_metric_snapshot(
-    run_id: str,
+    raw: dict,
     org_id: str,
     occurred_at: datetime,
     total_turns: int,
@@ -480,15 +479,16 @@ async def _upsert_metric_snapshot(
 ) -> None:
     """Aggregate run metrics into the minute bucket and clean up ActiveRunCache."""
     # Read accumulated data from ActiveRunCache
-    cache = await find_active_run(org_id, run_id, db, lock=True)
+    cache = await find_active_run(org_id, raw.get("run_id", ""), db, lock=True)
     counted_at = occurred_at
     if cache is not None:
         # A client's slow clock must not move the last turn's spend to a budget period that is already over
         counted_at = max(occurred_at, cache.last_event_at or occurred_at)
         await book_earlier_days(cache, counted_at, db)
 
-    project = cache.project if cache else "default"
-    agent_name = cache.agent_name if cache else ""
+    # Without one (e.g. a resumed run that failed again before a new turn), count it under the event's own agent
+    project = cache.project if cache else raw.get("project", "default")
+    agent_name = cache.agent_name if cache else raw.get("agent_name", "")
     model = cache.model if cache else ""
     input_tokens = cache.input_tokens if cache else 0
     output_tokens = cache.output_tokens if cache else 0
