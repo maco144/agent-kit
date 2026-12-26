@@ -729,11 +729,53 @@ async def test_config_change_of_a_muted_rule_is_sent_after_the_mute(client, db, 
     assert await _cycle(db, rule) == []
 
 
-@pytest.mark.asyncio
-async def test_config_change_keeps_alerts_of_event_driven_rules(client, db, org_and_key):
+@pytest.mark.parametrize("muted", [False, True])
+@pytest.mark.parametrize("change", [{"project": "staging"}, {"agent_name": "another"}, {"resource": "openai"}])
+async def test_config_change_resolves_the_old_breaker_alert(client, db, change, muted):
+    ch = await _make_channel(client, "email")
+    agent = f"cb-config-{uuid.uuid4().hex[:6]}"
+    config = {"agent_name": agent, "project": "prod", "resource": "anthropic"}
+    rule = await _make_rule(client, "circuit_breaker_open", [ch["channel"]["id"]], config=config)
+    url = f"/v1/alerts/rules/{rule['id']}"
+
+    async def breaker_opens(new_config: dict) -> None:
+        event = _cb_event(str(uuid.uuid4()), "closed", "open", new_config["agent_name"], new_config["project"])
+        event["payload"]["resource"] = new_config["resource"]
+        resp = await client.post("/v1/events", content=ndjson_body([event]), headers=_ingest_headers())
+        assert resp.status_code == 202
+
+    async def patch_config(new_config: dict) -> list[tuple[str, str]]:
+        """Update the rule and return the notifications that sent."""
+        with patch("app.alerting.dispatch.send_to_channel", new_callable=AsyncMock) as send:
+            assert (await client.patch(url, json={"config": new_config})).status_code == 200
+        return [(c.args[1], c.args[2]["alert_id"]) for c in send.await_args_list]
+
+    await breaker_opens(config)
+    [old] = await _firings(db, rule["id"])
+    if muted:
+        await _mute(db, rule, 1)
+
+    assert await patch_config(config) == []  # the same config
+    assert [f.state for f in await _firings(db, rule["id"])] == ["firing"]
+
+    resolved = [("alert.resolved", old.id)]
+    assert await patch_config({**config, **change}) == ([] if muted else resolved)
+    assert [f.state for f in await _firings(db, rule["id"])] == ["resolved"]
+    if muted:
+        assert await _cycle(db, rule) == []
+        await _mute(db, rule, -1)
+        assert [(p["event"], p["alert_id"]) for p in await _cycle(db, rule)] == resolved
+    assert await _cycle(db, rule) == []
+
+    # A breaker that matches the new config is no longer dropped as a duplicate
+    await breaker_opens({**config, **change})
+    assert [f.state for f in await _firings(db, rule["id"])] == ["resolved", "firing"]
+
+
+async def test_config_change_keeps_an_audit_alert(client, db, org_and_key):
     org, _ = org_and_key
     ch = await _make_channel(client, "email")
-    rule = await _make_rule(client, "circuit_breaker_open", [ch["channel"]["id"]])
+    rule = await _make_rule(client, "audit_integrity_failure", [ch["channel"]["id"]])
     db.add(AlertFiring(rule_id=rule["id"], org_id=org.id, state="firing", fired_at=datetime.utcnow(), context={}))
     await db.commit()
 
