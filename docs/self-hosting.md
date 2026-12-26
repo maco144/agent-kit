@@ -62,12 +62,22 @@ Interactive API docs at `http://localhost:8000/docs`. For the alert worker in th
 
 ### Upgrading
 
-Back up the database, stop the API and worker, then run `alembic upgrade head` and start them again. A server that keeps
+Stop the API and worker, back up the database, then run `alembic upgrade head` and start them again. A server that keeps
 running while a migration changes its tables can lose events. With Docker Compose, in `server/`:
 
 ```bash
-docker compose build && docker compose stop api worker && docker compose up -d
+docker compose build && docker compose stop api worker
 ```
+
+Now [make a backup](#backups); the database is still running. Then migrate and start:
+
+```bash
+docker compose run --rm api true && docker compose up -d
+```
+
+`docker compose run --rm api true` applies the migrations and exits (unless `.env` sets `RUN_MIGRATIONS=0`). Without it,
+the worker starts while the API container is still migrating, and the two can deadlock. If a migration fails, the API and
+worker stay down.
 
 A SQLite database whose tables the server created itself (no
 `alembic upgrade` before) first has to be marked with the version it was made by; for 0.5.1 that is:
@@ -207,6 +217,10 @@ server {
 ### Kubernetes (untested sketch)
 
 The compose stack above is what we run. This manifest is a starting point, not a tested deployment.
+
+Before an upgrade, scale the Deployment to 0, wait until its pods are gone, and back up the database. A rolling update
+keeps the old pods running during the migration, so they can lose events. Start the new version with 1 replica, and scale
+up once it is ready: pods that start together all try to migrate, and those that lose the race fail and retry.
 
 ```yaml
 apiVersion: apps/v1
