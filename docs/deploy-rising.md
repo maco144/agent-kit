@@ -106,5 +106,11 @@ curl -fsS -H "Authorization: Bearer $K" http://127.0.0.1:8020/v1/audit/runs
   duplicate alerts.
 - The `agentkit-db` volume holds the audit chains that evidence bundles are built from. Back it up on the
   schedule you would want for auditor-facing records.
-- Rolling back: `docker compose down`, `git checkout <previous tag>`, `docker compose up -d --build`. Database
-  migrations are forward-only: to go back past one, you also need the backup made during the upgrade.
+- Rolling back: database migrations are forward-only, and an old version does not start on a migrated database
+  (it stops with `Can't locate revision`, so the API stays down). If the upgrade ran no migration: `docker compose
+  down`, `git checkout <previous tag>`, `docker compose up -d --build`. If it ran one:
+  1. Stop the API and worker: `docker compose stop api worker`.
+  2. Check out the previous commit or tag: `git checkout <previous tag>`.
+  3. Build it: `docker compose build`.
+  4. Restore the backup made during the upgrade, as in [Restoring](self-hosting.md#restoring).
+  5. Start it: `docker compose up -d`.

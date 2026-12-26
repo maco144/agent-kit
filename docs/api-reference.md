@@ -52,7 +52,7 @@ Payload shapes by `event_type`:
 |---|---|
 | `run_start` | `model`, `prompt_hash` |
 | `turn_complete` | `turn_index`, `input_tokens`, `output_tokens`, `cost_usd`, `duration_ms`, `tool_names`, optional `reconciliation` |
-| `run_complete` | `total_cost_usd`, `total_tokens`, `total_turns`, `audit_root_hash` |
+| `run_complete` | `total_cost_usd`, `total_tokens`, `total_turns`, `audit_root_hash`, optional `provider` |
 | `run_error` | `error_type`, `error_message`, `turn_count` |
 | `circuit_state_change` | `resource`, `prev_state`, `new_state`, `failure_count` |
 | `audit_flush` | `final_root_hash`, `event_count`, `events[]` |
@@ -382,7 +382,9 @@ Run volume and error rate time-series.
 
 One row per agent and project. Each provider an agent uses has its own circuit breaker; `circuit_breaker_state` is the worst of their latest states in that project: `open`, then `half_open`, then `closed`. So an open breaker still shows after another provider's breaker closes. It is `closed` if no breaker has changed state.
 
-The state does not depend on `from` and `to`. A breaker that was open when its process stopped, or when the agent moved to another provider, keeps showing as `open` until a breaker for that provider reports `closed`. To see which provider it is, call `GET /v1/metrics/circuit-breaker` with the `project` and a `from` before the breaker opened; its default is the last 24 hours.
+The state does not depend on `from` and `to`. A breaker that was open when its process stopped, or when the agent moved to another provider, keeps showing as `open` until a breaker for that provider reports `closed`, or until that breaker has had no event for 7 days: such a breaker is ignored. To see which provider it is, call `GET /v1/metrics/circuit-breaker` with the `project` and a `from` before the breaker opened; its default is the last 24 hours.
+
+`GET /v1/support/context` shows the same state in `agents`, and lists an agent in `open_agents` if any of its breakers is open.
 
 **Response** `200 OK`
 
@@ -409,7 +411,7 @@ The state does not depend on `from` and `to`. A breaker that was open when its p
 
 ### GET /v1/metrics/circuit-breaker
 
-Circuit breaker event history grouped by (agent, resource).
+Circuit breaker event history between `from` and `to`, one row per agent, project and resource. `current_state` is the last state in that window. Filters: `project`, `agent_name`.
 
 **Response** `200 OK`
 
@@ -418,6 +420,7 @@ Circuit breaker event history grouped by (agent, resource).
   "agents": [
     {
       "agent_name": "billing-agent",
+      "project": "production",
       "resource": "anthropic",
       "current_state": "closed",
       "events": [
@@ -539,7 +542,7 @@ Rule types and their `config` fields:
 
 | Type | Config fields | Trigger |
 |---|---|---|
-| `circuit_breaker_open` | `agent_name`, `project`, `resource` (each optional, exact or `*`) | Event-driven: fires when a matching breaker opens, resolves when that breaker closes. One alert per agent, project and resource |
+| `circuit_breaker_open` | `agent_name`, `project`, `resource` (each optional, exact or `*`) | Event-driven: fires when a matching breaker opens, resolves when that breaker closes or a run of that agent and project completes with that `provider` in its `run_complete`. One alert per agent, project and resource |
 | `audit_integrity_failure` | `agent_name` (optional) | Event-driven, immediate |
 | `cost_anomaly` | `threshold_usd` (float), `window_hours` (int) | Polled every 60s |
 | `error_rate` | `threshold_pct` (float), `window_hours` (int), `min_runs` (int) | Polled every 60s |
@@ -619,7 +622,7 @@ Acknowledge a firing alert.
 
 Sets `state = "acked"`. The alert remains visible until resolved.
 
-An acknowledged `cost_anomaly` or `error_rate` alert does not repeat while its condition holds. When the condition clears, it resolves, and the rule can fire again. For the other types, a new event alerts even after an acknowledgement. An acknowledged `circuit_breaker_open` alert resolves, and sends its `alert.resolved` message, when its breaker closes. An acknowledged `budget_exceeded` alert does the same when its budget closes or is deleted, or when its rule is pointed at another budget; a disabled rule sends nothing.
+An acknowledged `cost_anomaly` or `error_rate` alert does not repeat while its condition holds. When the condition clears, it resolves, and the rule can fire again. For the other types, a new event alerts even after an acknowledgement. An acknowledged `circuit_breaker_open` alert resolves, and sends its `alert.resolved` message, when its breaker closes or a run that names its provider completes. An acknowledged `budget_exceeded` alert does the same when its budget closes or is deleted, or when its rule is pointed at another budget; a disabled rule sends nothing.
 
 ---
 
@@ -793,6 +796,8 @@ Rich operational snapshot for support sidebar widgets. Aggregates fleet state ac
 | Param | Type | Default | Description |
 |---|---|---|---|
 | `period_hours` | int | 24 | Lookback window (1–168) |
+
+`period_hours` limits `metrics`, `alerts`, `audit`, `agents` and `circuit_breaker.recent_events`. The breaker states in `agents[].circuit_breaker_state` and `circuit_breaker.open_agents` do not depend on it: they are worked out as in [`GET /v1/metrics/agents`](#get-v1metricsagents), so a breaker without any event for 7 days is ignored.
 
 **Response** `200 OK`
 
