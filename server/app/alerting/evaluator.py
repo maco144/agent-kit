@@ -448,14 +448,14 @@ async def resolve_active_firings(rule: AlertRule, db: AsyncSession, breaker: dic
     Resolve every open alert of a circuit breaker rule, or only those of the breaker. One left behind would suppress
     the next alert or, if it is acknowledged, leave its PagerDuty incident open.
     """
-    # Ingest keeps a firing locked while it sends that it is resolved. Leave it to ingest: waiting would hold up
-    # a PATCH behind a slow webhook, and then send the same message again.
-    # The worker locks a held alert too, but only for a moment, to record that it is out. Try again then: a close that
-    # is skipped never comes back. No plain wait for the lock: two requests could deadlock.
+    # An acknowledgement, or the worker recording that a held alert is out, locks a firing for a moment. Try again then:
+    # a close that is skipped never comes back. No plain wait for the lock: two requests could deadlock.
+    # Ingest keeps a firing locked while it sends that it is resolved. After a second, leave it to ingest: waiting on
+    # would hold up a PATCH behind a slow webhook.
     for _ in range(20):
-        held = {firing.id for firing in await _active_firings(rule.id, db, breaker, acked=True) if firing.held_event}
+        unresolved = {firing.id for firing in await _active_firings(rule.id, db, breaker, acked=True)}
         firings = await _active_firings(rule.id, db, breaker, acked=True, unless_locked=True)
-        if held <= {firing.id for firing in firings}:
+        if unresolved <= {firing.id for firing in firings}:
             break
         await asyncio.sleep(0.05)
     return [m for firing in firings for m in await _resolve_firing(rule, firing, db)]
