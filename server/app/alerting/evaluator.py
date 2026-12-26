@@ -361,6 +361,7 @@ async def _held_resolved(rule: AlertRule, db: AsyncSession) -> list[Message]:
             AlertFiring.held_event.is_not(None),
         )
         .with_for_update(key_share=True, skip_locked=True)  # locked: ingest is sending it right now
+        .execution_options(populate_existing=True)  # clearing a stale held_event would save nothing, and send it again
     )
     return [m for firing in result.scalars().all() for m in await _notify(rule, firing, "alert.resolved", db)]
 
@@ -378,7 +379,7 @@ async def _reopen(rule: AlertRule, breaker: dict, db: AsyncSession) -> None:
     A disabled rule records no new alert. But if this breaker's alert closed while the rule was disabled, and nobody
     was told yet, it is open again: "resolved" would be wrong once the rule is enabled.
     """
-    if await _get_active_firing(rule.id, db, breaker) is not None:
+    if await _active_firings(rule.id, db, breaker, acked=True):
         return
     firing = await db.scalar(
         select(AlertFiring)
@@ -390,7 +391,8 @@ async def _reopen(rule: AlertRule, breaker: dict, db: AsyncSession) -> None:
         .execution_options(populate_existing=True)
     )
     if firing is not None:
-        firing.state, firing.resolved_at, firing.held_event = "firing", None, None
+        firing.state = "acked" if firing.acked_at else "firing"  # still acknowledged: it must not block a new alert
+        firing.resolved_at = firing.held_event = None
 
 
 async def _create_firing(rule: AlertRule, context: dict, db: AsyncSession) -> list[Message]:
@@ -442,15 +444,18 @@ async def _get_unresolved_firing(
 
 
 async def resolve_active_firings(rule: AlertRule, db: AsyncSession, breaker: dict | None = None) -> list[Message]:
-    """Resolve every active firing, or every one of the breaker: one left behind would suppress the next alert."""
-    # Ingest keeps a firing locked while it sends that it is resolved. Leave it to ingest: waiting would hold up
-    # a PATCH behind a slow webhook, and then send the same message again.
-    # The worker locks a held alert too, but only for a moment, to record that it is out. Try again then: a close that
-    # is skipped never comes back. No plain wait for the lock: two requests could deadlock.
+    """
+    Resolve every open alert of a circuit breaker rule, or only those of the breaker. One left behind would suppress
+    the next alert or, if it is acknowledged, leave its PagerDuty incident open.
+    """
+    # An acknowledgement, or the worker recording that a held alert is out, locks a firing for a moment. Try again then:
+    # a close that is skipped never comes back. No plain wait for the lock: two requests could deadlock.
+    # Ingest keeps a firing locked while it sends that it is resolved. After a second, leave it to ingest: waiting on
+    # would hold up a PATCH behind a slow webhook.
     for _ in range(20):
-        held = {firing.id for firing in await _active_firings(rule.id, db, breaker) if firing.held_event}
-        firings = await _active_firings(rule.id, db, breaker, unless_locked=True)
-        if held <= {firing.id for firing in firings}:
+        unresolved = {firing.id for firing in await _active_firings(rule.id, db, breaker, acked=True)}
+        firings = await _active_firings(rule.id, db, breaker, acked=True, unless_locked=True)
+        if unresolved <= {firing.id for firing in firings}:
             break
         await asyncio.sleep(0.05)
     return [m for firing in firings for m in await _resolve_firing(rule, firing, db)]
@@ -489,15 +494,20 @@ def _of_breaker(breaker: dict) -> list:
 
 
 async def _active_firings(
-    rule_id: str, db: AsyncSession, breaker: dict | None = None, unless_locked: bool = False
+    rule_id: str, db: AsyncSession, breaker: dict | None = None, acked: bool = False, unless_locked: bool = False
 ) -> list[AlertFiring]:
-    """Newest first; with a breaker, only its own. Two requests that fire a rule at the same moment can leave several."""
+    """
+    Newest first; with a breaker, only its own; with acked, also those that are acknowledged but not resolved.
+    Two requests that fire a rule at the same moment can leave several.
+    """
     query = (
         select(AlertFiring)
-        .where(AlertFiring.rule_id == rule_id, AlertFiring.state == "firing")
+        .where(AlertFiring.rule_id == rule_id, AlertFiring.state.in_(("firing", "acked") if acked else ("firing",)))
         .order_by(AlertFiring.fired_at.desc())
         .execution_options(populate_existing=True)  # the worker may have sent it since this session read it
     )
+    if acked:
+        query = query.where(AlertFiring.resolved_at.is_(None))
     if breaker is not None:
         # In the query, not afterwards: locking another breaker's firing would make that breaker's close skip it
         query = query.where(*_of_breaker(breaker))

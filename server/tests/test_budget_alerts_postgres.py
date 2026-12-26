@@ -839,6 +839,22 @@ async def test_a_held_breaker_alert_that_ends_while_it_is_sent_is_resolved_after
     assert sent == [("rule", "firing"), ("rule", "resolved")]
 
 
+@pytest.mark.parametrize("change", ["close", "config"])
+async def test_a_breaker_alert_that_is_being_acknowledged_is_still_resolved(sessions, sent, change):
+    rule = await add_held_breaker_alert(sessions)
+    await worker.run_cycle()
+    async with asyncio.timeout(30), asyncio.TaskGroup() as tasks, sessions() as db:
+        await db.execute(update(AlertFiring).where(AlertFiring.rule_id == rule.id).values(state="acked", acked_at=NOW))
+        ends = tasks.create_task(
+            breaker_closes(sessions, rule) if change == "close" else change_config(sessions, rule, {"agent_name": "b"}))
+        await asyncio.sleep(0.2)  # it finds the alert locked
+        assert not ends.done()
+        await db.commit()
+
+    assert await alerts(sessions, rule) == [("a", "resolved")]
+    assert sent == [("rule", "firing"), ("rule", "resolved")]
+
+
 async def test_a_held_breaker_alert_is_not_lost_if_the_worker_stops_while_it_sends(sessions, sent, monkeypatch):
     rule = await add_held_breaker_alert(sessions)
     async with asyncio.timeout(30):
