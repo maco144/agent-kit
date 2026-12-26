@@ -84,8 +84,11 @@ docker compose up -d
 ```
 
 Do not use `docker compose up -d --build` to upgrade: it starts the worker while the API is still migrating, and the
-two can deadlock. If the backup or the migration fails, the API and worker stay down. See
-[Upgrading](self-hosting.md#upgrading) in the self-hosting guide.
+two can deadlock. If the backup or the migration fails, the API and worker stay down: fix the cause and run the whole
+block again, not just the last line. See [Upgrading](self-hosting.md#upgrading) in the self-hosting guide.
+
+Coming from 0.5.1 or earlier, first [check for old retention limits](self-hosting.md#how-long-data-is-kept): the new
+version applies them on every tier and deletes older audit runs.
 
 Checks worth running after any upgrade:
 
