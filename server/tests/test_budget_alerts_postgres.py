@@ -882,6 +882,9 @@ async def test_an_acknowledgement_does_not_overwrite_a_resolve_at_the_same_momen
 
     assert ack.result() == 409
     assert await alerts(sessions, rule) == [("a", "resolved")]
+    async with asyncio.timeout(30), sessions() as db:  # once resolved, an acknowledgement takes no lock
+        await db.execute(select(AlertFiring).where(AlertFiring.rule_id == rule.id).with_for_update())
+        assert await acknowledge() == 409
     await mute(datetime.utcnow())
     await worker.run_cycle()
     assert sent == [("rule", "firing"), ("rule", "resolved")]  # the message that the mute held back

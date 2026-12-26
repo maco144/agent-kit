@@ -286,21 +286,15 @@ async def ack_firing(
     org: Organization = Depends(get_current_org),
     db: AsyncSession = Depends(get_db),
 ) -> AlertFiringSchema:
-    result = await db.execute(
-        select(AlertFiring).where(
-            AlertFiring.id == firing_id,
-            AlertFiring.org_id == org.id,
-        )
-        .with_for_update()  # it may be resolving right now, and "acked" must not overwrite that
-    )
-    firing = result.scalar_one_or_none()
+    query = select(AlertFiring).where(AlertFiring.id == firing_id, AlertFiring.org_id == org.id)
+    # Locked: it may be resolving right now, and "acked" must not overwrite that.
+    # Only while it fires: the evaluator skips a resolved firing that is locked, as one whose message is being sent
+    firing = await db.scalar(query.where(AlertFiring.state == "firing").with_for_update())
     if firing is None:
-        raise HTTPException(status_code=404, detail=f"Firing '{firing_id}' not found.")
-    if firing.state != "firing":
-        raise HTTPException(
-            status_code=409,
-            detail=f"Firing is already '{firing.state}', cannot ack.",
-        )
+        state = await db.scalar(query.with_only_columns(AlertFiring.state))
+        if state is None:
+            raise HTTPException(status_code=404, detail=f"Firing '{firing_id}' not found.")
+        raise HTTPException(status_code=409, detail=f"Firing is already '{state}', cannot ack.")
 
     firing.state = "acked"
     firing.acked_at = datetime.utcnow()
@@ -309,7 +303,6 @@ async def ack_firing(
         ctx["ack_comment"] = body.comment
         firing.context = ctx
     await db.commit()
-    await db.refresh(firing)
     return AlertFiringSchema.model_validate(firing)
 
 
