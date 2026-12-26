@@ -277,14 +277,13 @@ def _notifies(rule: AlertRule, budget_id: str) -> bool:
 
 
 async def _rules(org_id: str, db: AsyncSession) -> list[AlertRule]:
-    """The org's enabled budget rules, locked until the next commit."""
+    """
+    The org's budget rules, locked until the next commit. Disabled ones too: their open alert must close with
+    its budget, or it blocks the first alert after the rule is enabled again. _notifies keeps them out of a trip.
+    """
     result = await db.execute(
         select(AlertRule)
-        .where(
-            AlertRule.org_id == org_id,
-            AlertRule.type == "budget_exceeded",
-            AlertRule.enabled == True,  # noqa: E712
-        )
+        .where(AlertRule.org_id == org_id, AlertRule.type == "budget_exceeded")
         .order_by(AlertRule.id)
         .with_for_update(key_share=True)
         .execution_options(populate_existing=True)
