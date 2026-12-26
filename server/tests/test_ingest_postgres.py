@@ -24,9 +24,14 @@ from app.otlp.decode import PROTOBUF
 from app.routers.ingest import MAX_INT32
 from tests.conftest import SERVER_DIR, free_port, needs_postgres, new_org
 from tests.otlp_helpers import SpanSpec, new_trace_id, protobuf_body, recent_ns
-from tests.test_metrics import _headers, make_run_complete, make_run_start, make_turn_complete, ndjson_body
+from tests.test_budgets import OvernightRun, check_a_finish_dated_yesterday
+from tests.test_metrics import _headers, make_run_complete, make_run_error, make_run_start, make_turn_complete, ndjson_body
 
 pytestmark = needs_postgres
+
+# Runs that end at one time share one metric row, but only if it is after their turns arrive.
+END_NS = recent_ns() + 3600 * 10**9
+END = datetime(1970, 1, 1) + timedelta(microseconds=END_NS // 1000)
 
 
 @pytest.fixture(scope="module")
@@ -68,18 +73,20 @@ async def _recorded(server_url: str, postgres_url: str, path: str, headers: dict
         totals = (select(snap.agent_name, *(func.sum(getattr(snap, column)) for column in columns))
                   .where(snap.org_id == org.id).group_by(snap.agent_name))
         async with AsyncSession(engine) as db:
+            rows = select(snap.agent_name, func.count()).where(snap.org_id == org.id, snap.runs_total > 0)
+            assert {n for _, n in await db.execute(rows.group_by(snap.agent_name))} == {1}  # else nothing was shared
             return {agent: tuple(rest) for agent, *rest in (await db.execute(totals)).all()}
     finally:
         await engine.dispose()
 
 
 def _run(agent: str, turns: int = 1, **tokens: int) -> list[dict]:
-    """The events of one finished run of 1 dollar turns; the fixed time puts every run in one bucket."""
+    """The events of one finished run of 1 dollar turns. All runs share one metric row."""
     run_id = str(uuid.uuid4())
     events = [make_run_start(run_id, agent=agent),
               *(make_turn_complete(run_id, agent=agent, cost_usd=1.0, **tokens) for _ in range(turns)),
               make_run_complete(run_id, agent=agent)]
-    return [{**event, "occurred_at": "2026-01-01T12:00:30"} for event in events]
+    return [{**event, "occurred_at": END.isoformat()} for event in events]
 
 
 def _trace(agent: str, start_ns: int, turns: int = 1, input_tokens: int = 200_000, output_tokens: int = 0) -> list[SpanSpec]:
@@ -119,8 +126,7 @@ async def test_event_batches_finishing_agents_in_opposite_order_are_counted(serv
 
 
 async def test_trace_exports_finishing_agents_in_opposite_order_are_counted(server_url, postgres_url):
-    now = recent_ns()
-    bodies = [protobuf_body(_trace(first, now) + _trace(second, now)) for first, second in OPPOSITE_ORDERS]
+    bodies = [protobuf_body(_trace(first, END_NS) + _trace(second, END_NS)) for first, second in OPPOSITE_ORDERS]
     headers = {"Content-Type": PROTOBUF}
     assert await _recorded(server_url, postgres_url, "/v1/traces", headers, bodies) == BOTH_COUNTED
 
@@ -157,6 +163,20 @@ async def test_spend_before_a_reset_is_booked_once_by_parallel_requests(server_u
         await engine.dispose()
 
 
+@pytest.mark.parametrize("finish", [make_run_complete, make_run_error])
+@pytest.mark.parametrize("spent_yesterday", [0.0, 5.0])
+async def test_a_slow_client_clock_does_not_move_spend_to_yesterday(server_url, postgres_url, finish, spent_yesterday):
+    engine = create_async_engine(postgres_url)
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as db:
+            org, key = await new_org(db)
+            async with httpx.AsyncClient(base_url=server_url, headers={"Authorization": f"Bearer {key}"},
+                                         timeout=60) as client:
+                await check_a_finish_dated_yesterday(OvernightRun(client, db, org.id), finish, spent_yesterday)
+    finally:
+        await engine.dispose()
+
+
 @pytest.mark.parametrize("path", ["/v1/events", "/v1/traces"])
 async def test_token_totals_above_32_bits_are_counted(server_url, postgres_url, path):
     """Two calls at the limit in one run, and two such runs in the same minute."""
@@ -164,9 +184,8 @@ async def test_token_totals_above_32_bits_are_counted(server_url, postgres_url, 
     if path == "/v1/events":
         headers, bodies = _headers(), [ndjson_body(_run("agent", turns=2, **tokens)) for _ in range(2)]
     else:
-        now = recent_ns()
         headers = {"Content-Type": PROTOBUF}
-        bodies = [protobuf_body(_trace("agent", now, turns=2, **tokens)) for _ in range(2)]
+        bodies = [protobuf_body(_trace("agent", END_NS, turns=2, **tokens)) for _ in range(2)]
     recorded = await _recorded(server_url, postgres_url, path, headers, bodies,
                                ("runs_success", "input_tokens", "output_tokens"))
     assert recorded == {"agent": (2, 4 * MAX_CALL_TOKENS, 4 * MAX_CALL_TOKENS)}
@@ -185,7 +204,7 @@ async def test_duration_and_turn_totals_above_32_bits_are_counted(server_url, po
             complete["payload"]["total_turns"] = turns
             bodies.append(ndjson_body([start, turn, complete]))
     else:
-        headers, started = {"Content-Type": PROTOBUF}, recent_ns() - duration_ms * 1_000_000
+        headers, started = {"Content-Type": PROTOBUF}, END_NS - duration_ms * 1_000_000
         for _ in range(2):
             chat, root = _trace("agent", started)
             root.duration_ms = duration_ms
