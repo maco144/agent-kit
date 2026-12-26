@@ -264,7 +264,7 @@ async def test_cb_open_deduplication(client, db, org_and_key):
 
 @pytest.mark.asyncio
 async def test_cb_close_resolves_alert(client, db, org_and_key):
-    """CB close event resolves every active firing."""
+    """CB close event resolves every active firing of that breaker."""
     org, _ = org_and_key
     ch = await _make_channel(client, "email")
     agent = f"cb-resolve-{uuid.uuid4().hex[:6]}"
@@ -278,8 +278,9 @@ async def test_cb_close_resolves_alert(client, db, org_and_key):
         content=ndjson_body([_cb_event(run_id, "closed", "open", agent=agent)]),
         headers=_ingest_headers(),
     )
-    # A second active firing, as two requests at the same moment can leave
-    db.add(AlertFiring(rule_id=rule_resp["id"], org_id=org.id))
+    # A second active firing of the same breaker, as two requests at the same moment can leave
+    [first] = await _firings(db, rule_resp["id"])
+    db.add(AlertFiring(rule_id=rule_resp["id"], org_id=org.id, context=first.context))
     await db.commit()
     # Resolve
     await client.post(
@@ -288,11 +289,7 @@ async def test_cb_close_resolves_alert(client, db, org_and_key):
         headers=_ingest_headers(),
     )
 
-    firings_result = await db.execute(
-        select(AlertFiring).where(AlertFiring.rule_id == rule_resp["id"])
-    )
-    firings = list(firings_result.scalars().all())
-    assert [f.state for f in firings] == ["resolved", "resolved"]
+    assert [f.state for f in await _firings(db, rule_resp["id"])] == ["resolved", "resolved"]
 
 
 async def test_cb_close_in_another_project_keeps_alert(client, db):
@@ -729,11 +726,86 @@ async def test_config_change_of_a_muted_rule_is_sent_after_the_mute(client, db, 
     assert await _cycle(db, rule) == []
 
 
-async def _breaker_opens(client, config: dict) -> None:
-    event = _cb_event(str(uuid.uuid4()), "closed", "open", config["agent_name"], config["project"])
-    event["payload"]["resource"] = config["resource"]
+async def _breaker_event(client, breaker: dict, prev: str, new: str) -> None:
+    event = _cb_event(str(uuid.uuid4()), prev, new, breaker["agent_name"], breaker["project"])
+    event["payload"]["resource"] = breaker["resource"]
     resp = await client.post("/v1/events", content=ndjson_body([event]), headers=_ingest_headers())
     assert resp.status_code == 202
+
+
+async def _breaker_opens(client, breaker: dict) -> None:
+    await _breaker_event(client, breaker, "closed", "open")
+
+
+async def _breaker_closes(client, breaker: dict) -> None:
+    await _breaker_event(client, breaker, "half_open", "closed")
+
+
+BREAKER = {"agent_name": "billing", "project": "prod", "resource": "anthropic"}
+OTHER_BREAKERS = [{"project": "staging"}, {"agent_name": "support"}, {"resource": "openai"}]
+
+
+@pytest.mark.parametrize("change", OTHER_BREAKERS)
+async def test_each_breaker_of_a_rule_has_its_own_alert(client, db, change):
+    ch = await _make_channel(client, "email")
+    rule = await _make_rule(client, "circuit_breaker_open", [ch["channel"]["id"]])
+    other = {**BREAKER, **change}
+
+    async def states() -> list[str]:
+        return [f.state for f in await _firings(db, rule["id"])]
+
+    with patch("app.alerting.dispatch.send_to_channel", new_callable=AsyncMock) as send:
+        await _breaker_opens(client, BREAKER)
+        await _breaker_opens(client, other)
+        await _breaker_event(client, BREAKER, "half_open", "open")  # a failed recovery is not a new alert
+        assert await states() == ["firing", "firing"]
+        await _breaker_closes(client, BREAKER)
+        assert await states() == ["resolved", "firing"]
+        await _breaker_opens(client, BREAKER)  # the other breaker's alert does not hold this one back
+        await _breaker_closes(client, other)
+        assert await states() == ["resolved", "resolved", "firing"]
+
+    first, second, third = [f.id for f in await _firings(db, rule["id"])]
+    assert [(c.args[1].removeprefix("alert."), c.args[2]["alert_id"]) for c in send.await_args_list] == [
+        ("firing", first), ("firing", second), ("resolved", first), ("firing", third), ("resolved", second)]
+
+
+async def test_an_alert_from_before_the_upgrade_closes_with_its_own_breaker(client, db, org_and_key):
+    ch = await _make_channel(client, "email")
+    rule = await _make_rule(client, "circuit_breaker_open", [ch["channel"]["id"]])
+    db.add(AlertFiring(rule_id=rule["id"], org_id=org_and_key[0].id, context={
+        **BREAKER, "failure_count": 5, "occurred_at": "2026-12-01T00:00:00"}))  # as every version stored it
+    await db.commit()
+
+    for change in OTHER_BREAKERS:
+        await _breaker_closes(client, {**BREAKER, **change})
+        assert [f.state for f in await _firings(db, rule["id"])] == ["firing"]
+    await _breaker_closes(client, BREAKER)
+    assert [f.state for f in await _firings(db, rule["id"])] == ["resolved"]
+
+
+@pytest.mark.parametrize("muted", [False, True])
+async def test_config_change_resolves_the_alerts_of_all_breakers(client, db, muted):
+    ch = await _make_channel(client, "email")
+    rule = await _make_rule(client, "circuit_breaker_open", [ch["channel"]["id"]])
+    for change in ({}, *OTHER_BREAKERS):
+        await _breaker_opens(client, {**BREAKER, **change})
+    resolved = sorted(("alert.resolved", f.id) for f in await _firings(db, rule["id"]))
+    assert len(resolved) == 4
+    if muted:
+        await _mute(db, rule, 1)
+
+    with patch("app.alerting.dispatch.send_to_channel", new_callable=AsyncMock) as send:
+        resp = await client.patch(f"/v1/alerts/rules/{rule['id']}", json={"config": {"agent_name": "new"}})
+    assert resp.status_code == 200
+    assert [f.state for f in await _firings(db, rule["id"])] == ["resolved"] * 4
+    payloads = [c.args[2] for c in send.await_args_list]
+    if muted:
+        assert payloads == []
+        await _mute(db, rule, -1)
+        payloads = await _cycle(db, rule)
+    assert sorted((p["event"], p["alert_id"]) for p in payloads) == resolved
+    assert await _cycle(db, rule) == []
 
 
 @pytest.mark.parametrize("muted", [False, True])

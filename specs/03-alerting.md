@@ -45,7 +45,9 @@ Without alerting, teams discover these problems from customer complaints, not fr
 
 Fires when a `CircuitBreakerEvent` with `new_state = "open"` is received for a monitored agent.
 
-Resolves automatically when a subsequent event with `new_state = "closed"` is received.
+Resolves automatically when a subsequent event with `new_state = "closed"` is received for the same breaker.
+
+A breaker is one agent, project and resource. A rule that covers several breakers keeps one alert for each.
 
 **Configuration:**
 ```json

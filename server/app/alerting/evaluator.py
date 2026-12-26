@@ -26,6 +26,9 @@ POLLED_TYPES = ("cost_anomaly", "error_rate")
 # While their rule is muted, _notify holds their messages back until after the mute.
 HELD_TYPES = (*POLLED_TYPES, "circuit_breaker_open")
 
+# What tells one circuit breaker from another. A rule keeps one alert per breaker; the alert's context names it.
+BREAKER_KEYS = ("agent_name", "project", "resource")
+
 
 # ---------------------------------------------------------------------------
 # Background worker entry point
@@ -144,10 +147,11 @@ async def resolve_circuit_breaker(
     resource: str,
     db: AsyncSession,
 ) -> None:
-    """Resolve circuit_breaker_open alerts when CB transitions to closed."""
+    """Resolve this breaker's circuit_breaker_open alerts when it transitions to closed."""
     rules = await _matching_cb_rules(org_id, agent_name, project, resource, db)
+    breaker = {"agent_name": agent_name, "project": project, "resource": resource}
     for rule in rules:
-        await notify(await resolve_active_firings(rule, db), db)
+        await notify(await resolve_active_firings(rule, db, breaker), db)
 
 
 async def fire_audit_integrity_failure(
@@ -347,8 +351,8 @@ async def _held_resolved(rule: AlertRule, db: AsyncSession) -> list[Message]:
 
 
 async def _create_firing(rule: AlertRule, context: dict, db: AsyncSession) -> list[Message]:
-    """Create a new AlertFiring if none already active (deduplication)."""
-    existing = await _get_unresolved_firing(rule, db)
+    """Create a new AlertFiring if none already active (deduplication); for a breaker, none of that breaker."""
+    existing = await _get_unresolved_firing(rule, db, context if rule.type == "circuit_breaker_open" else None)
     if existing is not None:
         return []  # deduplicated
 
@@ -377,10 +381,12 @@ async def _resolve_firing(rule: AlertRule, firing: AlertFiring, db: AsyncSession
     return await _notify(rule, firing, "alert.resolved", db)
 
 
-async def _get_unresolved_firing(rule: AlertRule, db: AsyncSession) -> AlertFiring | None:
+async def _get_unresolved_firing(
+    rule: AlertRule, db: AsyncSession, breaker: dict | None = None
+) -> AlertFiring | None:
     """The firing that stops a new one. For polled rules, an acknowledged firing counts too."""
     if rule.type not in POLLED_TYPES:
-        return await _get_active_firing(rule.id, db)
+        return await _get_active_firing(rule.id, db, breaker)
     # Only the newest: before acks counted here, each ack left an older row that never got a resolved_at
     result = await db.execute(
         select(AlertFiring)
@@ -392,11 +398,11 @@ async def _get_unresolved_firing(rule: AlertRule, db: AsyncSession) -> AlertFiri
     return newest if newest is not None and newest.resolved_at is None else None
 
 
-async def resolve_active_firings(rule: AlertRule, db: AsyncSession) -> list[Message]:
-    """Resolve every active firing: one left behind would suppress the rule's next alert."""
+async def resolve_active_firings(rule: AlertRule, db: AsyncSession, breaker: dict | None = None) -> list[Message]:
+    """Resolve every active firing, or every one of the breaker: one left behind would suppress the next alert."""
     # Ingest keeps a firing locked while it sends that it is resolved. Leave it to ingest: waiting would hold up
     # a PATCH behind a slow webhook, and then send the same message again.
-    firings = await _active_firings(rule.id, db, unless_locked=True)
+    firings = await _active_firings(rule.id, db, breaker, unless_locked=True)
     return [m for firing in firings for m in await _resolve_firing(rule, firing, db)]
 
 
@@ -411,22 +417,27 @@ async def resolve_for_new_config(rule: AlertRule, db: AsyncSession) -> list[Mess
     return []
 
 
-async def _active_firings(rule_id: str, db: AsyncSession, unless_locked: bool = False) -> list[AlertFiring]:
-    """Newest first. Two requests that fire a rule at the same moment can leave several."""
+async def _active_firings(
+    rule_id: str, db: AsyncSession, breaker: dict | None = None, unless_locked: bool = False
+) -> list[AlertFiring]:
+    """Newest first; with a breaker, only its own. Two requests that fire a rule at the same moment can leave several."""
     query = (
         select(AlertFiring)
         .where(AlertFiring.rule_id == rule_id, AlertFiring.state == "firing")
         .order_by(AlertFiring.fired_at.desc())
     )
+    if breaker is not None:
+        # In the query, not afterwards: locking another breaker's firing would make that breaker's close skip it
+        query = query.where(*(AlertFiring.context[key].as_string() == breaker[key] for key in BREAKER_KEYS))
     if unless_locked:
         query = query.with_for_update(key_share=True, skip_locked=True)
     result = await db.execute(query)
     return list(result.scalars().all())
 
 
-async def _get_active_firing(rule_id: str, db: AsyncSession) -> AlertFiring | None:
+async def _get_active_firing(rule_id: str, db: AsyncSession, breaker: dict | None = None) -> AlertFiring | None:
     """The newest active firing."""
-    return next(iter(await _active_firings(rule_id, db)), None)
+    return next(iter(await _active_firings(rule_id, db, breaker)), None)
 
 
 async def _matching_cb_rules(

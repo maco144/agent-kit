@@ -592,6 +592,11 @@ async def test_a_cost_rule_that_failed_alerts_once_it_works(sessions, sent):
         assert await cycle(db, sent, (rules["broken"], "channel_ids", rules["healthy"].channel_ids)) == [("broken", "firing")]
 
 
+def breaker_firing(rule: AlertRule, agent: str) -> AlertFiring:
+    return AlertFiring(rule_id=rule.id, org_id=rule.org_id,
+                       context={"agent_name": agent, "project": "p", "resource": "r"})
+
+
 @pytest.mark.parametrize("new_state", ["open", "closed"])
 async def test_a_slow_breaker_message_does_not_hold_up_a_config_change(sessions, sent, monkeypatch, new_state):
     async with sessions() as db:
@@ -599,7 +604,7 @@ async def test_a_slow_breaker_message_does_not_hold_up_a_config_change(sessions,
         rule = rules["rule"]
         rule.type, rule.config = "circuit_breaker_open", {"agent_name": "a"}
         if new_state == "closed":
-            db.add(AlertFiring(rule_id=rule.id, org_id=rule.org_id))
+            db.add(breaker_firing(rule, "a"))
         await db.commit()
 
     async def ingest() -> None:
@@ -621,6 +626,32 @@ async def test_a_slow_breaker_message_does_not_hold_up_a_config_change(sessions,
 
     assert state == "done"
     assert sent == [("rule", "firing" if new_state == "open" else "resolved")]
+
+
+async def test_a_slow_breaker_message_does_not_lose_the_close_of_another_breaker(sessions, sent, monkeypatch):
+    async with sessions() as db:
+        _, rules = await add_tripped_budget(db, "rule")
+        rule = rules["rule"]
+        rule.type, rule.config = "circuit_breaker_open", {"agent_name": "*"}
+        db.add_all([breaker_firing(rule, "a"), breaker_firing(rule, "b")])
+        await db.commit()
+
+    async def closes(agent: str) -> None:
+        async with sessions() as db:
+            await evaluator.resolve_circuit_breaker(rule.org_id, agent, "p", "r", db)
+            await db.commit()
+
+    async with asyncio.timeout(30), asyncio.TaskGroup() as tasks:
+        with monkeypatch.context() as patch:
+            reached, resume = pause_after(patch, dispatch, "send_to_channel")
+            tasks.create_task(closes("a"))
+            await reached.wait()
+        state = await done_or_blocked(tasks.create_task(closes("b")), sessions)
+        resume.set()
+
+    assert state == "done"
+    assert sorted(await alerts(sessions, rule)) == [("a", "resolved"), ("b", "resolved")]
+    assert sent == [("rule", "resolved")] * 2
 
 
 async def test_the_worker_does_not_repeat_a_held_message_that_ingest_is_sending(sessions, sent, monkeypatch):
