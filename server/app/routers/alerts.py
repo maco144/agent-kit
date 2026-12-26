@@ -232,6 +232,8 @@ async def delete_rule(
     db: AsyncSession = Depends(get_db),
 ) -> None:
     rule = await _get_rule_or_404(rule_id, org.id, db)
+    if rule.type == "budget_exceeded":  # app.budgets locks a rule before its firings; for other types it is the reverse
+        rule = await _get_rule_or_404(rule_id, org.id, db, lock=True)
     # Cascade: delete all firings for this rule
     firings_result = await db.execute(
         select(AlertFiring).where(AlertFiring.rule_id == rule.id)
@@ -324,13 +326,9 @@ async def _get_channel_or_404(channel_id: str, org_id: str, db: AsyncSession) ->
     return channel
 
 
-async def _get_rule_or_404(rule_id: str, org_id: str, db: AsyncSession) -> AlertRule:
-    result = await db.execute(
-        select(AlertRule).where(
-            AlertRule.id == rule_id,
-            AlertRule.org_id == org_id,
-        )
-    )
+async def _get_rule_or_404(rule_id: str, org_id: str, db: AsyncSession, lock: bool = False) -> AlertRule:
+    query = select(AlertRule).where(AlertRule.id == rule_id, AlertRule.org_id == org_id)
+    result = await db.execute(query.with_for_update() if lock else query)
     rule = result.scalar_one_or_none()
     if rule is None:
         raise HTTPException(status_code=404, detail=f"Rule '{rule_id}' not found.")

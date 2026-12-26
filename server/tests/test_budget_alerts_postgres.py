@@ -11,12 +11,17 @@ from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import select, text, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app import budgets, worker
+from app.alerting import dispatch
 from app.budgets import evaluate_budgets
 from app.database import Base
-from app.models import AlertChannel, AlertFiring, AlertRule, Budget
+from app.models import AlertChannel, AlertFiring, AlertRule, Budget, Organization
+from app.routers import alerts as alerts_router
+from app.routers import budgets as budgets_router
+from app.schemas import UpdateRuleRequest
 from tests.conftest import needs_postgres, new_org
 from tests.test_budgets import NOW, active, snapshot
 from tests.test_compliance_postgres import done_or_blocked, pause_after
@@ -276,11 +281,18 @@ async def test_a_rule_for_any_budget_still_alerts_once_after_a_retry(sessions, s
 
 
 async def evaluate(sessions, org_id: str) -> datetime | None:
-    """What one request does; returns the tripped_at it reports."""
+    """What one request does; returns the tripped_at it reports for the first budget."""
     async with sessions() as db:
-        (status,) = await budgets.evaluate_budgets(org_id, db)
+        status, *_ = await budgets.evaluate_budgets(org_id, db)
         await db.commit()
         return status.budget.tripped_at
+
+
+async def trip_another_budget(sessions, org_id: str) -> None:
+    async with sessions() as db:
+        db.add(Budget(org_id=org_id, name="another", period="daily", limit_usd=0.0))
+        await db.commit()
+    await evaluate(sessions, org_id)
 
 
 async def test_a_late_evaluation_does_not_repeat_an_acknowledged_alert(sessions, sent, monkeypatch):
@@ -322,3 +334,124 @@ async def test_two_evaluations_at_once_send_one_alert_even_if_the_first_fails(se
     assert first.cancelled() == first_fails
     assert sent == [("rule", "firing")]
     assert await firing_states(sessions, rules["rule"]) == ["firing"]
+
+
+async def test_two_budgets_that_trip_at_once_send_one_alert(sessions, sent, monkeypatch):
+    async with sessions() as db:
+        budget, rules = await add_tripped_budget(db, "rule")
+    send, committed, go_on = budgets._send, asyncio.Event(), asyncio.Event()
+
+    async def wait_and_send(*args) -> None:
+        committed.set()
+        await go_on.wait()
+        await send(*args)
+
+    async with asyncio.timeout(30), asyncio.TaskGroup() as tasks:
+        with monkeypatch.context() as patch:  # the first has recorded its trip, but sent nothing yet
+            patch.setattr(budgets, "_send", wait_and_send)
+            first = tasks.create_task(evaluate(sessions, budget.org_id))
+            await committed.wait()
+        with monkeypatch.context() as patch:  # the second found no active firing, and has not committed its own
+            reached, resume = pause_after(patch, budgets, "_owes_resolved")
+            tasks.create_task(trip_another_budget(sessions, budget.org_id))
+            await reached.wait()
+        go_on.set()
+        state = await done_or_blocked(first, sessions)
+        resume.set()
+
+    assert sent == [("rule", "firing")]
+    assert await firing_states(sessions, rules["rule"]) == ["firing"]
+    assert state == "blocked"
+
+
+async def test_a_slow_channel_does_not_hold_up_other_requests(sessions, sent, monkeypatch):
+    async with sessions() as db:
+        budget, rules = await add_tripped_budget(db, "rule")
+
+    async with asyncio.timeout(30), asyncio.TaskGroup() as tasks:
+        with monkeypatch.context() as patch:
+            reached, resume = pause_after(patch, dispatch, "send_to_channel")
+            tasks.create_task(evaluate(sessions, budget.org_id))
+            await reached.wait()
+        second = tasks.create_task(trip_another_budget(sessions, budget.org_id))
+        state = await done_or_blocked(second, sessions)
+        resume.set()
+
+    assert state == "done"
+    assert sent == [("rule", "firing")]
+
+
+async def test_deleting_a_budget_keeps_the_alert_of_one_that_trips_meanwhile(sessions, sent, monkeypatch):
+    async with sessions() as db:
+        budget, rules = await add_tripped_budget(db, "rule")
+        org = await db.get(Organization, budget.org_id)
+
+    async def delete() -> None:
+        async with sessions() as db:
+            await budgets_router.delete_budget(budget.id, org, db)
+
+    async with asyncio.timeout(30), asyncio.TaskGroup() as tasks:
+        with monkeypatch.context() as patch:  # it has seen no other budget over its limit
+            reached, resume = pause_after(patch, budgets_router, "_evaluate")
+            tasks.create_task(delete())
+            await reached.wait()
+        await trip_another_budget(sessions, budget.org_id)
+        resume.set()
+
+    assert sent == [("rule", "firing")]
+    assert await firing_states(sessions, rules["rule"]) == ["firing"]
+
+
+async def test_a_rule_can_be_deleted_while_its_alert_is_closed(sessions, sent, monkeypatch):
+    async with sessions() as db:
+        budget, rules = await add_tripped_budget(db, "rule")
+        await evaluate(sessions, budget.org_id)
+        org = await db.get(Organization, budget.org_id)
+        budget.limit_usd = 100.0
+        await db.commit()
+
+    async def delete() -> None:
+        async with sessions() as db:
+            await alerts_router.delete_rule(rules["rule"].id, org, db)
+
+    async with asyncio.timeout(30), asyncio.TaskGroup() as tasks:
+        with monkeypatch.context() as patch:  # it has locked the rule, but not its firing yet
+            reached, resume = pause_after(patch, budgets, "_rules")
+            tasks.create_task(evaluate(sessions, budget.org_id))
+            await reached.wait()
+        deletion = tasks.create_task(delete())
+        assert await done_or_blocked(deletion, sessions) == "blocked"
+        resume.set()  # a deletion that holds the firing now would be a deadlock
+
+    assert await firing_states(sessions, rules["rule"]) == []
+
+
+async def test_an_error_rate_rule_can_be_deleted_while_its_config_changes(sessions, sent, monkeypatch):
+    """Such a rule is locked after its firing, not before it as a budget rule is."""
+    async with sessions() as db:
+        budget, rules = await add_tripped_budget(db, "rule")
+        rule, org = rules["rule"], await db.get(Organization, budget.org_id)
+        rule.type = "error_rate"
+        db.add(AlertFiring(rule_id=rule.id, org_id=org.id))
+        await db.commit()
+
+    async def change() -> None:
+        async with sessions() as db:
+            await alerts_router.update_rule(rule.id, UpdateRuleRequest(config={"threshold_pct": 5}), org, db)
+
+    async def delete() -> None:
+        async with sessions() as db:
+            await alerts_router.delete_rule(rule.id, org, db)
+
+    async with asyncio.timeout(30):
+        with monkeypatch.context() as patch:
+            reached, resume = pause_after(patch, dispatch, "send_to_channel")
+            changing = asyncio.create_task(change())
+            await reached.wait()
+        deleting = asyncio.create_task(delete())
+        assert await done_or_blocked(deleting, sessions) == "blocked"
+        resume.set()
+        errors = await asyncio.gather(changing, deleting, return_exceptions=True)
+
+    assert not [error for error in errors if isinstance(error, DBAPIError)]
+    assert await firing_states(sessions, rule) == []
