@@ -270,7 +270,7 @@ Payload uses Slack Block Kit. Firing message: red attachment with alert details.
 }
 ```
 
-Uses PagerDuty Events API v2. `dedup_key = rule_id` ensures firing → resolved correctly maps to one PD incident. Resolved alert sends `resolve` action.
+Uses PagerDuty Events API v2. `dedup_key = alert_id` ensures firing → resolved correctly maps to one PD incident per alert: a rule can have several open alerts, one per circuit breaker. Resolved alert sends `resolve` action.
 
 ### 7.4 Webhook
 
