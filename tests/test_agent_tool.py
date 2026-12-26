@@ -414,7 +414,8 @@ async def test_suspended_child_suspends_the_parent(db):
     assert [(p.call_id, p.tool_name, p.arguments, p.run_id) for p in result.pending_approvals] == [
         ("refunds-1/refund-0", "refund", {"order_id": "42"}, child_id)
     ]
-    assert result.total_cost_usd == pytest.approx(0.03)  # research 0.02 + the suspended child's 0.01
+    assert result.total_cost_usd == pytest.approx(0.04)  # lead 0.01 + research 0.02 + the suspended child's 0.01
+    assert result.total_tokens == 25  # lead 10 + research 5 + the suspended child's 10
     stored = await SQLiteRunStore(db).load("lead-1")
     assert stored is not None and stored.pending is not None
     assert stored.status == "suspended" and set(stored.pending.results) == {"research-0"}
