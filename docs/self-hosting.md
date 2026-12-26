@@ -288,6 +288,7 @@ Migration history:
 | `010` | 64-bit turn and duration totals in `agent_metric_snapshots` |
 | `011` | Fleet budgets by day: `active_run_cache.booked_cost_usd`, `agent_metric_snapshots.budget_shift_usd` |
 | `012` | Muted alert rules: `alert_firings.held_event` |
+| `013` | Acknowledged budget alerts from before the upgrade are closed without a message |
 
 ---
 

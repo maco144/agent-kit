@@ -619,7 +619,7 @@ Acknowledge a firing alert.
 
 Sets `state = "acked"`. The alert remains visible until resolved.
 
-An acknowledged `cost_anomaly` or `error_rate` alert does not repeat while its condition holds. When the condition clears, it resolves, and the rule can fire again. For the other types, a new event alerts even after an acknowledgement. An acknowledged `circuit_breaker_open` alert resolves, and sends its `alert.resolved` message, when its breaker closes.
+An acknowledged `cost_anomaly` or `error_rate` alert does not repeat while its condition holds. When the condition clears, it resolves, and the rule can fire again. For the other types, a new event alerts even after an acknowledgement. An acknowledged `circuit_breaker_open` alert resolves, and sends its `alert.resolved` message, when its breaker closes. An acknowledged `budget_exceeded` alert does the same when its budget closes or is deleted, or when its rule is pointed at another budget; a disabled rule sends nothing.
 
 ---
 

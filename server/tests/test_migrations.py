@@ -1,4 +1,4 @@
-"""Migrations 008 to 011 keep existing rows. MIGRATION_TEST_DATABASE_URL runs 008 on an empty PostgreSQL database."""
+"""Migrations 008 to 013 keep existing rows. MIGRATION_TEST_DATABASE_URL runs 008 on an empty PostgreSQL database."""
 
 from __future__ import annotations
 
@@ -174,4 +174,29 @@ async def test_64_bit_totals_keep_existing_rows(postgres_url, old, new, tables, 
     await add(-MAX_INT32)
     assert (back := _alembic(url, "downgrade", old)).returncode == 0, back.stderr
     assert await rows() == before
+    await engine.dispose()
+
+
+@pytest.mark.parametrize("database", ["sqlite", pytest.param("postgres", marks=needs_postgres)])
+async def test_acknowledged_budget_alerts_from_before_013_stay_quiet(database, tmp_path, request):
+    url = f"sqlite+aiosqlite:///{tmp_path / 'm.db'}"
+    if database == "postgres":
+        url = await _create_database(request.getfixturevalue("postgres_url"), "acked_budget_alerts")
+    engine = create_async_engine(url, poolclass=NullPool)
+    assert (old := _alembic(url, "upgrade", "012")).returncode == 0, old.stderr
+    firings = {"budget-acked": ("budget", "acked"), "budget-firing": ("budget", "firing"),
+               "cost-acked": ("cost", "acked")}
+    async with engine.begin() as conn:
+        for rule, rule_type in (("budget", "budget_exceeded"), ("cost", "cost_anomaly")):
+            await conn.execute(text("INSERT INTO alert_rules (id, org_id, name, type, config, channel_ids, created_at,"
+                                    f" updated_at) VALUES ('{rule}', 'A', 'r', '{rule_type}', '{{}}', '[]', '{NOW}', '{NOW}')"))
+        for firing, (rule, state) in firings.items():
+            await conn.execute(text("INSERT INTO alert_firings (id, rule_id, org_id, state, fired_at, context)"
+                                    f" VALUES ('{firing}', '{rule}', 'A', '{state}', '{NOW}', '{{}}')"))
+
+    assert (new := _alembic(url, "upgrade", "013")).returncode == 0, new.stderr
+    async with engine.connect() as conn:
+        closed = (await conn.execute(text("SELECT id, state FROM alert_firings WHERE resolved_at IS NOT NULL"))).all()
+    assert [tuple(row) for row in closed] == [("budget-acked", "acked")]  # the app no longer finds it open
+    assert (back := _alembic(url, "downgrade", "012")).returncode == 0, back.stderr
     await engine.dispose()
