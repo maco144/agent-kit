@@ -527,7 +527,7 @@ class AgentLoop:
         )  # E
 
         if self._reporter:
-            await self._reporter.on_run_complete(run_id, result)
+            await self._reporter.on_run_complete(run_id, result, provider=self._provider.name())
             if self._audit:
                 await self._reporter.on_audit_flush(
                     run_id=run_id,

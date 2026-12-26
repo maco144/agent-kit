@@ -32,8 +32,15 @@ class _Run:
     chain: AuditChain = field(default_factory=AuditChain)
     run_start_sent: bool = False
     turns: int = 0
-    total_tokens: int = 0
-    priced_cost_usd: float = 0.0
+    priced_cost_usd: float = 0.0  # what the turns sent
+    # input, output, cache read, cache write: what the turns sent, then what they missed
+    turn_tokens: list[int] = field(default_factory=lambda: [0, 0, 0, 0])
+    missed_tokens: list[int] = field(default_factory=lambda: [0, 0, 0, 0])
+    missed_cost_usd: float = 0.0
+
+    @property
+    def total_tokens(self) -> int:
+        return sum(self.turn_tokens) + sum(self.missed_tokens)
 
 
 def price_call(
@@ -176,8 +183,35 @@ class RunRecorder:
                 },
             )
             run.turns += 1
-            run.total_tokens += input_tokens + output_tokens + cache_read_tokens + cache_write_tokens
+            counts = (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
+            run.turn_tokens = [a + b for a, b in zip(run.turn_tokens, counts)]
             run.priced_cost_usd += cost
+        return cost
+
+    def correct_tokens(
+        self,
+        run_id: str,
+        input_tokens: int,
+        output_tokens: int,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+    ) -> float:
+        """The harness's own count of the run's tokens; adds what the turns missed.
+
+        Returns the priced cost of those. They are sent with the run's last turn-complete event.
+        A count lower than the turns' is ignored.
+        """
+        cost = 0.0
+        with self._guard("correct_tokens"):
+            run = self._runs.get(run_id)
+            if run is None:
+                return 0.0
+            counts = (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
+            seen = [a + b for a, b in zip(run.turn_tokens, run.missed_tokens)]
+            missed = [max(0, int(n) - s) for n, s in zip(counts, seen)]
+            cost = price_call(run.model, *missed)
+            run.missed_tokens = [a + b for a, b in zip(run.missed_tokens, missed)]
+            run.missed_cost_usd += cost
         return cost
 
     def tool_call(
@@ -292,27 +326,29 @@ class RunRecorder:
         )
 
     def _reconcile_cost(self, run_id: str, run: _Run, harness_cost_usd: float | None) -> float:
-        """Correct the run's cost to the harness's total, if it reported a usable one; returns the run's cost."""
-        if harness_cost_usd is None or not math.isfinite(harness_cost_usd):
-            return run.priced_cost_usd
-        delta = harness_cost_usd - run.priced_cost_usd
-        if abs(delta) > _RECONCILE_THRESHOLD_USD:
-            # Fleet metrics sum turn costs, so the harness's authoritative total has to arrive as a turn.
+        """Send what the turns missed, in cost and tokens; returns the run's cost."""
+        total = run.priced_cost_usd + run.missed_cost_usd
+        if harness_cost_usd is not None and math.isfinite(harness_cost_usd):
+            total = harness_cost_usd
+        delta = total - run.priced_cost_usd
+        missed_input, missed_output = run.missed_tokens[:2]
+        if abs(delta) > _RECONCILE_THRESHOLD_USD or missed_input or missed_output:
+            # Fleet metrics sum turns, so the harness's authoritative totals arrive as a turn.
             self._send(
                 run_id,
                 run,
                 EventType.TURN_COMPLETE,
                 {
                     "turn_index": run.turns,
-                    "input_tokens": 0,
-                    "output_tokens": 0,
+                    "input_tokens": missed_input,
+                    "output_tokens": missed_output,
                     "cost_usd": delta,
                     "duration_ms": 0,
                     "tool_names": [],
                     "reconciliation": True,
                 },
             )
-        return harness_cost_usd
+        return total
 
     def _flush_audit(self, run_id: str, run: _Run) -> None:
         self._send(

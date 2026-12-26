@@ -322,3 +322,45 @@ async def test_support_requires_auth():
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as anon:
         resp = await anon.get("/v1/support/context")
     assert resp.status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("transitions", "expected", "open_agents"), [
+    ([("prod", "anthropic", "open"), ("prod", "openai", "open"), ("prod", "openai", "closed")],
+     {"prod": "open", "staging": "closed"}, ["billing"]),
+    ([("prod", "anthropic", "open"), ("staging", "anthropic", "open"), ("staging", "anthropic", "closed")],
+     {"prod": "open", "staging": "closed"}, ["billing"]),
+    ([("staging", "openai", "open"), ("prod", "anthropic", "half_open")],
+     {"prod": "half_open", "staging": "open"}, ["billing"]),
+    ([("prod", "anthropic", "open"), ("staging", "openai", "open"), ("prod", "anthropic", "closed"),
+      ("staging", "openai", "closed")], {"prod": "closed", "staging": "closed"}, []),
+], ids=["open-beats-other-provider-closed", "open-beats-other-project-closed", "worst-per-project", "all-closed"])
+async def test_context_shows_the_worst_breaker_state(client, db, org_and_key, transitions, expected, open_agents):
+    org_id, now = org_and_key[0].id, datetime.utcnow()
+    db.add_all(AgentMetricSnapshot(org_id=org_id, project=project, agent_name="billing", model="m",
+                                   bucket=now - timedelta(minutes=5), runs_total=1) for project in expected)
+    db.add_all(CircuitBreakerEvent(org_id=org_id, project=project, agent_name="billing", resource=resource,
+                                   prev_state="closed" if state == "open" else "open", new_state=state,
+                                   occurred_at=now - timedelta(minutes=4 - i))
+               for i, (project, resource, state) in enumerate(transitions))
+    await db.commit()
+
+    data = (await client.get("/v1/support/context")).json()
+    assert {a["project"]: a["circuit_breaker_state"] for a in data["agents"]} == expected
+    assert data["circuit_breaker"]["open_agents"] == open_agents
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("age", "expected"), [(timedelta(days=6), "open"), (timedelta(days=7, minutes=1), "closed")])
+async def test_context_ignores_a_breaker_without_events_for_7_days(client, db, org_and_key, age, expected):
+    """A breaker opened before period_hours still counts, until it has had no event for 7 days."""
+    org_id, now = org_and_key[0].id, datetime.utcnow()
+    db.add(AgentMetricSnapshot(org_id=org_id, project="prod", agent_name="billing", model="m",
+                               bucket=now - timedelta(minutes=5), runs_total=1))
+    db.add(CircuitBreakerEvent(org_id=org_id, project="prod", agent_name="billing", resource="anthropic",
+                               prev_state="closed", new_state="open", occurred_at=now - age))
+    await db.commit()
+
+    data = (await client.get("/v1/support/context")).json()
+    assert [a["circuit_breaker_state"] for a in data["agents"]] == [expected]
+    assert data["circuit_breaker"]["open_agents"] == (["billing"] if expected == "open" else [])

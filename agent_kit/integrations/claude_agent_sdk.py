@@ -18,8 +18,11 @@ decision and never change tool input or output. Hook events for a session that i
 being observed are ignored, because cost and completion come from the message stream.
 
 The SDK reports a running total per session, so with several ``observe()`` calls in one
-session each run counts only what it added. For a session resumed from an earlier process
-that needs ``with_hooks()`` on the options you pass to the SDK: only they say it is resumed.
+session each run counts only what it added. That goes for tokens too: an AssistantMessage
+holds the output count from the start of the reply, and subagents' replies may not arrive
+at all, so a run's tokens are corrected from ``ResultMessage.model_usage`` when it ends.
+For a session resumed from an earlier process that needs ``with_hooks()`` on the options
+you pass to the SDK: only they say it is resumed.
 """
 
 from __future__ import annotations
@@ -52,6 +55,15 @@ _HOOK_EVENTS = (
     "PreCompact",
 )
 _MAX_SESSION_TOTALS = 10_000  # a session dropped from these counts as new when it goes on
+# Token counts in RunRecorder.correct_tokens order, as model_usage and usage name them
+_MODEL_USAGE_KEYS = (
+    "inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"
+)
+_USAGE_KEYS = (
+    "input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"
+)
+
+Tokens = tuple[int, ...]
 
 
 class ClaudeAgentObserver:
@@ -78,8 +90,9 @@ class ClaudeAgentObserver:
         self._guard = reporter.budget_guard() if enforce_budgets else None
         self._sessions: dict[str, _Observation] = {}  # session_id -> active observe() call
         self._tool_started: dict[str, float] = {}  # tool_use_id -> monotonic start
-        # session_id -> its last total_cost_usd, least recent first; None when a total exists but isn't known
-        self._totals: dict[str, float | None] = {}
+        # session_id -> its last total_cost_usd and model_usage token counts, least recent first;
+        # None when a total exists but isn't known
+        self._totals: dict[str, tuple[float | None, Tokens | None]] = {}
         self._lock = threading.Lock()
 
     def hooks(self) -> dict[str, list[Any]]:
@@ -89,7 +102,7 @@ class ClaudeAgentObserver:
         return {event: [HookMatcher(hooks=[self._on_hook])] for event in _HOOK_EVENTS}
 
     def with_hooks(self, options: Any) -> Any:
-        """Add agent-kit's hooks to ``options``, after any hooks already configured."""
+        """Add agent-kit's hooks to ``options``, after any hooks already configured; once, if called again."""
         from claude_agent_sdk import HookMatcher
 
         async def on_prompt(
@@ -100,8 +113,10 @@ class ClaudeAgentObserver:
                 self._expect_saved_total(input_data.get("session_id"))
             return {}
 
+        on_prompt._agent_kit_observer = self  # type: ignore[attr-defined]
         merged: dict[str, list[Any]] = {
-            event: list(matchers) for event, matchers in (options.hooks or {}).items()
+            event: [m for m in matchers if not self._is_own(m)]
+            for event, matchers in (options.hooks or {}).items()
         }
         for event, matchers in self.hooks().items():
             merged.setdefault(event, []).extend(matchers)
@@ -110,6 +125,14 @@ class ClaudeAgentObserver:
         if self._max_run_cost_usd is not None and getattr(options, "max_budget_usd", None) is None:
             options.max_budget_usd = self._max_run_cost_usd  # the CLI enforces it per session
         return options
+
+    def _is_own(self, matcher: Any) -> bool:
+        """Whether ``matcher`` is one this observer's ``with_hooks`` added."""
+        hooks = getattr(matcher, "hooks", None) or []
+        return bool(hooks) and all(
+            hook == self._on_hook or getattr(hook, "_agent_kit_observer", None) is self
+            for hook in hooks
+        )
 
     async def observe(
         self, messages: AsyncIterable[Any], prompt: str | None = None
@@ -217,32 +240,47 @@ class ClaudeAgentObserver:
     # Session totals
     # ------------------------------------------------------------------
 
-    def _own_cost(self, session_id: str, total: float | None, used_tokens: bool) -> float | None:
-        """What this run added to its session's running total; None when that isn't known."""
-        if total is None or not math.isfinite(total):
-            return None
+    def _own_totals(
+        self, session_id: str, cost: float | None, tokens: Tokens | None, used_tokens: bool
+    ) -> tuple[float | None, Tokens | None]:
+        """What this run added to its session's running totals; None where that isn't known."""
+        if cost is not None and not math.isfinite(cost):
+            cost = None
         with self._lock:
             # A run without tokens can't have added a new session's total: a local command such as
             # /cost, which fires no prompt hook, came first in a resumed session.
-            last = self._totals.get(session_id, 0.0 if used_tokens else None)
-            self._remember_total(session_id, total)
-        if last is None:
-            return None
-        return total - last if total >= last else total  # lower: /clear restarted the total
+            unknown: tuple[float | None, Tokens | None] = (None, None)
+            new: tuple[float | None, Tokens | None] = (0.0, (0,) * 4)
+            last_cost, last_tokens = self._totals.get(session_id, new if used_tokens else unknown)
+            if cost is not None or tokens is not None:  # an unusable total is not remembered
+                remembered = (
+                    last_cost if cost is None else cost,
+                    last_tokens if tokens is None else tokens,
+                )
+                self._remember_total(session_id, remembered)
+        own_cost = None
+        if cost is not None and last_cost is not None:
+            # lower: /clear restarted the total
+            own_cost = cost - last_cost if cost >= last_cost else cost
+        own_tokens = None
+        if tokens is not None and last_tokens is not None:
+            lower = any(n < m for n, m in zip(tokens, last_tokens))
+            own_tokens = tokens if lower else tuple(n - m for n, m in zip(tokens, last_tokens))
+        return own_cost, own_tokens
 
     def _expect_saved_total(self, session_id: str | None) -> None:
         """A resumed session starts from a total saved by an earlier process."""
         with self._lock:
             if session_id and session_id not in self._totals:
-                self._remember_total(session_id, None)
+                self._remember_total(session_id, (None, None))
 
     def _lose_total(self, session_id: str, observation: _Observation) -> None:
         """A run ended without a result, so the next total can include its cost."""
         with self._lock:
             if self._sessions.get(session_id) is observation:  # else a newer run has taken over
-                self._remember_total(session_id, None)
+                self._remember_total(session_id, (None, None))
 
-    def _remember_total(self, session_id: str, total: float | None) -> None:
+    def _remember_total(self, session_id: str, total: tuple[float | None, Tokens | None]) -> None:
         self._totals.pop(session_id, None)
         self._totals[session_id] = total
         if len(self._totals) > _MAX_SESSION_TOTALS:
@@ -318,15 +356,24 @@ class _Observation:
         elif kind == "ResultMessage" and not self._finished:  # the next run counts what later ones add
             self.flush_turn()
             total = message.total_cost_usd
+            session_tokens = _counts(getattr(message, "model_usage", None))
+            if message.is_error:  # the CLI can report 0 after a crash, whatever the run spent
+                total = total or None
+                session_tokens = session_tokens if session_tokens and any(session_tokens) else None
+            cost, tokens = self._observer._own_totals(
+                message.session_id, total, session_tokens, self._used_tokens
+            )
+            # usage leaves out subagents, but it is this run's alone: the fallback
+            # when the last total isn't known
+            tokens = tokens or _counts(getattr(message, "usage", None))
+            if tokens:
+                missed_cost = self._recorder.correct_tokens(self.run_id, *tokens)
+                if cost is None:  # else the harness's cost already holds them
+                    self._observer._record_spend(missed_cost)
             if message.is_error:
                 detail = "; ".join(message.errors or []) or message.subtype
-                # The CLI can report 0 after a crash, whatever the run spent: then the estimate stays
-                cost = self._observer._own_cost(
-                    message.session_id, total or None, self._used_tokens
-                )
                 self._recorder.error(self.run_id, "ResultError", detail, harness_cost_usd=cost or None)
             else:
-                cost = self._observer._own_cost(message.session_id, total, self._used_tokens)
                 self._recorder.complete(
                     self.run_id, num_turns=message.num_turns, harness_cost_usd=cost
                 )
@@ -335,15 +382,15 @@ class _Observation:
     def flush_turn(self) -> None:
         if not self._turn_open:
             return
-        usage = self._turn_usage or {}
-        self._used_tokens |= bool(usage.get("input_tokens") or usage.get("output_tokens"))
+        inp, out, cache_read, cache_write = _counts(self._turn_usage) or (0, 0, 0, 0)
+        self._used_tokens |= bool(inp or out)
         cost = self._recorder.llm_turn(
             self.run_id,
             self._turn_model,
-            input_tokens=int(usage.get("input_tokens") or 0),
-            output_tokens=int(usage.get("output_tokens") or 0),
-            cache_read_tokens=int(usage.get("cache_read_input_tokens") or 0),
-            cache_write_tokens=int(usage.get("cache_creation_input_tokens") or 0),
+            input_tokens=inp,
+            output_tokens=out,
+            cache_read_tokens=cache_read,
+            cache_write_tokens=cache_write,
             tool_names=self._turn_tools,
         )
         self._observer._record_spend(cost)
@@ -373,3 +420,18 @@ class _Observation:
             self.fail("IncompleteRun", "message stream ended without a result")
         if self._session_id:
             self._observer._unbind(self._session_id, self)
+
+
+def _counts(usage: Any) -> Tokens | None:
+    """Token counts from a usage or model_usage dict (summed over models); None if it has none."""
+    if not isinstance(usage, dict) or not usage:
+        return None
+    try:
+        if "input_tokens" in usage or "output_tokens" in usage:
+            return tuple(int(usage.get(key) or 0) for key in _USAGE_KEYS)
+        per_model = [u for u in usage.values() if isinstance(u, dict)]
+        if not per_model:
+            return None
+        return tuple(sum(int(u.get(key) or 0) for u in per_model) for key in _MODEL_USAGE_KEYS)
+    except (TypeError, ValueError):
+        return None

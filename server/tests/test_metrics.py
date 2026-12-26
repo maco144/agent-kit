@@ -154,6 +154,14 @@ async def test_an_unusable_turn_count_after_a_resume_adds_only_the_new_turns(cli
     assert (sum(s.runs_total for s in snaps), sum(s.total_turns for s in snaps)) == (2, 3)
 
 
+async def test_a_resumed_run_that_fails_before_a_new_turn_counts_under_its_own_agent(client, db, org_and_key):
+    run_id, agent = str(uuid.uuid4()), "resumed-agent"
+    snaps = await _snapshots_after(client, db, org_and_key[0], make_run_start(run_id, agent=agent),
+                                   make_run_error(run_id, agent=agent), make_run_error(run_id, agent=agent, turn_count=2))
+    assert {(s.project, s.agent_name) for s in snaps} == {("test", agent)}
+    assert (sum(s.runs_total for s in snaps), sum(s.runs_error for s in snaps)) == (2, 2)
+
+
 @pytest.mark.parametrize("odd", ["3", [3], True, 2.5, 2**31, 1e300, INF], ids=str)
 async def test_a_failed_run_with_an_unusable_turn_count_counts_no_turns(client, db, org_and_key, odd):
     run_id = str(uuid.uuid4())
@@ -621,3 +629,37 @@ async def test_snapshot_accumulates_multiple_runs(client, db):
     assert total_runs == 3
     total_tokens = sum(s.input_tokens for s in snaps)
     assert total_tokens == 300
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("age", "expected"), [(timedelta(days=6), "open"), (timedelta(days=7, minutes=1), "closed")])
+async def test_agents_endpoint_ignores_a_breaker_without_events_for_7_days(client, db, org_and_key, age, expected):
+    org_id, now = org_and_key[0].id, datetime.utcnow()
+    db.add(AgentMetricSnapshot(org_id=org_id, project="prod", agent_name="billing", model="m",
+                               bucket=now - timedelta(minutes=5), runs_total=1))
+    db.add(CircuitBreakerEvent(org_id=org_id, project="prod", agent_name="billing", resource="anthropic",
+                               prev_state="closed", new_state="open", occurred_at=now - age))
+    await db.commit()
+
+    agents = (await client.get("/v1/metrics/agents")).json()["agents"]
+    assert [a["circuit_breaker_state"] for a in agents] == [expected]
+
+
+@pytest.mark.asyncio
+async def test_circuit_breaker_endpoint_gives_one_row_per_project(client, db, org_and_key):
+    org_id, now = org_and_key[0].id, datetime.utcnow()
+    db.add_all(CircuitBreakerEvent(org_id=org_id, project=project, agent_name="billing", resource=resource,
+                                   prev_state="open" if state == "closed" else "closed", new_state=state,
+                                   occurred_at=now - timedelta(minutes=5 - i))
+               for i, (project, resource, state) in enumerate([
+                   ("prod", "anthropic", "open"), ("staging", "anthropic", "open"), ("staging", "anthropic", "closed"),
+                   ("prod", "openai", "open"), ("prod", "openai", "closed"),
+               ]))
+    await db.commit()
+
+    rows = (await client.get("/v1/metrics/circuit-breaker")).json()["agents"]
+    assert [(r["project"], r["resource"], r["current_state"], len(r["events"])) for r in rows] == [
+        ("prod", "anthropic", "open", 1), ("prod", "openai", "closed", 2), ("staging", "anthropic", "closed", 2),
+    ]
+    rows = (await client.get("/v1/metrics/circuit-breaker", params={"project": "staging"})).json()["agents"]
+    assert [(r["project"], r["current_state"]) for r in rows] == [("staging", "closed")]

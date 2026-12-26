@@ -218,9 +218,22 @@ server {
 
 The compose stack above is what we run. This manifest is a starting point, not a tested deployment.
 
-Before an upgrade, scale the Deployment to 0, wait until its pods are gone, and back up the database. A rolling update
+Before an upgrade, scale both Deployments to 0, wait until their pods are gone, and back up the database. A rolling update
 keeps the old pods running during the migration, so they can lose events. Start the new version with 1 replica, and scale
 up once it is ready: pods that start together all try to migrate, and those that lose the race fail and retry.
+
+Create the secret first. The values below are placeholders: use your own database URL and signing key, and add any
+`SMTP_*` settings the same way.
+
+```bash
+kubectl create secret generic agentkit-secrets \
+  --from-literal=DATABASE_URL='postgresql+asyncpg://agentkit:CHANGE_ME@db.example.internal/agentkit' \
+  --from-literal=AGENTKIT_SIGNING_KEY='CHANGE_ME_BASE64_32_BYTE_SEED'
+```
+
+Push the image to your own registry (`registry.example.com` below is a placeholder). The worker runs as its own
+Deployment with exactly 1 replica, like the compose stack; the API leaves `ENABLE_ALERT_WORKER` unset, so it runs no
+evaluator of its own.
 
 ```yaml
 apiVersion: apps/v1
@@ -228,7 +241,7 @@ kind: Deployment
 metadata:
   name: agentkit-server
 spec:
-  replicas: 2
+  replicas: 1  # start with 1; scale up once it is ready
   selector:
     matchLabels:
       app: agentkit-server
@@ -239,17 +252,37 @@ spec:
     spec:
       initContainers:
         - name: migrate
-          image: agentkit-server:latest
+          image: registry.example.com/agentkit-server:latest
           command: ["alembic", "upgrade", "head"]
           envFrom: [{secretRef: {name: agentkit-secrets}}]
       containers:
         - name: server
-          image: agentkit-server:latest
+          image: registry.example.com/agentkit-server:latest
           command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
           envFrom: [{secretRef: {name: agentkit-secrets}}]
           ports: [{containerPort: 8000}]
           readinessProbe:
             httpGet: {path: /healthz, port: 8000}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agentkit-worker
+spec:
+  replicas: 1  # exactly one: more evaluators send duplicate alerts
+  selector:
+    matchLabels:
+      app: agentkit-worker
+  template:
+    metadata:
+      labels:
+        app: agentkit-worker
+    spec:
+      containers:
+        - name: worker
+          image: registry.example.com/agentkit-server:latest
+          command: ["python", "-m", "app.worker"]
+          envFrom: [{secretRef: {name: agentkit-secrets}}]
 ```
 
 ---
@@ -288,6 +321,7 @@ Migration history:
 | `010` | 64-bit turn and duration totals in `agent_metric_snapshots` |
 | `011` | Fleet budgets by day: `active_run_cache.booked_cost_usd`, `agent_metric_snapshots.budget_shift_usd` |
 | `012` | Muted alert rules: `alert_firings.held_event` |
+| `013` | Acknowledged budget alerts whose budget closed before the upgrade are resolved without a message |
 
 ---
 

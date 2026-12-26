@@ -52,6 +52,8 @@ class ResultMessage:
     session_id: str = "s1"
     total_cost_usd: float | None = None
     errors: list[str] | None = None
+    usage: dict[str, Any] | None = None
+    model_usage: dict[str, Any] | None = None
 
 
 INIT = SystemMessage("init", {"session_id": "s1", "model": "claude-opus-5", "tools": ["Read"]})
@@ -397,6 +399,102 @@ async def test_remembered_totals_are_bounded_and_drop_the_least_recent(cloud_cap
 # Real SDK types
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Tokens: an AssistantMessage holds the output count from the start of the reply
+# ---------------------------------------------------------------------------
+# Seen with the CLI from SDK 0.2.205 and a fake API: ResultMessage.usage is this query's main thread
+# only; model_usage adds subagents and is a running total per session, like total_cost_usd.
+
+
+def model_usage(**per_model: tuple[int, int]) -> dict[str, Any]:
+    return {
+        model.replace("_", "-"): {"inputTokens": inp, "outputTokens": out, "cacheReadInputTokens": 0,
+                                  "cacheCreationInputTokens": 0, "costUSD": 0.0}
+        for model, (inp, out) in per_model.items()
+    }
+
+
+async def started_reply(observer: ClaudeAgentObserver, **result: Any) -> None:
+    """One run whose one AssistantMessage says 1000 in and 1 out, as the CLI sends it."""
+
+    async def source():
+        yield INIT
+        yield AssistantMessage([TextBlock("Hm.")], "claude-opus-5", usage(1000, 1), "m", "s1")
+        yield ResultMessage(**result)
+
+    await collect(observer, source())
+
+
+def run_tokens(cloud_capture) -> list[tuple[int, int, int]]:
+    """Input and output tokens per run as fleet metrics add them up, and the run's total_tokens."""
+    sums: dict[str, list[int]] = {}
+    for event in cloud_capture.of("turn_complete"):
+        counts = sums.setdefault(event.run_id, [0, 0])
+        counts[0] += event.payload["input_tokens"]
+        counts[1] += event.payload["output_tokens"]
+    totals = {e.run_id: e.payload.get("total_tokens") for e in cloud_capture.of("run_complete")}
+    return [(inp, out, totals.get(run_id, 0)) for run_id, (inp, out) in sums.items()]
+
+
+async def test_tokens_are_the_runs_share_of_the_session_model_usage(cloud_capture):
+    observer = ClaudeAgentObserver(cloud_capture.reporter)
+    await started_reply(observer, model_usage=model_usage(claude_opus_5=(1000, 100), claude_haiku_4_5=(500, 50)))
+    await started_reply(observer, model_usage=model_usage(claude_opus_5=(2000, 300), claude_haiku_4_5=(500, 50)))
+
+    # the subagent's haiku calls never arrived as messages, and the second run added only opus tokens
+    assert run_tokens(cloud_capture) == [(1500, 150, 1650), (1000, 200, 1200)]
+
+
+async def test_tokens_come_from_usage_when_the_last_model_usage_is_unknown(cloud_capture):
+    observer = ClaudeAgentObserver(cloud_capture.reporter)
+    observer._expect_saved_total("s1")  # resumed
+    await started_reply(observer, usage=usage(1000, 100), model_usage=model_usage(claude_opus_5=(9000, 900)))
+    await started_reply(observer, usage=usage(1000, 200), model_usage=model_usage(claude_opus_5=(10000, 1100)))
+
+    assert run_tokens(cloud_capture) == [(1000, 100, 1100), (1000, 200, 1200)]
+
+
+async def test_tokens_already_counted_by_turns_are_not_counted_again(cloud_capture):
+    observer = ClaudeAgentObserver(cloud_capture.reporter)
+    await turn(observer, None, model_usage=model_usage(claude_opus_5=(1000, 100)), usage=usage(1000, 100))
+    await turn(observer, None, model_usage=model_usage(claude_opus_5=(1500, 150)))  # lower than the turn's
+
+    assert run_tokens(cloud_capture) == [(1000, 100, 1100), (1000, 100, 1100)]
+    assert cloud_capture.types().count("turn_complete") == 2  # no reconciliation turns
+
+
+async def test_missed_tokens_are_in_the_estimate_and_the_budget_spend(cloud_capture):
+    guard = TrippedGuard(tripped=False)
+    cloud_capture.reporter._budget_guard = guard
+    observer = ClaudeAgentObserver(cloud_capture.reporter, enforce_budgets=True)
+    await started_reply(observer, usage=usage(1000, 100))
+
+    assert run_costs(cloud_capture) == [ESTIMATE]
+    assert cloud_capture.of("run_complete")[0].payload["total_cost_usd"] == pytest.approx(ESTIMATE)
+    assert sum(guard.spend) == pytest.approx(ESTIMATE)
+
+
+async def test_a_reported_cost_still_wins_over_the_estimate_with_missed_tokens(cloud_capture):
+    guard = TrippedGuard(tripped=False)
+    cloud_capture.reporter._budget_guard = guard
+    observer = ClaudeAgentObserver(cloud_capture.reporter, enforce_budgets=True)
+    await started_reply(observer, total_cost_usd=0.02, usage=usage(1000, 100))
+
+    assert run_costs(cloud_capture) == [0.02]
+    assert run_tokens(cloud_capture) == [(1000, 100, 1100)]
+    assert guard.spend == [pytest.approx(1000 * 5 / 1_000_000 + 25 / 1_000_000)]  # the turn only
+
+
+async def test_zero_model_usage_after_a_crash_keeps_the_last_token_total(cloud_capture):
+    observer = ClaudeAgentObserver(cloud_capture.reporter)
+    await started_reply(observer, model_usage=model_usage(claude_opus_5=(1000, 100)))
+    await started_reply(observer, is_error=True, subtype="error_during_execution",
+                        model_usage=model_usage(claude_opus_5=(0, 0)))
+    await started_reply(observer, model_usage=model_usage(claude_opus_5=(3000, 300)))
+
+    assert [tokens[:2] for tokens in run_tokens(cloud_capture)] == [(1000, 100), (1000, 1), (2000, 200)]
+
+
 requires_claude_sdk = pytest.mark.skipif(
     importlib.util.find_spec("claude_agent_sdk") is None, reason="claude-agent-sdk extra not installed"
 )
@@ -418,6 +516,28 @@ def test_with_hooks_keeps_user_hooks():
     assert options.hooks["PreToolUse"][0].hooks == [user_hook]
     assert len(options.hooks["PreToolUse"]) == 2
     assert set(options.hooks) >= {"PreToolUse", "PostToolUse", "PostToolUseFailure", "SubagentStart", "SubagentStop", "PreCompact"}
+
+
+@requires_claude_sdk
+def test_with_hooks_twice_registers_each_hook_once_and_keeps_user_hooks():
+    from claude_agent_sdk import ClaudeAgentOptions, HookMatcher
+
+    from agent_kit.cloud.reporter import CloudReporter
+
+    async def user_hook(input_data: Any, tool_use_id: str | None, context: Any) -> dict[str, Any]:
+        return {}
+
+    observer = ClaudeAgentObserver(CloudReporter(api_key="akt_test"))
+    other = ClaudeAgentObserver(CloudReporter(api_key="akt_test"))
+    user = {"PreToolUse": [HookMatcher(matcher="Bash", hooks=[user_hook])],
+            "UserPromptSubmit": [HookMatcher(hooks=[user_hook])]}
+    options = other.with_hooks(observer.with_hooks(ClaudeAgentOptions(hooks=user)))
+    once = {event: len(matchers) for event, matchers in options.hooks.items()}
+    options = observer.with_hooks(other.with_hooks(options))
+
+    assert {event: len(matchers) for event, matchers in options.hooks.items()} == once
+    assert once["PreToolUse"] == once["UserPromptSubmit"] == 3  # the user's, and one per observer
+    assert options.hooks["PreToolUse"][0].hooks == options.hooks["UserPromptSubmit"][0].hooks == [user_hook]
 
 
 @requires_claude_sdk
