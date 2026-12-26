@@ -846,6 +846,16 @@ async def test_odd_breaker_names_do_not_break_a_message(monkeypatch):
     assert "(R&D bot / `<!channel>` / anthropic)" in subject
 
 
+async def test_a_rule_name_cannot_mention_a_slack_channel():
+    from app.alerting.dispatch import _send_slack
+
+    payload = {**_EMAIL_PAYLOAD, "rule_name": "R&D <!channel>"}
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as post:
+        await _send_slack({"webhook_url": "https://slack.example.com"}, "alert.firing", payload)
+    heading = post.call_args.kwargs["json"]["attachments"][0]["blocks"][0]["text"]["text"]
+    assert heading == "*[agent-kit] ALERT: R&amp;D &lt;!channel&gt;*"
+
+
 async def test_a_breaker_without_an_agent_name_is_shown_as_unnamed(monkeypatch):
     from app.alerting.dispatch import _email_body
 

@@ -142,7 +142,7 @@ async def _send_slack(config: dict, event: str, payload: dict) -> None:
                     "type": "section",
                     "text": {
                         "type": "mrkdwn",
-                        "text": f"*[agent-kit] {status_label}: {payload.get('rule_name', 'Alert')}*",
+                        "text": f"*[agent-kit] {status_label}: {_slack_text(payload.get('rule_name', 'Alert'))}*",
                     },
                 },
                 {
@@ -300,9 +300,13 @@ def _one_line(name: Any) -> str:
     return " ".join(str(name).split()) or "unnamed"
 
 
+def _slack_text(name: Any) -> str:
+    """Escaped, so that no name can mention a channel or add a link."""
+    return html.escape(_one_line(name), quote=False)
+
+
 def _slack_code(value: Any) -> str:
-    """As code. Escaped, so that no name can mention a channel or add a link."""
-    return "`" + html.escape(_one_line(value), quote=False).replace("`", "'") + "`"
+    return "`" + _slack_text(value).replace("`", "'") + "`"
 
 
 def _build_payload(rule: AlertRule, firing: AlertFiring, event: str) -> dict:
