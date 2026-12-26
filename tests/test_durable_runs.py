@@ -307,3 +307,45 @@ async def test_resuming_a_completed_run_restores_its_audit_log(db):
     assert (await again.resume("t1")).output == "done"
     assert again.audit is not None and len(again.audit) == 3
     assert again.audit.verify(done.audit_root_hash)
+
+
+async def test_a_failed_run_sends_its_audit_log_and_a_resume_extends_it(db, cloud_capture, monkeypatch):
+    async def record(event: Any) -> None:
+        cloud_capture.events.append(event)
+
+    monkeypatch.setattr(cloud_capture.reporter, "_enqueue", record)
+    failing = Scripted(calls(("lookup", {"order_id": "1"})), RuntimeError("upstream"))
+    with pytest.raises(RuntimeError):
+        await agent(db, failing, approvals=False, cloud=cloud_capture.reporter).run("look", run_id="f1")
+    cloud_capture.assert_chain_intact("f1")
+    failed = cloud_capture.flush_payload("f1")
+    assert cloud_capture.audit_types("f1")[-1] == "agent_error"
+    stored = await SQLiteRunStore(db).load("f1")
+    assert stored.audit_root_hash == failed["final_root_hash"]  # the resume goes on from the log it sent
+
+    cloud_capture.events.clear()
+    done = await agent(db, Scripted(final("ok")), approvals=False, cloud=cloud_capture.reporter).resume("f1")
+    cloud_capture.assert_chain_intact("f1")
+    resumed = cloud_capture.flush_payload("f1")
+    assert resumed["events"][: failed["event_count"]] == failed["events"]
+    assert cloud_capture.audit_types("f1")[failed["event_count"]:][0] == "run_resumed"
+    assert resumed["final_root_hash"] == done.audit_root_hash
+
+
+async def test_a_failed_run_whose_failure_was_not_saved_sends_no_audit_log(db, cloud_capture, monkeypatch):
+    async def record(event: Any) -> None:
+        cloud_capture.events.append(event)
+
+    save = SQLiteRunStore.save
+
+    async def save_unless_failed(self: SQLiteRunStore, checkpoint: Any, expected: int) -> Any:
+        if checkpoint.status == "failed":
+            raise OSError("disk full")
+        return await save(self, checkpoint, expected)
+
+    monkeypatch.setattr(cloud_capture.reporter, "_enqueue", record)
+    monkeypatch.setattr(SQLiteRunStore, "save", save_unless_failed)
+    failing = Scripted(calls(("lookup", {"order_id": "1"})), RuntimeError("upstream"))
+    with pytest.raises(RuntimeError, match="upstream"):
+        await agent(db, failing, approvals=False, cloud=cloud_capture.reporter).run("look", run_id="f1")
+    assert "run_error" in cloud_capture.types() and not cloud_capture.of("audit_flush")

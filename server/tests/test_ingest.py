@@ -52,15 +52,21 @@ def make_audit_flush_event(run_id: str, chain_events: list[dict]) -> dict:
     }
 
 
-def build_audit_chain(n: int = 3, version: int = 2) -> list[dict]:
-    """Build a valid chain of n events as the SDK does (version 1: agent-kit <= 0.5.1)."""
+def build_audit_chain(
+    n: int = 3, version: int = 2, last: str = "agent_complete", after: list[dict] | None = None
+) -> list[dict]:
+    """
+    Build a valid chain of n events as the SDK does (version 1: agent-kit <= 0.5.1), ending in ``last``.
+    With ``after``, the chain goes on from that one, as a resumed run's does.
+    """
     import hashlib as _hl
-    events = []
-    root = "0" * 64 if version == 1 else _hl.sha256(b"agentkit-audit-chain/2").hexdigest()
+    events = list(after or [])
+    root = events[-1]["leaf_hash"] if events else "0" * 64 if version == 1 else _hl.sha256(b"agentkit-audit-chain/2").hexdigest()
 
-    for i in range(n):
+    start = len(events)
+    for i in range(start, start + n):
         event_id = str(uuid.uuid4())
-        event_type = "agent_start" if i == 0 else "tool_call" if i < n - 1 else "agent_complete"
+        event_type = "agent_start" if i == 0 else last if i == start + n - 1 else "tool_call"
         actor = "test-agent"
         payload_hash = _hl.sha256(f"payload_{i}".encode()).hexdigest()
         ts = datetime.utcnow().replace(microsecond=i * 1000)
@@ -448,6 +454,79 @@ async def test_a_later_flush_cannot_lower_the_claim(client, flush):
 
     complete = make_audit_flush_event(short["run_id"], chain)
     assert (await flush(complete))[0] == "verified"
+
+
+async def test_a_failed_run_resumed_extends_its_log(client, flush):
+    failed = build_audit_chain(3, last="agent_error")
+    run_id = str(uuid.uuid4())
+    assert (await flush(make_audit_flush_event(run_id, failed)))[0] == "verified"
+
+    resumed = build_audit_chain(3, after=failed)
+    integrity, check = await flush(make_audit_flush_event(run_id, resumed))
+    assert (integrity, check["verified"]) == ("verified", True)
+    run = (await client.get(f"/v1/audit/runs/{run_id}")).json()
+    assert (run["event_count"], run["final_root_hash"]) == (6, resumed[-1]["leaf_hash"])
+
+
+@pytest.mark.parametrize("last", ["agent_complete", "tool_call"])
+async def test_only_a_failed_runs_log_can_be_extended(client, flush, last):
+    first = build_audit_chain(3, last=last)
+    run_id = str(uuid.uuid4())
+    assert (await flush(make_audit_flush_event(run_id, first)))[0] == "verified"
+
+    longer = make_audit_flush_event(run_id, build_audit_chain(2, after=first))
+    resp = await client.post("/v1/events", content=ndjson_body([longer]), headers={"Content-Encoding": "gzip"})
+    assert resp.json()["accepted"] == 0
+    run = (await client.get(f"/v1/audit/runs/{run_id}")).json()
+    assert (run["event_count"], run["integrity"]) == (3, "verified")
+
+
+async def reject(client, event: dict) -> None:
+    resp = await client.post("/v1/events", content=ndjson_body([event]), headers={"Content-Encoding": "gzip"})
+    assert resp.json()["accepted"] == 0
+    check = (await client.get(f"/v1/audit/runs/{event['run_id']}/verify")).json()
+    assert (check["verified"], check["event_count"]) == (True, 3)
+
+
+async def test_a_finished_log_cannot_be_extended_by_calling_its_end_an_error(client, flush):
+    first = build_audit_chain(3)
+    run_id = str(uuid.uuid4())
+    await flush(make_audit_flush_event(run_id, first))
+
+    relabelled = [*first[:2], {**first[2], "event_type": "agent_error"}]
+    await reject(client, make_audit_flush_event(run_id, build_audit_chain(2, after=relabelled)))
+
+
+async def test_an_extension_with_a_broken_new_event_is_refused(client, flush):
+    failed = build_audit_chain(3, last="agent_error")
+    run_id = str(uuid.uuid4())
+    await flush(make_audit_flush_event(run_id, failed))
+
+    broken = build_audit_chain(2, after=failed)
+    broken[4] = {**broken[4], "payload_hash": "f" * 64}
+    await reject(client, make_audit_flush_event(run_id, broken))
+    assert (await flush(make_audit_flush_event(run_id, build_audit_chain(2, after=failed))))[0] == "verified"
+
+
+@pytest.mark.parametrize("claim", [{"event_count": 9}, {"final_root_hash": "f" * 64}], ids=str)
+async def test_an_extension_that_claims_another_end_is_refused(client, flush, claim):
+    failed = build_audit_chain(3, last="agent_error")
+    run_id = str(uuid.uuid4())
+    await flush(make_audit_flush_event(run_id, failed))
+
+    event = make_audit_flush_event(run_id, build_audit_chain(2, after=failed))
+    event["payload"].update(claim)
+    await reject(client, event)
+
+
+async def test_an_extension_cannot_rewrite_the_failed_log(client, flush):
+    failed = build_audit_chain(3, last="agent_error")
+    run_id = str(uuid.uuid4())
+    await flush(make_audit_flush_event(run_id, failed))
+
+    forged = build_audit_chain(2, after=failed)
+    forged[1] = {**forged[1], "event_id": str(uuid.uuid4())}  # a different event where the stored one was
+    await reject(client, make_audit_flush_event(run_id, forged))
 
 
 async def test_a_run_without_an_audit_log_is_pending_and_says_so(client):

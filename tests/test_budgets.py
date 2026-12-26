@@ -150,7 +150,7 @@ async def test_per_run_cap_stops_before_the_next_call(mode):
     assert provider.calls == 3  # $1, $2, $3 — the call after reaching $2.50 never happens
     assert (info.value.scope, info.value.limit_usd, info.value.spent_usd) == ("run", 2.5, 3.0)
     assert agent.audit is not None
-    assert agent.audit.events()[-1].event_type == "budget_exceeded"
+    assert [e.event_type for e in agent.audit.events()[-2:]] == ["budget_exceeded", "agent_error"]
 
 
 async def test_enforce_budgets_requires_cloud():
