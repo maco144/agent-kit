@@ -194,6 +194,24 @@ async def test_only_the_rule_that_failed_is_retried(sessions, sent):
         assert await firing_states(sessions, broken) == ["resolved"] * 2
 
 
+async def test_a_rule_disabled_during_its_alert_alerts_again_once_enabled(sessions, sent):
+    async with sessions() as db:
+        budget, rules = await add_tripped_budget(db, "rule")
+        rule = rules["rule"]
+        assert await cycle(db, sent) == [("rule", "firing")]
+
+        # The budget closes while the rule is disabled: the alert closes too, without a message
+        assert await cycle(db, sent, (rule, "enabled", False), (budget, "limit_usd", 100.0)) == []
+        assert await firing_states(sessions, rule) == ["resolved"]
+
+        # A trip while the rule is disabled leaves no alert behind
+        assert await cycle(db, sent, (budget, "limit_usd", 0.0)) == []
+        assert await firing_states(sessions, rule) == ["resolved"]
+
+        assert await cycle(db, sent, (budget, "limit_usd", 100.0), (rule, "enabled", True)) == []
+        assert await cycle(db, sent, (budget, "limit_usd", 0.0)) == [("rule", "firing")]
+
+
 async def test_an_alert_that_never_went_out_is_dropped_when_the_budget_closes(sessions, sent):
     async with sessions() as db:
         budget, rules = await add_tripped_budget(db, "healthy", "broken")
