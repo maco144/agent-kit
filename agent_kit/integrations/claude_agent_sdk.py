@@ -16,11 +16,16 @@ Usage::
 Each ``observe()`` call is one agent-kit run. Hooks only observe: they return no
 decision and never change tool input or output. Hook events for a session that isn't
 being observed are ignored, because cost and completion come from the message stream.
+
+The SDK reports a running total per session, so with several ``observe()`` calls in one
+session each run counts only what it added. For a session resumed from an earlier process
+that needs ``with_hooks()`` on the options you pass to the SDK: only they say it is resumed.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 import uuid
@@ -46,6 +51,7 @@ _HOOK_EVENTS = (
     "SubagentStop",
     "PreCompact",
 )
+_MAX_SESSION_TOTALS = 10_000
 
 
 class ClaudeAgentObserver:
@@ -65,6 +71,8 @@ class ClaudeAgentObserver:
         self._guard = reporter.budget_guard() if enforce_budgets else None
         self._sessions: dict[str, _Observation] = {}  # session_id -> active observe() call
         self._tool_started: dict[str, float] = {}  # tool_use_id -> monotonic start
+        # session_id -> its last total_cost_usd, least recent first; None when a total exists but isn't known
+        self._totals: dict[str, float | None] = {}
         self._lock = threading.Lock()
 
     def hooks(self) -> dict[str, list[Any]]:
@@ -75,11 +83,23 @@ class ClaudeAgentObserver:
 
     def with_hooks(self, options: Any) -> Any:
         """Add agent-kit's hooks to ``options``, after any hooks already configured."""
+        from claude_agent_sdk import HookMatcher
+
+        async def on_prompt(
+            input_data: Any, tool_use_id: str | None, context: Any
+        ) -> HookJSONOutput:
+            # A fork gets a new session_id but keeps the saved total, so the id in options won't do.
+            if options.resume or options.continue_conversation:
+                self._expect_saved_total(input_data.get("session_id"))
+            return {}
+
         merged: dict[str, list[Any]] = {
             event: list(matchers) for event, matchers in (options.hooks or {}).items()
         }
         for event, matchers in self.hooks().items():
             merged.setdefault(event, []).extend(matchers)
+        for event in ("UserPromptSubmit", "PreCompact"):  # a /compact prompt fires only the second
+            merged.setdefault(event, []).append(HookMatcher(hooks=[on_prompt]))
         options.hooks = merged
         if self._max_run_cost_usd is not None and getattr(options, "max_budget_usd", None) is None:
             options.max_budget_usd = self._max_run_cost_usd  # the SDK enforces per-run caps natively
@@ -187,6 +207,38 @@ class ClaudeAgentObserver:
                 run_id, "context_compaction", actor=HARNESS, payload={"trigger": data.get("trigger")}
             )
 
+    # ------------------------------------------------------------------
+    # Session totals
+    # ------------------------------------------------------------------
+
+    def _own_cost(self, session_id: str, total: float | None) -> float | None:
+        """What this run added to its session's running total; None when that isn't known."""
+        if total is None or not math.isfinite(total):
+            return None
+        with self._lock:
+            last = self._totals.get(session_id, 0.0)
+            self._remember_total(session_id, total)
+        if last is None:
+            return None
+        return total - last if total >= last else total  # lower: /clear restarted the total
+
+    def _expect_saved_total(self, session_id: str | None) -> None:
+        """A resumed session starts from a total saved by an earlier process."""
+        with self._lock:
+            if session_id and session_id not in self._totals:
+                self._remember_total(session_id, None)
+
+    def _lose_total(self, session_id: str) -> None:
+        """A run ended without a result, so the next total can include its cost."""
+        with self._lock:
+            self._remember_total(session_id, None)
+
+    def _remember_total(self, session_id: str, total: float | None) -> None:
+        self._totals.pop(session_id, None)
+        self._totals[session_id] = total
+        if len(self._totals) > _MAX_SESSION_TOTALS:
+            del self._totals[next(iter(self._totals))]
+
     def _bind(self, session_id: str, observation: _Observation) -> None:
         with self._lock:
             self._sessions[session_id] = observation
@@ -255,15 +307,16 @@ class _Observation:
             )
         elif kind == "ResultMessage":
             self.flush_turn()
+            total = message.total_cost_usd
             if message.is_error:
                 detail = "; ".join(message.errors or []) or message.subtype
                 # The CLI can report 0 after a crash, whatever the run spent: then the estimate stays
-                self._recorder.error(
-                    self.run_id, "ResultError", detail, harness_cost_usd=message.total_cost_usd or None
-                )
+                cost = self._observer._own_cost(message.session_id, total or None)
+                self._recorder.error(self.run_id, "ResultError", detail, harness_cost_usd=cost or None)
             else:
+                cost = self._observer._own_cost(message.session_id, total)
                 self._recorder.complete(
-                    self.run_id, num_turns=message.num_turns, harness_cost_usd=message.total_cost_usd
+                    self.run_id, num_turns=message.num_turns, harness_cost_usd=cost
                 )
             self._finished = True
 
@@ -291,6 +344,8 @@ class _Observation:
         if self._finished:
             return
         self._finished = True
+        if self._session_id:
+            self._observer._lose_total(self._session_id)
         try:
             self.flush_turn()
             if not self._started:
