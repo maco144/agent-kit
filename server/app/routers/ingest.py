@@ -12,7 +12,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.dialects import postgresql, sqlite
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.exc import StaleDataError
 
@@ -48,8 +48,6 @@ logger = logging.getLogger("agentkit.cloud.ingest")
 # false tamper alert or hide an open breaker.
 RUN_EVENTS = ("run_start", "turn_complete", "run_complete", "run_error")
 MAX_INT32 = 2**31 - 1  # the most turns, or milliseconds, one run may add to the 64-bit totals
-# A deadlock, or a row that a parallel request changed or deleted: the same request may pass on retry
-RETRY_LATER = (OperationalError, StaleDataError)
 
 
 @router.post("", response_model=IngestResponse, status_code=status.HTTP_202_ACCEPTED)
@@ -98,7 +96,11 @@ async def ingest_events(
             unsent += messages
             if raw.get("event_type") == "audit_flush":
                 audit_run_ids.add(raw.get("run_id", ""))
-        except RETRY_LATER:
+        except Exception as exc:
+            if not retry_later(exc):
+                logger.warning("Skipped malformed %s event %s", raw.get("event_type"), raw.get("event_id"),
+                               exc_info=True)
+                continue
             # Not the event's fault: answer so that the SDK sends the batch again. Repeats of the events already
             # committed are skipped then, so record their alerts now.
             logger.warning("Asking to retry a batch at %s event %s", raw.get("event_type"), raw.get("event_id"),
@@ -106,9 +108,6 @@ async def ingest_events(
             await db.rollback()
             await record_and_send(unsent, db)
             raise HTTPException(status_code=503, detail="Busy: send the batch again.", headers={"Retry-After": "1"})
-        except Exception:
-            logger.warning("Skipped malformed %s event %s", raw.get("event_type"), raw.get("event_id"), exc_info=True)
-            continue
         if holds_shared_rows:
             # Release them now: batches finishing the same agents in another order would deadlock
             await db.commit()
@@ -124,6 +123,14 @@ async def ingest_events(
             asyncio.create_task(_verify_run_background(run_id, org.id))
 
     return IngestResponse(accepted=accepted, message=message)
+
+
+def retry_later(exc: BaseException) -> bool:
+    """A deadlock, a serialization failure, or a row that a parallel request deleted: the same request may pass
+    on retry. Other errors would fail again."""
+    if isinstance(exc, StaleDataError):
+        return True
+    return isinstance(exc, DBAPIError) and getattr(exc.orig, "sqlstate", None) in ("40P01", "40001")
 
 
 def _parse_ndjson(body: bytes) -> tuple[list[dict], int]:
@@ -201,6 +208,7 @@ async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> tuple[bool
         await _handle_audit_flush(raw, org_id, db)
     elif event_type == "run_start":
         await _handle_run_start(raw, org_id, occurred_at, db)
+        return True, []
     elif event_type == "run_complete":
         await _handle_run_complete(raw, org_id, occurred_at, db)
         return True, []

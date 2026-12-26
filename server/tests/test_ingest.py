@@ -11,6 +11,8 @@ from datetime import datetime
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import delete, select
+from sqlalchemy.exc import DBAPIError, OperationalError
+from sqlalchemy.orm.exc import StaleDataError
 
 from app.main import app
 from app.models import AlertRule, AuditEvent, AuditRun, CloudEventLog
@@ -577,3 +579,32 @@ async def test_a_failed_last_used_update_does_not_fail_the_request(client, monke
 
     monkeypatch.setattr(AsyncSession, "commit", locked)
     assert (await client.get("/v1/support/sla")).status_code == 200
+
+
+class _DriverError(Exception):
+    def __init__(self, sqlstate: str | None) -> None:
+        self.sqlstate = sqlstate
+
+
+@pytest.mark.parametrize("error, retried", [
+    (StaleDataError("finished by a parallel request"), True),
+    (DBAPIError("UPDATE", {}, _DriverError("40P01")), True),  # deadlock
+    (DBAPIError("UPDATE", {}, _DriverError("40001")), True),  # serialization failure
+    (OperationalError("INSERT", {}, _DriverError(None)), False),  # e.g. a full disk: it would fail again
+])
+async def test_only_a_conflict_with_a_parallel_request_asks_to_retry_the_batch(client, db, monkeypatch, error, retried):
+    """A retried batch is answered 503 without a skipped event; any other failure skips only that event."""
+    async def fail(*args) -> None:
+        raise error
+
+    monkeypatch.setattr("app.routers.ingest._handle_turn_complete", fail)
+    run_id = str(uuid.uuid4())
+    turn = {**make_run_start_event(run_id), "event_id": str(uuid.uuid4()), "event_type": "turn_complete"}
+    resp = await client.post(
+        "/v1/events",
+        content=ndjson_body([make_run_start_event(run_id), turn]),
+        headers={"Content-Encoding": "gzip", "Content-Type": "application/x-ndjson"},
+    )
+
+    assert (resp.status_code, resp.json().get("accepted")) == ((503, None) if retried else (202, 1))
+    assert (await db.execute(select(AuditRun.run_id).where(AuditRun.run_id == run_id))).scalar() == run_id
