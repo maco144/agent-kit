@@ -475,11 +475,14 @@ async def test_missed_tokens_are_in_the_estimate_and_the_budget_spend(cloud_capt
 
 
 async def test_a_reported_cost_still_wins_over_the_estimate_with_missed_tokens(cloud_capture):
-    observer = ClaudeAgentObserver(cloud_capture.reporter)
+    guard = TrippedGuard(tripped=False)
+    cloud_capture.reporter._budget_guard = guard
+    observer = ClaudeAgentObserver(cloud_capture.reporter, enforce_budgets=True)
     await started_reply(observer, total_cost_usd=0.02, usage=usage(1000, 100))
 
     assert run_costs(cloud_capture) == [0.02]
     assert run_tokens(cloud_capture) == [(1000, 100, 1100)]
+    assert guard.spend == [pytest.approx(1000 * 5 / 1_000_000 + 25 / 1_000_000)]  # the turn only
 
 
 async def test_zero_model_usage_after_a_crash_keeps_the_last_token_total(cloud_capture):
