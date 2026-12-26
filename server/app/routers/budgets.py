@@ -107,11 +107,10 @@ async def delete_budget(
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     budget = await _get_budget(budget_id, org.id, db)
-    statuses = await _evaluate(org.id, db)
+    await _evaluate(org.id, db)
     # All of them first: the delete also waits for alerts that an evaluation, which may want this budget next, has locked
-    await db.execute(org_budgets(org.id).with_for_update())
+    locked = await db.scalars(org_budgets(org.id).with_for_update().execution_options(populate_existing=True))
+    any_tripped = any(b.tripped_at is not None for b in locked if b.id != budget_id)
     await db.delete(budget)  # committed together with the closing of its alerts
-    await resolve_budget_alerts(
-        org.id, budget_id, db, any_tripped=any(s.tripped for s in statuses if s.budget.id != budget_id)
-    )
+    await resolve_budget_alerts(org.id, budget_id, db, any_tripped)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

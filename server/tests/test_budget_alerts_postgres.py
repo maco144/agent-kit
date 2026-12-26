@@ -327,7 +327,7 @@ async def test_two_evaluations_at_once_send_one_alert_even_if_the_first_fails(se
 
 async def test_a_delete_does_not_deadlock_with_an_evaluation_of_the_same_org(sessions, sent, monkeypatch):
     async with sessions() as db:
-        doomed, _ = await add_tripped_budget(db, "broken")  # its unsent alert is locked by every trip in the org
+        doomed, _ = await add_tripped_budget(db, "healthy", "broken")  # every trip in the org locks the unsent alert
         await evaluate(sessions, doomed.org_id)
         older = Budget(org_id=doomed.org_id, name="older", period="daily", limit_usd=100.0,
                        created_at=doomed.created_at - timedelta(days=1))
@@ -362,3 +362,4 @@ async def test_a_delete_does_not_deadlock_with_an_evaluation_of_the_same_org(ses
     async with sessions() as db:
         (left,) = await db.scalars(select(Budget))
     assert left.id == older.id and left.tripped_at is not None
+    assert sent == [("healthy", "firing")]  # not resolved: the older budget is over its limit
