@@ -22,6 +22,7 @@ from app.schemas import (
     CreateRuleRequest,
     UpdateRuleRequest,
 )
+from app.timestamps import naive_utc
 
 router = APIRouter(prefix="/v1/alerts", tags=["alerts"])
 
@@ -201,6 +202,10 @@ async def update_rule(
     for ch_id in body.channel_ids or []:
         await _get_channel_or_404(ch_id, org.id, db)
 
+    # First, so a request that also changes the config sends nothing during its own mute
+    if body.muted_until is not None:
+        rule.muted_until = naive_utc(body.muted_until)
+
     # An alert for the old config would block the first one for the new config.
     # Resolve it before changing the rule: the message names the old agent and goes to the old channels.
     if body.config is not None and body.config != rule.config:
@@ -214,8 +219,6 @@ async def update_rule(
         rule.enabled = body.enabled
     if body.channel_ids is not None:
         rule.channel_ids = body.channel_ids
-    if body.muted_until is not None:
-        rule.muted_until = body.muted_until
     rule.updated_at = datetime.utcnow()
 
     await db.commit()

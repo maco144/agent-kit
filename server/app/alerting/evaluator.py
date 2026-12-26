@@ -21,7 +21,7 @@ SEVERITY_ORDER = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 # The other types fire once per event or budget trip: a new one must alert even after an ack.
 POLLED_TYPES = ("cost_anomaly", "error_rate")
 
-# While their rule is muted, _notify holds their messages back until the first check after the mute.
+# While their rule is muted, _notify holds their messages back until after the mute.
 HELD_TYPES = (*POLLED_TYPES, "circuit_breaker_open")
 
 
@@ -45,8 +45,7 @@ async def evaluate_all_rules(db: AsyncSession) -> None:
     for rule in rules:
         # First, so it does not follow the rule's next alert; and apart, so a failure there does not repeat it
         async with rule_savepoint(rule, db):
-            for firing in await _held_resolved(rule.id, db):
-                await _notify(rule, firing, "alert.resolved", db)
+            await _send_held_resolved(rule, db)
         async with rule_savepoint(rule, db):
             if rule.type == "cost_anomaly":
                 await _eval_cost_anomaly(rule, db)
@@ -82,6 +81,7 @@ async def fire_circuit_breaker_open(
     """Trigger circuit_breaker_open alert when CB transitions to open."""
     rules = await _matching_cb_rules(org_id, agent_name, project, resource, db)
     for rule in rules:
+        await _send_held_resolved(rule, db)  # the mute may have ended since the worker's last check
         ctx = {
             "agent_name": agent_name,
             "project": project,
@@ -286,15 +286,16 @@ async def _notify(rule: AlertRule, firing: AlertFiring, event: str, db: AsyncSes
         await dispatch_alert(rule, firing, event=event, db=db)
 
 
-async def _held_resolved(rule_id: str, db: AsyncSession) -> list[AlertFiring]:
+async def _send_held_resolved(rule: AlertRule, db: AsyncSession) -> None:
     result = await db.execute(
         select(AlertFiring).where(
-            AlertFiring.rule_id == rule_id,
+            AlertFiring.rule_id == rule.id,
             AlertFiring.state == "resolved",
             AlertFiring.held_event.is_not(None),
         )
     )
-    return list(result.scalars().all())
+    for firing in result.scalars().all():
+        await _notify(rule, firing, "alert.resolved", db)
 
 
 async def _create_firing(

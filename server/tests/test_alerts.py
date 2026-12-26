@@ -5,7 +5,7 @@ from __future__ import annotations
 import gzip
 import json
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -729,6 +729,13 @@ async def test_config_change_of_a_muted_rule_is_sent_after_the_mute(client, db, 
     assert await _cycle(db, rule) == []
 
 
+async def _breaker_opens(client, config: dict) -> None:
+    event = _cb_event(str(uuid.uuid4()), "closed", "open", config["agent_name"], config["project"])
+    event["payload"]["resource"] = config["resource"]
+    resp = await client.post("/v1/events", content=ndjson_body([event]), headers=_ingest_headers())
+    assert resp.status_code == 202
+
+
 @pytest.mark.parametrize("muted", [False, True])
 @pytest.mark.parametrize("change", [{"project": "staging"}, {"agent_name": "another"}, {"resource": "openai"}])
 async def test_config_change_resolves_the_old_breaker_alert(client, db, change, muted):
@@ -738,19 +745,13 @@ async def test_config_change_resolves_the_old_breaker_alert(client, db, change, 
     rule = await _make_rule(client, "circuit_breaker_open", [ch["channel"]["id"]], config=config)
     url = f"/v1/alerts/rules/{rule['id']}"
 
-    async def breaker_opens(new_config: dict) -> None:
-        event = _cb_event(str(uuid.uuid4()), "closed", "open", new_config["agent_name"], new_config["project"])
-        event["payload"]["resource"] = new_config["resource"]
-        resp = await client.post("/v1/events", content=ndjson_body([event]), headers=_ingest_headers())
-        assert resp.status_code == 202
-
     async def patch_config(new_config: dict) -> list[tuple[str, str]]:
         """Update the rule and return the notifications that sent."""
         with patch("app.alerting.dispatch.send_to_channel", new_callable=AsyncMock) as send:
             assert (await client.patch(url, json={"config": new_config})).status_code == 200
         return [(c.args[1], c.args[2]["alert_id"]) for c in send.await_args_list]
 
-    await breaker_opens(config)
+    await _breaker_opens(client, config)
     [old] = await _firings(db, rule["id"])
     if muted:
         await _mute(db, rule, 1)
@@ -768,8 +769,30 @@ async def test_config_change_resolves_the_old_breaker_alert(client, db, change, 
     assert await _cycle(db, rule) == []
 
     # A breaker that matches the new config is no longer dropped as a duplicate
-    await breaker_opens({**config, **change})
+    await _breaker_opens(client, {**config, **change})
     assert [f.state for f in await _firings(db, rule["id"])] == ["resolved", "firing"]
+
+
+async def test_mute_and_config_change_in_one_request(client, db):
+    """Nothing goes out during the mute, and the old alert's message still comes before the next alert."""
+    ch = await _make_channel(client, "email")
+    config = {"agent_name": f"cb-mute-{uuid.uuid4().hex[:6]}", "project": "prod", "resource": "anthropic"}
+    rule = await _make_rule(client, "circuit_breaker_open", [ch["channel"]["id"]], config=config)
+    await _breaker_opens(client, config)
+    staging = {**config, "project": "staging"}
+    muted_until = datetime.now(timezone(timedelta(hours=-5))) + timedelta(hours=1)
+
+    with patch("app.alerting.dispatch.send_to_channel", new_callable=AsyncMock) as send:
+        resp = await client.patch(f"/v1/alerts/rules/{rule['id']}",
+                                  json={"config": staging, "muted_until": muted_until.isoformat()})
+        assert resp.status_code == 200
+        send.assert_not_awaited()
+
+        db.expire_all()
+        await _mute(db, rule, -1)
+        await _breaker_opens(client, staging)  # before the worker's next check
+    assert [c.args[1] for c in send.await_args_list] == ["alert.resolved", "alert.firing"]
+    assert await _cycle(db, rule) == []
 
 
 async def test_config_change_keeps_an_audit_alert(client, db, org_and_key):
