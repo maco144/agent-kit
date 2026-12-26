@@ -992,6 +992,29 @@ async def test_an_alert_from_before_the_upgrade_closes_with_its_own_breaker(clie
     assert [f.state for f in await _firings(db, rule["id"])] == ["resolved"]
 
 
+@pytest.mark.parametrize("config", [{"agent_name": "billing"}, {}])
+async def test_an_alert_stored_without_its_breaker_names_is_still_sent(monkeypatch, config):
+    from app.alerting import dispatch
+
+    rule = AlertRule(id="r-1", name="billing CB", type="circuit_breaker_open", config=config)
+    firing = AlertFiring(id="f-1", rule_id="r-1", context={"failure_count": 5})  # as stored before PR #42
+    payload = dispatch._build_payload(rule, firing, "alert.resolved")
+    agent = config.get("agent_name", "*")
+    assert (payload["agent_name"], payload["project"]) == (agent, "*")
+
+    sends = [(None, event, {**payload, "event": event}) for event in ("alert.firing", "alert.resolved")]
+    assert await _outgoing(sends, monkeypatch) == [
+        f"*Type:* `circuit_breaker_open` *Agent:* `{agent}` *Project:* `*` *Resource:* `unknown`",
+        f"[agent-kit] ALERT: circuit_breaker_open — billing CB ({agent} / * / unknown)",
+        f"[agent-kit] billing CB — circuit_breaker_open ({agent} / * / unknown)",
+        f"*Type:* `circuit_breaker_open` *Agent:* `{agent}` *Project:* `*` *Resource:* `unknown`",
+        f"[agent-kit] RESOLVED: circuit_breaker_open — billing CB ({agent} / * / unknown)",
+    ]
+    with patch("httpx.AsyncClient.post", new_callable=AsyncMock) as post:
+        await dispatch._send_webhook({"url": "https://hooks.example.com"}, "alert.resolved", payload)
+    assert json.loads(post.call_args.kwargs["content"])["agent_name"] == agent
+
+
 @pytest.mark.parametrize("muted", [False, True])
 async def test_config_change_resolves_the_alerts_of_all_breakers(client, db, muted):
     ch = await _make_channel(client, "email")
