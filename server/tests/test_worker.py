@@ -94,6 +94,7 @@ async def test_a_rule_that_fails_to_flush_does_not_stop_the_cycle(monkeypatch, d
                                       agent_name=None, project="p", event_type="x", payload={}))
             await session.flush()  # NOT NULL agent_name: IntegrityError
         evaluated.append(rule.name)
+        return []
 
     async def eval_budgets(org_id, session, now=None):
         evaluated.append(f"budgets:{org_id}")

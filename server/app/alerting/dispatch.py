@@ -35,7 +35,7 @@ class Message:
     """One notification, complete: the rule may change or be deleted before it is sent."""
     channels: list[AlertChannel]
     event: str
-    payload: dict
+    payload: dict[str, Any]
 
 
 async def prepare(rule: AlertRule, firing: AlertFiring, event: str, db: Any) -> list[Message]:

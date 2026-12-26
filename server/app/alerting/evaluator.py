@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 from sqlalchemy import select
@@ -24,10 +25,6 @@ POLLED_TYPES = ("cost_anomaly", "error_rate")
 
 # While their rule is muted, _notify holds their messages back until after the mute.
 HELD_TYPES = (*POLLED_TYPES, "circuit_breaker_open")
-
-# Ingest keeps a breaker's firing locked while it sends that firing's message. Leave it to ingest: waiting
-# would hold up a PATCH behind a slow webhook, and then send the same message again.
-_UNLESS_BUSY = {"key_share": True, "skip_locked": True}
 
 
 # ---------------------------------------------------------------------------
@@ -64,10 +61,33 @@ async def _with_locked_rule(
             .with_for_update(key_share=True)
             .execution_options(populate_existing=True)
         )
-        await commit_and_send(await step(rule, db) if rule else [], db)
+        messages = await step(rule, db) if rule else []
+        await commit_and_send(messages, db)
+        for message in messages:
+            if message.event == "alert.firing":
+                await commit_and_send(await _alert_sent(message, db), db)
     except Exception as exc:
         await db.rollback()  # only this step: the others are committed
         logger.warning("Rule %s evaluation failed: %s", rule_id, exc)
+
+
+async def _alert_sent(alert: Message, db: AsyncSession) -> list[Message]:
+    """
+    Record that a polled rule's alert is out. If update_rule resolved it during the send, it left the "resolved"
+    message to us: sent from there, it could arrive before the alert and leave an incident open.
+    """
+    firing = await db.scalar(
+        select(AlertFiring)
+        .where(AlertFiring.id == alert.payload["alert_id"])
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if firing is None:  # deleted with its rule
+        return []
+    firing.held_event = None
+    if firing.state != "resolved":
+        return []
+    return [replace(alert, event="alert.resolved", payload={**alert.payload, "event": "alert.resolved"})]
 
 
 async def _check_condition(rule: AlertRule, db: AsyncSession) -> list[Message]:
@@ -303,13 +323,15 @@ async def _update_firing_state(
 async def _notify(rule: AlertRule, firing: AlertFiring, event: str, db: AsyncSession) -> list[Message]:
     """The event's message. While a rule of HELD_TYPES is muted, hold it: the first check after the mute sends it."""
     if event == "alert.resolved" and firing.held_event == "alert.firing":
-        firing.held_event = None  # nobody was told about the alert
+        firing.held_event = None  # nobody was told about the alert, or _alert_sent sends this after it
         return []
     if rule.type in HELD_TYPES and rule.muted_until and rule.muted_until > datetime.utcnow():
         firing.held_event = event
         return []
-    firing.held_event = None
-    return await prepare(rule, firing, event, db)
+    # A polled rule's alert stays held until _alert_sent: if the worker stops during the send, the next check repeats it
+    messages = await prepare(rule, firing, event, db)
+    firing.held_event = event if messages and event == "alert.firing" and rule.type in POLLED_TYPES else None
+    return messages
 
 
 async def _held_resolved(rule: AlertRule, db: AsyncSession) -> list[Message]:
@@ -319,7 +341,7 @@ async def _held_resolved(rule: AlertRule, db: AsyncSession) -> list[Message]:
             AlertFiring.state == "resolved",
             AlertFiring.held_event.is_not(None),
         )
-        .with_for_update(**_UNLESS_BUSY)
+        .with_for_update(key_share=True, skip_locked=True)  # locked: ingest is sending it right now
     )
     return [m for firing in result.scalars().all() for m in await _notify(rule, firing, "alert.resolved", db)]
 
@@ -372,7 +394,9 @@ async def _get_unresolved_firing(rule: AlertRule, db: AsyncSession) -> AlertFiri
 
 async def resolve_active_firings(rule: AlertRule, db: AsyncSession) -> list[Message]:
     """Resolve every active firing: one left behind would suppress the rule's next alert."""
-    firings = await _active_firings(rule.id, db, **_UNLESS_BUSY)
+    # Ingest keeps a firing locked while it sends that it is resolved. Leave it to ingest: waiting would hold up
+    # a PATCH behind a slow webhook, and then send the same message again.
+    firings = await _active_firings(rule.id, db, unless_locked=True)
     return [m for firing in firings for m in await _resolve_firing(rule, firing, db)]
 
 
@@ -387,14 +411,16 @@ async def resolve_for_new_config(rule: AlertRule, db: AsyncSession) -> list[Mess
     return []
 
 
-async def _active_firings(rule_id: str, db: AsyncSession, **lock: bool) -> list[AlertFiring]:
+async def _active_firings(rule_id: str, db: AsyncSession, unless_locked: bool = False) -> list[AlertFiring]:
     """Newest first. Two requests that fire a rule at the same moment can leave several."""
     query = (
         select(AlertFiring)
         .where(AlertFiring.rule_id == rule_id, AlertFiring.state == "firing")
         .order_by(AlertFiring.fired_at.desc())
     )
-    result = await db.execute(query.with_for_update(**lock) if lock else query)
+    if unless_locked:
+        query = query.with_for_update(key_share=True, skip_locked=True)
+    result = await db.execute(query)
     return list(result.scalars().all())
 
 

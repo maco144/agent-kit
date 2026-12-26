@@ -535,6 +535,7 @@ async def test_rules_changed_during_a_worker_cycle_alert_for_the_new_config(sess
         for name in (first, second):
             change = tasks.create_task(change_config(sessions, rules[name], NEW))
             assert await done_or_blocked(change, sessions) == "done"  # the slow channel does not hold it up
+        assert sent == [(first, "firing")]  # "resolved" waits: it must not arrive before the alert
         resume.set()
 
     assert await alerts(sessions, rules[first]) == [("old-agent", "resolved")]
@@ -562,6 +563,25 @@ async def test_a_config_change_waits_for_the_check_of_the_old_config(sessions, s
     await worker.run_cycle()
     assert await alerts(sessions, rule) == [("old-agent", "resolved"), ("new-agent", "firing")]
     assert sorted(sent) == [("rule", "firing")] * 2 + [("rule", "resolved")]
+
+
+async def test_an_alert_is_not_lost_if_the_worker_stops_while_it_sends(sessions, sent, monkeypatch):
+    async with sessions() as db:
+        rule = (await add_cost_rules(db, "rule"))["rule"]
+
+    async with asyncio.timeout(30):
+        with monkeypatch.context() as patch:
+            reached, _ = pause_after(patch, dispatch, "send_to_channel")
+            stopped = asyncio.create_task(worker.run_cycle())
+            await reached.wait()
+            stopped.cancel()
+            await asyncio.wait([stopped])
+        sent.clear()
+        for _ in range(2):
+            await worker.run_cycle()
+
+    assert sent == [("rule", "firing")]
+    assert await alerts(sessions, rule) == [("old-agent", "firing")]
 
 
 async def test_a_cost_rule_that_failed_alerts_once_it_works(sessions, sent):

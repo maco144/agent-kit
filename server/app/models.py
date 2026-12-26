@@ -317,7 +317,8 @@ class AlertFiring(Base):
     acked_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
     context: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     notifications_sent: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    # alert.firing | alert.resolved: the message a muted rule still has to send (HELD_TYPES in the evaluator)
+    # alert.firing | alert.resolved: the message that is not sent yet, because the rule is muted (HELD_TYPES in the
+    # evaluator) or because the worker is sending it right now
     held_event: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     __table_args__ = (
