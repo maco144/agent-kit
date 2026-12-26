@@ -358,10 +358,43 @@ docker compose exec db psql -U agentkit -d agentkit -c \
 
 ## Backups
 
+In `server/`:
+
 ```bash
-docker compose exec db pg_dump -U agentkit agentkit > agentkit-$(date +%F).sql          # back up
-cat agentkit-2026-09-16.sql | docker compose exec -T db psql -U agentkit -d agentkit    # restore
+docker compose exec db pg_dump -U agentkit agentkit > agentkit-$(date +%F).sql
 ```
+
+### Restoring
+
+This deletes the current `agentkit` database and everything written since the backup. In `server/`, stop the API and
+worker:
+
+```bash
+docker compose up -d --wait db && docker compose stop api worker
+```
+
+If you may still need the current data, back it up now under another file name. Then restore:
+
+```bash
+backup=agentkit-2026-09-16.sql
+grep "^-- PostgreSQL database dump complete" "$backup" &&
+  docker compose exec -T db dropdb -U agentkit --if-exists agentkit &&
+  docker compose exec -T db createdb -U agentkit agentkit &&
+  docker compose exec -T db psql -U agentkit -d agentkit -q -v ON_ERROR_STOP=1 < "$backup" &&
+  echo "Restore complete"
+```
+
+If you do not see `Restore complete`, a step failed. A missing or cut-off file stops it before anything is deleted. After
+any other error, leave the API and worker stopped, fix the cause and run it again. Then start the version that was running
+before the backup. For a backup made during an upgrade, that is the old version, not the one you were upgrading to:
+
+```bash
+git checkout <version> && docker compose up -d --build
+```
+
+An older version does not start on a newer backup. To go to a newer version afterwards, run `git checkout main && git pull`
+and follow [Upgrading](#upgrading). API keys revoked since the backup work again, so revoke them again; legal holds added
+since then are gone, so add them again.
 
 The database holds the audit chains your evidence bundles are built from, so back it up on the same schedule
 as anything else you would have to produce for an auditor.
