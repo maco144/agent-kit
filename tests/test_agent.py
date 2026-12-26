@@ -362,3 +362,23 @@ async def test_each_run_of_a_reused_agent_has_its_own_chain(cloud_capture, mock_
         event_ids |= {e["event_id"] for e in payload["events"]}
     assert len(event_ids) == 9
     assert agent.audit.verify(expected_root=roots[-1])
+
+
+async def test_a_failed_run_sends_its_audit_log(cloud_capture, mock_provider, monkeypatch):
+    async def record(event: Any) -> None:
+        cloud_capture.events.append(event)
+
+    async def fail(*args: Any, **kw: Any) -> Any:
+        raise RuntimeError("upstream down")
+
+    monkeypatch.setattr(cloud_capture.reporter, "_enqueue", record)
+    monkeypatch.setattr(mock_provider, "complete", fail)
+    config = AgentConfig(cloud=cloud_capture.reporter, retry_policy=RetryPolicyConfig(max_attempts=1))
+    agent = Agent(mock_provider, config=config)
+    with pytest.raises(RuntimeError):
+        await agent.run("hi", run_id="r1")
+    assert cloud_capture.types()[-2:] == ["run_error", "audit_flush"]
+    cloud_capture.assert_chain_intact("r1")
+    assert cloud_capture.audit_types("r1") == ["agent_start", "agent_error"]
+    assert agent.audit is not None
+    assert cloud_capture.flush_payload("r1")["final_root_hash"] == agent.audit.root_hash()

@@ -7,6 +7,7 @@ import logging
 from collections.abc import Sequence
 from typing import Any
 
+from agent_kit.audit.chain import AuditChain
 from agent_kit.durable.models import RunCheckpoint
 from agent_kit.durable.store import RunStore
 from agent_kit.types import Turn
@@ -38,12 +39,13 @@ class Checkpointer:
             pending = self.current.pending.model_copy(update={"started": [*self.current.pending.started, call_id]})
             self.current = self.current.model_copy(update={"version": version, "pending": pending})
 
-    async def fail(self, error: str, turns: Sequence[Turn] = ()) -> None:
+    async def fail(self, error: str, turns: Sequence[Turn] = (), audit: AuditChain | None = None) -> None:
         """
         Mark the last saved checkpoint failed, keeping its state so resume retries from there.
 
         ``turns`` are the run's turns so far. Those without tool calls since that checkpoint (rejected or cut-off
-        answers) leave nothing to resume from, but their cost still counts.
+        answers) leave nothing to resume from, but their cost still counts. ``audit`` is the run's whole chain,
+        kept so a resumed run's audit log extends the one the failed run sent.
         """
         async with self._lock:
             if self.current is None:
@@ -55,6 +57,8 @@ class Checkpointer:
                 "turns": [*self.current.turns, *billed],
                 "run_cost_usd": self.current.run_cost_usd + sum(t.cost.cost_usd for t in billed),
             }
+            if audit is not None:
+                update |= {"audit_events": audit.events(), "audit_root_hash": audit.root_hash()}
             try:
                 self.current = await self.store.save(self.current.model_copy(update=update), self.current.version)
             except Exception:  # the run is already failing; don't mask its error

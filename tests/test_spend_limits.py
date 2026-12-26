@@ -424,7 +424,8 @@ async def test_a_cut_off_call_reaches_the_run_the_store_and_the_fleet_budget(mod
     assert stored.run_cost_usd == pytest.approx(CUT_OFF_COST)
     await cloud.reporter.close()
     assert cloud.received == pytest.approx(CUT_OFF_COST)
-    assert cloud.events[-1]["event_type"] == "run_error"  # after the turn, so the server's snapshot has the cost
+    # after the turn, so the server's snapshot has the cost
+    assert [e["event_type"] for e in cloud.events[-2:]] == ["run_error", "audit_flush"]
 
 
 async def test_a_cut_off_call_is_never_retried():

@@ -489,6 +489,18 @@ async def _add_to_snapshot(
     ))
 
 
+def _extends(raw_events: list[dict], root: str, count: int) -> bool:
+    """
+    Whether a flushed log resumes a failed run's stored one: it passes through the stored root, an agent_error,
+    as event ``count``, then goes on. Verification re-derives the hashes, so the stored events cannot change.
+    """
+    return (
+        len(raw_events) > count > 0
+        and raw_events[count - 1].get("event_type") == "agent_error"
+        and raw_events[count].get("prev_root") == root
+    )
+
+
 async def _handle_audit_flush(raw: dict, org_id: str, db: AsyncSession) -> None:
     """Upsert AuditRun and insert AuditEvents from an audit_flush payload."""
     run_id = raw.get("run_id", "")
@@ -514,9 +526,11 @@ async def _handle_audit_flush(raw: dict, org_id: str, db: AsyncSession) -> None:
         )
         db.add(run)
     else:
-        # Write-once: a later flush may redeliver the log, never replace what the run must end at
+        # A later flush may redeliver the log, or extend it (a failed run resumed), never replace what it holds
         if run.final_root_hash and (run.final_root_hash, run.event_count) != (final_root_hash, event_count):
-            raise ValueError(f"run {run_id} already has an audit log with a different root or event count")
+            if not _extends(raw_events, run.final_root_hash, run.event_count):
+                raise ValueError(f"run {run_id} already has an audit log with a different root or event count")
+            run.integrity = "pending"
         run.final_root_hash = final_root_hash
         run.event_count = event_count
         # project and agent_name stay as first recorded: a new project would escape a legal hold

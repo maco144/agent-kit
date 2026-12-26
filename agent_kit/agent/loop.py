@@ -462,10 +462,19 @@ class AgentLoop:
                     await self._record_call(cut_off)
                     self._turns.append(cut_off)
                 self._answer_unfinished_calls()
+                self._audit_event(
+                    "agent_error", run_id, {"error_type": type(exc).__name__, "error_message": str(exc)[:500]}
+                )
+                # Another worker owns the run now; its checkpoint and audit log stand
+                owned = not isinstance(exc, RunConflictError)
                 if self._reporter:
                     await self._reporter.on_run_error(run_id, exc, turn_count)
-                if self._checkpointer is not None and not isinstance(exc, RunConflictError):
-                    await self._checkpointer.fail(f"{type(exc).__name__}: {exc}", self._turns)
+                if self._checkpointer is not None and owned:
+                    await self._checkpointer.fail(f"{type(exc).__name__}: {exc}", self._turns, self._audit)
+                if self._reporter and self._audit and owned:
+                    await self._reporter.on_audit_flush(
+                        run_id=run_id, events=self._audit.events(), final_root_hash=self._audit.root_hash()
+                    )
                 raise
             finally:
                 if self._call is not None:  # the call ended without a cost, or its stream was abandoned
