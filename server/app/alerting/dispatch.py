@@ -132,7 +132,7 @@ async def _send_slack(config: dict, event: str, payload: dict) -> None:
     fields = {"Type": payload.get("type", ""), "Agent": payload.get("agent_name", "*"),
               "Project": payload.get("project", "*")}
     if payload.get("type") == "circuit_breaker_open":
-        fields["Resource"] = payload["context"]["resource"]
+        fields["Resource"] = _breaker_resource(payload)
 
     body = {
         "attachments": [{
@@ -292,7 +292,13 @@ def _breaker_name(payload: dict) -> str:
     """The breaker that a circuit breaker alert is about; empty for other alerts."""
     if payload.get("type") != "circuit_breaker_open":
         return ""
-    return " / ".join(map(_one_line, (payload["agent_name"], payload["project"], payload["context"]["resource"])))
+    names = (payload.get("agent_name", "*"), payload.get("project", "*"), _breaker_resource(payload))
+    return " / ".join(map(_one_line, names))
+
+
+def _breaker_resource(payload: dict) -> str:
+    # An alert stored before its breaker's names were (PR #42) has no resource
+    return (payload.get("context") or {}).get("resource", "unknown")
 
 
 def _one_line(name: Any) -> str:
@@ -310,8 +316,9 @@ def _slack_code(value: Any) -> str:
 
 
 def _build_payload(rule: AlertRule, firing: AlertFiring, event: str) -> dict:
-    # A breaker rule can have several open alerts: each names its own breaker, not the rule's "*"
-    names = firing.context if rule.type == "circuit_breaker_open" else rule.config
+    # A breaker rule can have several open alerts: each names its own breaker, not the rule's "*".
+    # An alert stored before its breaker's names were (PR #42) falls back to the rule's.
+    names = {**(rule.config or {}), **(firing.context or {})} if rule.type == "circuit_breaker_open" else rule.config
     return {
         "event": event,
         "alert_id": firing.id,
