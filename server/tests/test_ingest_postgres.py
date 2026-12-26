@@ -12,18 +12,21 @@ import subprocess
 import sys
 import time
 import uuid
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import httpx
 import pytest
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.models import MAX_CALL_TOKENS, ActiveRunCache, AgentMetricSnapshot
+from app.otlp.assembler import run_id_for_trace
 from app.otlp.decode import PROTOBUF
 from app.routers.ingest import MAX_INT32
+from app.runs import find_active_run
 from tests.conftest import SERVER_DIR, free_port, needs_postgres, new_org
-from tests.otlp_helpers import SpanSpec, new_trace_id, protobuf_body, recent_ns
+from tests.otlp_helpers import SpanSpec, new_span_id, new_trace_id, protobuf_body, recent_ns
 from tests.test_budgets import OvernightRun, check_a_finish_dated_yesterday
 from tests.test_metrics import _headers, make_run_complete, make_run_error, make_run_start, make_turn_complete, ndjson_body
 
@@ -159,6 +162,60 @@ async def test_spend_before_a_reset_is_booked_once_by_parallel_requests(server_u
             booked = (await db.execute(select(snap.agent_name, func.sum(snap.budget_shift_usd))
                                        .where(snap.org_id == org.id).group_by(snap.agent_name))).all()
         assert dict(map(tuple, booked)) == {"a": 10.0, "b": 10.0}
+    finally:
+        await engine.dispose()
+
+
+WAITING = "SELECT count(*) = {} FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0"
+WAITING_IN_LINE = """SELECT count(*) > 0 FROM pg_stat_activity a JOIN pg_stat_activity b ON b.pid = ANY(pg_blocking_pids(a.pid))
+                     WHERE cardinality(pg_blocking_pids(b.pid)) > 0"""
+
+
+async def test_a_slow_request_does_not_move_a_runs_last_activity_back(server_url, postgres_url):
+    """The slow request starts first, but reaches the run while a later request is changing it."""
+    first, shared = (_trace("agent", recent_ns())[0] for _ in range(2))
+    shared_id, last = run_id_for_trace(shared.trace_id), str(uuid.uuid4())
+    engine = create_async_engine(postgres_url)
+
+    async def until(condition: str) -> None:
+        async with asyncio.timeout(20), engine.connect() as conn:
+            while not await conn.scalar(text(condition)):
+                await conn.rollback()  # pg_stat_activity does not change within a transaction
+                await asyncio.sleep(0.01)
+
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as db:
+            org, key = await new_org(db)
+        async with (httpx.AsyncClient(base_url=server_url, headers={"Authorization": f"Bearer {key}"}, timeout=60) as client,
+                    AsyncSession(engine) as hold_slow, AsyncSession(engine) as hold_later, asyncio.TaskGroup() as tasks):
+            async def spans(*chats: SpanSpec) -> None:
+                resp = await client.post("/v1/traces", content=protobuf_body(list(chats)), headers={"Content-Type": PROTOBUF})
+                assert resp.status_code == 200
+
+            async def turns(*run_ids: str) -> None:
+                body = ndjson_body([make_turn_complete(run_id) for run_id in run_ids])
+                resp = await client.post("/v1/events", content=body, headers=_headers())
+                assert resp.json()["accepted"] == len(run_ids)
+
+            await spans(first, shared)
+            await turns(last)
+            await find_active_run(org.id, run_id_for_trace(first.trace_id), hold_slow, lock=True)
+            await find_active_run(org.id, last, hold_later, lock=True)
+
+            # A tool call: a model call's turn sets the time once more, from the clock
+            tool = replace(shared, span_id=new_span_id(), attributes={"gen_ai.operation.name": "execute_tool"})
+            tasks.create_task(spans(replace(first, span_id=new_span_id()), tool))
+            await until(WAITING.format(1))
+            later_started = datetime.utcnow()
+            tasks.create_task(turns(shared_id, last))
+            await until(WAITING.format(2))
+            await hold_slow.rollback()
+            await until(WAITING_IN_LINE)  # the slow request has read the shared run, and waits for the later one
+            await hold_later.rollback()
+
+        async with AsyncSession(engine) as db:
+            run = await find_active_run(org.id, shared_id, db)
+        assert run.last_event_at >= later_started
     finally:
         await engine.dispose()
 

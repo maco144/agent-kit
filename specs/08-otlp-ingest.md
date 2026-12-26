@@ -121,7 +121,8 @@ Spans in a request are sorted by `end_ns`, grouped by `trace_id`, and processed 
 1. **Start.** The first GenAI span of an unseen trace creates the run: `AuditRun(chain_origin="ingest")`,
    an `agent_start` audit event, and a `run_start` event (model = the first `llm` span's model in
    this trace's batch, else empty — filled in on `ActiveRunCache.model` when the first `llm` span
-   arrives). `ActiveRunCache.last_event_at` is set on every span applied.
+   arrives). `ActiveRunCache.last_event_at` is set on every span applied, and never
+   moves back.
 2. **`llm` span →** `llm_complete` audit event + `turn_complete` (tokens, cost, duration).
 3. **`tool` span →** `tool_call` audit event (`call_id`, `success`, `duration_ms`).
 4. **`agent` span →** `agent_invoke` audit event (`name`, `success`). An errored agent span with no
