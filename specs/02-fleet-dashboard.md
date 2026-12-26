@@ -249,7 +249,7 @@ List all agents seen in the time window with summary stats.
 }
 ```
 
-`circuit_breaker_state` reflects the most recent `CircuitBreakerEvent.new_state` for this agent.
+`circuit_breaker_state` reflects the most recent `CircuitBreakerEvent.new_state` for this agent in this project.
 
 ---
 

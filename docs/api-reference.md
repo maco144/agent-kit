@@ -380,7 +380,7 @@ Run volume and error rate time-series.
 
 ### GET /v1/metrics/agents
 
-Per-agent summary table with latest circuit breaker state.
+One row per agent and project, with the latest circuit breaker state of that agent in that project.
 
 **Response** `200 OK`
 

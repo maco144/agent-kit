@@ -529,6 +529,26 @@ async def test_agents_endpoint_with_cb_state(client, db):
     assert our["circuit_breaker_state"] == "open"
 
 
+@pytest.mark.parametrize(("transitions", "expected"), [
+    ([("staging", "open")], {"prod": "closed", "staging": "open"}),
+    ([("prod", "open"), ("staging", "open"), ("staging", "closed")], {"prod": "open", "staging": "closed"}),
+], ids=["opened-in-staging-only", "closed-in-staging-only"])
+async def test_agents_endpoint_keeps_breaker_states_of_projects_apart(client, db, org_and_key, transitions, expected):
+    org_id, now = org_and_key[0].id, datetime.utcnow()
+    db.add_all(AgentMetricSnapshot(org_id=org_id, project=project, agent_name="billing", model="m",
+                                   bucket=now - timedelta(minutes=5), runs_total=1) for project in expected)
+    db.add_all(CircuitBreakerEvent(org_id=org_id, project=project, agent_name="billing", resource="anthropic",
+                                   prev_state="closed" if state == "open" else "open", new_state=state,
+                                   occurred_at=now - timedelta(minutes=4 - i))
+               for i, (project, state) in enumerate(transitions))
+    await db.commit()
+
+    for params, projects in [({}, ["prod", "staging"]), ({"project": "prod"}, ["prod"]),
+                             ({"project": "staging"}, ["staging"])]:
+        agents = (await client.get("/v1/metrics/agents", params=params)).json()["agents"]
+        assert {a["project"]: a["circuit_breaker_state"] for a in agents} == {p: expected[p] for p in projects}, params
+
+
 @pytest.mark.asyncio
 async def test_circuit_breaker_endpoint(client, db):
     agent = f"cb-hist-agent-{uuid.uuid4().hex[:6]}"
