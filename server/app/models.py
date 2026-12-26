@@ -318,7 +318,7 @@ class AlertFiring(Base):
     context: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     notifications_sent: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     # alert.firing | alert.resolved: the message that is not sent yet, because the rule is muted or disabled (HELD_TYPES
-    # in the evaluator) or because the worker is sending it right now
+    # in the evaluator) or because the worker is sending it right now. alert.sending: ingest is sending the alert
     held_event: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     __table_args__ = (

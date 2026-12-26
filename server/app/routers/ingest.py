@@ -14,6 +14,13 @@ from sqlalchemy import select
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.alerting.dispatch import Message
+from app.alerting.evaluator import (
+    fire_circuit_breaker_open,
+    fire_tool_output_flagged,
+    record_and_send,
+    resolve_circuit_breaker,
+)
 from app.audit_chain import chain_version, verify_run
 from app.auth import get_current_org
 from app.budgets import evaluate_after_ingest, period_start
@@ -77,22 +84,24 @@ async def ingest_events(
 
     accepted = 0
     audit_run_ids: set[str] = set()
+    unsent: list[Message] = []
     for raw in raw_events:
         try:
             # A savepoint per event: a failed flush rolls back only that event, not the whole batch
             async with db.begin_nested():
-                holds_metric_row = await _process_event(raw, org.id, db)
+                holds_shared_rows, messages = await _process_event(raw, org.id, db)
             accepted += 1
+            unsent += messages
             if raw.get("event_type") == "audit_flush":
                 audit_run_ids.add(raw.get("run_id", ""))
         except Exception:
             logger.warning("Skipped malformed %s event %s", raw.get("event_type"), raw.get("event_id"), exc_info=True)
             continue
-        if holds_metric_row:
-            # Release the metric row now: batches finishing the same agents in another order would deadlock
+        if holds_shared_rows:
+            # Release them now: batches finishing the same agents in another order would deadlock
             await db.commit()
 
-    await db.commit()
+    await record_and_send(unsent, db)  # after the whole batch is stored: a slow webhook must not hold it up
     await evaluate_after_ingest(org.id, db)
 
     # Trigger async verification for any audit runs received in this batch
@@ -135,8 +144,11 @@ def _turn_count(value: object) -> int:
     return value if type(value) is int and 0 <= value <= MAX_INT32 else 0  # type(): a bool is an int too
 
 
-async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> bool:
-    """Store a single event and handle type-specific processing. True if it wrote to a metric row."""
+async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> tuple[bool, list[Message]]:
+    """
+    Store a single event and handle type-specific processing. Returns whether it holds a metric row or alert rules,
+    which the caller must release with a commit, and the messages of the alerts it recorded.
+    """
     event_type = raw.get("event_type", "")
     if event_type in RUN_EVENTS and not isinstance(raw.get("payload", {}), dict):
         logger.warning("Payload of %s event %s is not an object: using an empty one", event_type, raw.get("event_id"))
@@ -159,7 +171,7 @@ async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> bool:
     if existing.scalar_one_or_none() is not None:
         # A repeat must not count twice; a repeated audit_flush may still fill in missing audit events
         if event_id and event_type != "audit_flush":
-            return False
+            return False, []
     else:
         db.add(CloudEventLog(
             event_id=event_id,
@@ -179,18 +191,18 @@ async def _process_event(raw: dict, org_id: str, db: AsyncSession) -> bool:
         await _handle_run_start(raw, org_id, occurred_at, db)
     elif event_type == "run_complete":
         await _handle_run_complete(raw, org_id, occurred_at, db)
-        return True
+        return True, []
     elif event_type == "turn_complete":
         # As sent: an infinite cost must be refused, not read as a missing one
-        return await _handle_turn_complete({**raw, "payload": sent_payload}, org_id, occurred_at, db)
+        return await _handle_turn_complete({**raw, "payload": sent_payload}, org_id, occurred_at, db), []
     elif event_type == "run_error":
         await _handle_run_error(raw, org_id, occurred_at, db)
-        return True
+        return True, []
     elif event_type == "circuit_state_change":
-        await _handle_circuit_state_change(raw, org_id, occurred_at, db)
+        return True, await _handle_circuit_state_change(raw, org_id, occurred_at, db)
     elif event_type == "tool_output_flagged":
-        await _handle_tool_output_flagged(raw, org_id, db)
-    return False
+        return True, await _handle_tool_output_flagged(raw, org_id, db)
+    return False, []
 
 
 async def _ensure_active_run(raw: dict, org_id: str, started_at: datetime, db: AsyncSession) -> ActiveRunCache:
@@ -262,12 +274,10 @@ async def _handle_run_start(
     await _ensure_active_run(raw, org_id, occurred_at, db)
 
 
-async def _handle_tool_output_flagged(raw: dict, org_id: str, db: AsyncSession) -> None:
+async def _handle_tool_output_flagged(raw: dict, org_id: str, db: AsyncSession) -> list[Message]:
     """Scanner findings from the SDK: the raw event is already logged; evaluate tool_output_flagged rules."""
     try:
-        from app.alerting.evaluator import fire_tool_output_flagged
-
-        await fire_tool_output_flagged(
+        return await fire_tool_output_flagged(
             org_id=org_id,
             agent_name=raw.get("agent_name", ""),
             project=raw.get("project", "default"),
@@ -276,8 +286,8 @@ async def _handle_tool_output_flagged(raw: dict, org_id: str, db: AsyncSession) 
             db=db,
         )
     except Exception as exc:
-        import logging
-        logging.getLogger("agentkit.cloud.ingest").debug("Alert trigger failed for tool_output_flagged: %s", exc)
+        logger.debug("Alert trigger failed for tool_output_flagged: %s", exc)
+        return []
 
 
 async def _handle_run_complete(
@@ -377,7 +387,7 @@ async def _handle_run_error(
 
 async def _handle_circuit_state_change(
     raw: dict, org_id: str, occurred_at: datetime, db: AsyncSession
-) -> None:
+) -> list[Message]:
     payload = raw.get("payload", {})
     agent_name = raw.get("agent_name", "")
     project = raw.get("project", "default")
@@ -397,9 +407,8 @@ async def _handle_circuit_state_change(
 
     # Trigger alert evaluation
     try:
-        from app.alerting.evaluator import fire_circuit_breaker_open, resolve_circuit_breaker
         if new_state == "open":
-            await fire_circuit_breaker_open(
+            return await fire_circuit_breaker_open(
                 org_id=org_id,
                 agent_name=agent_name,
                 project=project,
@@ -408,8 +417,8 @@ async def _handle_circuit_state_change(
                 occurred_at=occurred_at,
                 db=db,
             )
-        elif new_state == "closed":
-            await resolve_circuit_breaker(
+        if new_state == "closed":
+            return await resolve_circuit_breaker(
                 org_id=org_id,
                 agent_name=agent_name,
                 project=project,
@@ -417,10 +426,8 @@ async def _handle_circuit_state_change(
                 db=db,
             )
     except Exception as exc:
-        import logging
-        logging.getLogger("agentkit.cloud.ingest").debug(
-            "Alert trigger failed for circuit_state_change: %s", exc
-        )
+        logger.debug("Alert trigger failed for circuit_state_change: %s", exc)
+    return []
 
 
 async def _upsert_metric_snapshot(
@@ -558,7 +565,6 @@ async def _verify_run_background(run_id: str, org_id: str) -> None:
             if run is None:
                 return
 
-            await verify_run(run, db)
-            await db.commit()
+            await record_and_send(await verify_run(run, db), db)
     except Exception as exc:
         _log.debug("verify_run_background failed for run %s: %s", run_id, exc)

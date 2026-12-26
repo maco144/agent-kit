@@ -8,7 +8,17 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
-from app.models import MAX_CALL_TOKENS, ActiveRunCache, AgentMetricSnapshot, AuditEvent, AuditRun, CloudEventLog
+from app.audit_chain import ChainCheck
+from app.models import (
+    MAX_CALL_TOKENS,
+    ActiveRunCache,
+    AgentMetricSnapshot,
+    AlertChannel,
+    AlertRule,
+    AuditEvent,
+    AuditRun,
+    CloudEventLog,
+)
 from app.otlp.assembler import IDLE_TIMEOUT, assemble, run_id_for_trace
 from app.otlp.decode import JSON, PROTOBUF, decode_request
 from tests.otlp_helpers import SpanSpec, json_body, new_trace_id, protobuf_body, recent_ns
@@ -341,3 +351,23 @@ async def test_real_opentelemetry_sdk_export_bytes(client, db):
     await db.refresh(run)
     assert (run.project, run.agent_name, run.integrity) == ("otel-sdk", "triage", "verified")
     assert await audit_types(db, trace_id) == ["agent_start", "llm_complete", "tool_call", "agent_invoke", "agent_complete"]
+
+
+async def test_a_run_that_fails_verification_sends_its_alert(client, db, org_and_key, monkeypatch):
+    channel = AlertChannel(org_id=org_and_key[0].id, name="hook", type="webhook")
+    db.add(channel)
+    await db.flush()
+    db.add(AlertRule(org_id=channel.org_id, name="tampered", type="audit_integrity_failure", channel_ids=[channel.id]))
+    await db.commit()
+    sent = []
+
+    async def send(channel, event, payload):
+        sent.append((payload["rule_name"], event))
+
+    monkeypatch.setattr("app.alerting.dispatch.send_to_channel", send)
+    monkeypatch.setattr("app.audit_chain.verify_chain", lambda run, events: ChainCheck(False))
+    trace_id = new_trace_id()
+    assert (await post(client, agent_trace(trace_id))).status_code == 200
+
+    assert sent == [("tampered", "alert.firing")]
+    assert (await get_run(db, trace_id)).integrity == "failed"
