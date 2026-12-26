@@ -212,6 +212,15 @@ async def resolve_circuit_breaker(
     return messages
 
 
+async def breaker_alert_open(org_id: str, agent_name: str, project: str, resource: str, db: AsyncSession) -> bool:
+    """Whether the breaker has an unresolved alert. Unlocked: lets a frequent event skip locking the rules."""
+    breaker = {"agent_name": agent_name, "project": project, "resource": resource}
+    return await db.scalar(select(AlertFiring.id).where(
+        AlertFiring.org_id == org_id, AlertFiring.state.in_(("firing", "acked")),
+        AlertFiring.resolved_at.is_(None), *_of_breaker(breaker),
+    ).limit(1)) is not None
+
+
 async def fire_audit_integrity_failure(
     org_id: str,
     agent_name: str,

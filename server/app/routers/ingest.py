@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.alerting.dispatch import Message
 from app.alerting.evaluator import (
+    breaker_alert_open,
     fire_circuit_breaker_open,
     fire_tool_output_flagged,
     record_and_send,
@@ -310,14 +311,11 @@ async def _handle_run_complete(
     provider = payload.get("provider")
     if not isinstance(provider, str) or not provider:
         return []  # older SDKs and other recorders do not say which provider they used
+    breaker = {"agent_name": raw.get("agent_name", ""), "project": raw.get("project", "default"), "resource": provider}
     try:
-        return await resolve_circuit_breaker(
-            org_id=org_id,
-            agent_name=raw.get("agent_name", ""),
-            project=raw.get("project", "default"),
-            resource=provider,
-            db=db,
-        )
+        # Most runs find no open alert: they must not lock the org's breaker rules for that
+        if await breaker_alert_open(org_id, db=db, **breaker):
+            return await resolve_circuit_breaker(org_id=org_id, db=db, **breaker)
     except Exception as exc:
         logger.debug("Alert trigger failed for run_complete: %s", exc)
     return []
