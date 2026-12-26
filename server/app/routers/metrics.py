@@ -30,6 +30,7 @@ from app.schemas import (
     RunsResponse,
     RunsSeries,
 )
+from app.timestamps import naive_utc
 
 router = APIRouter(prefix="/v1/metrics", tags=["metrics"])
 
@@ -43,8 +44,8 @@ def _parse_window(
     to: datetime | None,
 ) -> tuple[datetime, datetime]:
     now = datetime.utcnow()
-    end = to or now
-    start = from_ or (now - timedelta(hours=_DEFAULT_WINDOW_HOURS))
+    end = naive_utc(to) if to else now
+    start = naive_utc(from_) if from_ else now - timedelta(hours=_DEFAULT_WINDOW_HOURS)
     return start, end
 
 

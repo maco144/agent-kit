@@ -168,6 +168,34 @@ async def test_mute_rule(client):
 
 
 @pytest.mark.asyncio
+async def test_a_mute_with_an_offset_ends_at_that_time_in_utc(client, db):
+    ch = await _make_channel(client, "email")
+    rule = await _make_rule(client, "circuit_breaker_open", [ch["channel"]["id"]])
+
+    resp = await client.patch(f"/v1/alerts/rules/{rule['id']}", json={"muted_until": "2030-01-01T20:00:00-05:00"})
+    assert resp.status_code == 200
+    row = (await db.execute(select(AlertRule).where(AlertRule.id == rule["id"]))).scalar_one()
+    await db.refresh(row)
+    assert row.muted_until == datetime(2030, 1, 2, 1, 0)
+
+
+@pytest.mark.asyncio
+async def test_the_firing_date_filter_converts_an_offset_to_utc(client, db, org_and_key):
+    org, _ = org_and_key
+    ch = await _make_channel(client, "email")
+    rule = await _make_rule(client, "circuit_breaker_open", [ch["channel"]["id"]])
+    db.add(AlertFiring(rule_id=rule["id"], org_id=org.id, state="firing",
+                       fired_at=datetime(2030, 1, 2, 0, 30), context={}))  # 19:30 at -05:00
+    await db.commit()
+
+    for params, count in [({"from": "2030-01-01T19:00:00-05:00"}, 1), ({"from": "2030-01-01T20:00:00-05:00"}, 0),
+                          ({"to": "2030-01-01T19:00:00-05:00"}, 0), ({"to": "2030-01-01T20:00:00-05:00"}, 1)]:
+        resp = await client.get("/v1/alerts/firing", params=params)
+        assert resp.status_code == 200
+        assert len(resp.json()["firings"]) == count, params
+
+
+@pytest.mark.asyncio
 async def test_delete_rule_cascades_firings(client, db, org_and_key):
     org, _ = org_and_key
     ch = await _make_channel(client, "email")
