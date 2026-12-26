@@ -330,3 +330,22 @@ async def test_a_failed_run_sends_its_audit_log_and_a_resume_extends_it(db, clou
     assert resumed["events"][: failed["event_count"]] == failed["events"]
     assert cloud_capture.audit_types("f1")[failed["event_count"]:][0] == "run_resumed"
     assert resumed["final_root_hash"] == done.audit_root_hash
+
+
+async def test_a_failed_run_whose_failure_was_not_saved_sends_no_audit_log(db, cloud_capture, monkeypatch):
+    async def record(event: Any) -> None:
+        cloud_capture.events.append(event)
+
+    save = SQLiteRunStore.save
+
+    async def save_unless_failed(self: SQLiteRunStore, checkpoint: Any, expected: int) -> Any:
+        if checkpoint.status == "failed":
+            raise OSError("disk full")
+        return await save(self, checkpoint, expected)
+
+    monkeypatch.setattr(cloud_capture.reporter, "_enqueue", record)
+    monkeypatch.setattr(SQLiteRunStore, "save", save_unless_failed)
+    failing = Scripted(calls(("lookup", {"order_id": "1"})), RuntimeError("upstream"))
+    with pytest.raises(RuntimeError, match="upstream"):
+        await agent(db, failing, approvals=False, cloud=cloud_capture.reporter).run("look", run_id="f1")
+    assert "run_error" in cloud_capture.types() and not cloud_capture.of("audit_flush")

@@ -22,6 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import AuditEvent, AuditRun
+from app.timestamps import parse_utc_or_now
 
 if TYPE_CHECKING:
     from app.alerting.dispatch import Message
@@ -90,6 +91,33 @@ def verify_chain(run: AuditRun, events: list[AuditEvent]) -> ChainCheck:
     if root != run.final_root_hash:
         return ChainCheck(False, "the chain does not end at the run's final root", None, run.final_root_hash, root)
     return ChainCheck(True)
+
+
+def resumes_failed_log(run: AuditRun, stored: list[AuditEvent], raw_events: list[dict[str, Any]]) -> bool:
+    """
+    Whether a flushed log is a resumed run's: the run's whole stored log, which ends in agent_error, then new
+    events that chain on from its root. Checked before storing, so a bad extension leaves the stored log as it was.
+    """
+    count = len(stored)
+    version = chain_version(run.genesis_root)
+    if version is None or count == 0 or count != run.event_count or len(raw_events) <= count:
+        return False
+    if stored[-1].event_type != "agent_error" or stored[-1].leaf_hash != run.final_root_hash:
+        return False
+    if any(
+        (ev.get("event_id"), ev.get("prev_root"), ev.get("leaf_hash")) != (old.event_id, old.prev_root, old.leaf_hash)
+        for ev, old in zip(raw_events, stored, strict=False)
+    ):
+        return False
+    root = run.final_root_hash
+    for ev in raw_events[count:]:
+        fields = [str(ev.get(k, "")) for k in ("event_id", "event_type", "actor", "payload_hash")]
+        if ev.get("prev_root") != root:
+            return False
+        root = _leaf_hash(version, root, *fields, parse_utc_or_now(ev.get("timestamp")))
+        if ev.get("leaf_hash") != root:
+            return False
+    return True
 
 
 async def load_events(run: AuditRun, db: AsyncSession) -> list[AuditEvent]:

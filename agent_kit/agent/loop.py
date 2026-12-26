@@ -462,16 +462,17 @@ class AgentLoop:
                     await self._record_call(cut_off)
                     self._turns.append(cut_off)
                 self._answer_unfinished_calls()
-                self._audit_event(
-                    "agent_error", run_id, {"error_type": type(exc).__name__, "error_message": str(exc)[:500]}
-                )
-                # Another worker owns the run now; its checkpoint and audit log stand
-                owned = not isinstance(exc, RunConflictError)
+                # After a conflict another worker owns the run; its checkpoint and audit log stand
+                owned = send_log = not isinstance(exc, RunConflictError)
+                if owned:
+                    error = {"error_type": type(exc).__name__, "error_message": str(exc)[:500]}
+                    self._audit_event("agent_error", run_id, error)
                 if self._reporter:
                     await self._reporter.on_run_error(run_id, exc, turn_count)
                 if self._checkpointer is not None and owned:
-                    await self._checkpointer.fail(f"{type(exc).__name__}: {exc}", self._turns, self._audit)
-                if self._reporter and self._audit and owned:
+                    # Unsaved, a resume would go on from an older log than the one sent, which the server refuses
+                    send_log = await self._checkpointer.fail(f"{type(exc).__name__}: {exc}", self._turns, self._audit)
+                if self._reporter and self._audit and send_log:
                     await self._reporter.on_audit_flush(
                         run_id=run_id, events=self._audit.events(), final_root_hash=self._audit.root_hash()
                     )

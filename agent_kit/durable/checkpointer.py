@@ -39,17 +39,18 @@ class Checkpointer:
             pending = self.current.pending.model_copy(update={"started": [*self.current.pending.started, call_id]})
             self.current = self.current.model_copy(update={"version": version, "pending": pending})
 
-    async def fail(self, error: str, turns: Sequence[Turn] = (), audit: AuditChain | None = None) -> None:
+    async def fail(self, error: str, turns: Sequence[Turn] = (), audit: AuditChain | None = None) -> bool:
         """
         Mark the last saved checkpoint failed, keeping its state so resume retries from there.
 
         ``turns`` are the run's turns so far. Those without tool calls since that checkpoint (rejected or cut-off
         answers) leave nothing to resume from, but their cost still counts. ``audit`` is the run's whole chain,
-        kept so a resumed run's audit log extends the one the failed run sent.
+        kept so a resumed run's audit log extends the one the failed run sent. Returns whether the failure was
+        saved, or there was no checkpoint to save it to.
         """
         async with self._lock:
             if self.current is None:
-                return
+                return True
             billed = [t for t in turns[len(self.current.turns):] if not t.tool_calls]
             update: dict[str, Any] = {
                 "status": "failed",
@@ -63,3 +64,5 @@ class Checkpointer:
                 self.current = await self.store.save(self.current.model_copy(update=update), self.current.version)
             except Exception:  # the run is already failing; don't mask its error
                 logger.warning("could not record failure for run %s", self.current.run_id, exc_info=True)
+                return False
+            return True

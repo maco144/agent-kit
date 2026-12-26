@@ -479,6 +479,33 @@ async def test_only_a_failed_runs_log_can_be_extended(client, flush, last):
     assert (run["event_count"], run["integrity"]) == (3, "verified")
 
 
+async def reject(client, event: dict) -> None:
+    resp = await client.post("/v1/events", content=ndjson_body([event]), headers={"Content-Encoding": "gzip"})
+    assert resp.json()["accepted"] == 0
+    check = (await client.get(f"/v1/audit/runs/{event['run_id']}/verify")).json()
+    assert (check["verified"], check["event_count"]) == (True, 3)
+
+
+async def test_a_finished_log_cannot_be_extended_by_calling_its_end_an_error(client, flush):
+    first = build_audit_chain(3)
+    run_id = str(uuid.uuid4())
+    await flush(make_audit_flush_event(run_id, first))
+
+    relabelled = [*first[:2], {**first[2], "event_type": "agent_error"}]
+    await reject(client, make_audit_flush_event(run_id, build_audit_chain(2, after=relabelled)))
+
+
+async def test_an_extension_with_a_broken_new_event_is_refused(client, flush):
+    failed = build_audit_chain(3, last="agent_error")
+    run_id = str(uuid.uuid4())
+    await flush(make_audit_flush_event(run_id, failed))
+
+    broken = build_audit_chain(2, after=failed)
+    broken[4] = {**broken[4], "payload_hash": "f" * 64}
+    await reject(client, make_audit_flush_event(run_id, broken))
+    assert (await flush(make_audit_flush_event(run_id, build_audit_chain(2, after=failed))))[0] == "verified"
+
+
 async def test_an_extension_cannot_rewrite_the_failed_log(client, flush):
     failed = build_audit_chain(3, last="agent_error")
     run_id = str(uuid.uuid4())
@@ -486,11 +513,7 @@ async def test_an_extension_cannot_rewrite_the_failed_log(client, flush):
 
     forged = build_audit_chain(2, after=failed)
     forged[1] = {**forged[1], "event_id": str(uuid.uuid4())}  # a different event where the stored one was
-    event = make_audit_flush_event(run_id, forged)
-    resp = await client.post("/v1/events", content=ndjson_body([event]), headers={"Content-Encoding": "gzip"})
-    assert resp.json()["accepted"] == 0
-    check = (await client.get(f"/v1/audit/runs/{run_id}/verify")).json()
-    assert (check["verified"], check["event_count"]) == (True, 3)
+    await reject(client, make_audit_flush_event(run_id, forged))
 
 
 async def test_a_run_without_an_audit_log_is_pending_and_says_so(client):

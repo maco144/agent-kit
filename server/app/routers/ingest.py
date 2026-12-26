@@ -21,7 +21,7 @@ from app.alerting.evaluator import (
     record_and_send,
     resolve_circuit_breaker,
 )
-from app.audit_chain import chain_version, verify_run
+from app.audit_chain import chain_version, load_events, resumes_failed_log, verify_run
 from app.auth import get_current_org
 from app.budgets import evaluate_after_ingest, period_start
 from app.database import Base, get_db
@@ -489,18 +489,6 @@ async def _add_to_snapshot(
     ))
 
 
-def _extends(raw_events: list[dict], root: str, count: int) -> bool:
-    """
-    Whether a flushed log resumes a failed run's stored one: it passes through the stored root, an agent_error,
-    as event ``count``, then goes on. Verification re-derives the hashes, so the stored events cannot change.
-    """
-    return (
-        len(raw_events) > count > 0
-        and raw_events[count - 1].get("event_type") == "agent_error"
-        and raw_events[count].get("prev_root") == root
-    )
-
-
 async def _handle_audit_flush(raw: dict, org_id: str, db: AsyncSession) -> None:
     """Upsert AuditRun and insert AuditEvents from an audit_flush payload."""
     run_id = raw.get("run_id", "")
@@ -528,7 +516,7 @@ async def _handle_audit_flush(raw: dict, org_id: str, db: AsyncSession) -> None:
     else:
         # A later flush may redeliver the log, or extend it (a failed run resumed), never replace what it holds
         if run.final_root_hash and (run.final_root_hash, run.event_count) != (final_root_hash, event_count):
-            if not _extends(raw_events, run.final_root_hash, run.event_count):
+            if not resumes_failed_log(run, await load_events(run, db), raw_events):
                 raise ValueError(f"run {run_id} already has an audit log with a different root or event count")
             run.integrity = "pending"
         run.final_root_hash = final_root_hash
