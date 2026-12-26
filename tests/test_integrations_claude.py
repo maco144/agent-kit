@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from agent_kit.exceptions import BudgetExceededError
+from agent_kit.integrations import claude_agent_sdk as adapter
 from agent_kit.integrations.claude_agent_sdk import ClaudeAgentObserver
 
 
@@ -253,6 +254,146 @@ async def test_each_observe_call_is_a_separate_run(cloud_capture):
 
 
 # ---------------------------------------------------------------------------
+# Several runs in one session: total_cost_usd is a running total
+# ---------------------------------------------------------------------------
+
+ESTIMATE = 0.0075  # one turn() below, by agent-kit's own prices
+
+
+async def turn(observer: ClaudeAgentObserver, total: float | None, session: str = "s1", **result: Any) -> None:
+    """One observed run with one model call, reporting ``total`` for its session."""
+
+    async def source():
+        yield SystemMessage("init", {"session_id": session, "model": "claude-opus-5"})
+        yield AssistantMessage([TextBlock("Hm.")], "claude-opus-5", usage(1000, 100), None, session)
+        yield ResultMessage(session_id=session, total_cost_usd=total, **result)
+
+    await collect(observer, source())
+
+
+def run_costs(cloud_capture) -> list[Any]:
+    """Cost per run, in order, as fleet budgets and metrics add it up."""
+    costs: dict[str, float] = {}
+    for event in cloud_capture.of("turn_complete"):
+        costs[event.run_id] = costs.get(event.run_id, 0.0) + event.payload["cost_usd"]
+    return [pytest.approx(cost) for cost in costs.values()]
+
+
+async def test_each_turn_of_a_session_counts_only_its_own_cost(cloud_capture):
+    observer = ClaudeAgentObserver(cloud_capture.reporter)
+    await turn(observer, 1.00)
+    await turn(observer, 5.00, session="other")
+    await turn(observer, 1.10)
+
+    assert run_costs(cloud_capture) == [1.00, 5.00, 0.10]
+    totals = [e.payload["total_cost_usd"] for e in cloud_capture.of("run_complete")]
+    assert totals == [pytest.approx(cost) for cost in (1.00, 5.00, 0.10)]
+
+
+@pytest.mark.parametrize("reported, costs", [
+    (1.10, [1.00, 0.10, 0.05]),
+    (0.0, [1.00, ESTIMATE, 0.15]),  # after a crash: the estimate stays, and so does the last total
+    (1.00, [1.00, ESTIMATE, 0.15]),  # nothing added, although the run made a call
+])
+async def test_failed_second_turn_counts_only_its_own_cost(cloud_capture, reported, costs):
+    observer = ClaudeAgentObserver(cloud_capture.reporter)
+    await turn(observer, 1.00)
+    await turn(observer, reported, is_error=True, subtype="error_during_execution")
+    await turn(observer, 1.15)
+
+    assert run_costs(cloud_capture) == costs
+
+
+async def test_a_lower_total_is_a_reset_and_counts_as_it_is(cloud_capture):
+    observer = ClaudeAgentObserver(cloud_capture.reporter)
+    await turn(observer, 1.00)
+    await turn(observer, 0.20)
+    await turn(observer, 0.25)
+
+    assert run_costs(cloud_capture) == [1.00, 0.20, 0.05]
+
+
+@pytest.mark.parametrize("unusable", [None, float("nan"), float("inf")])
+async def test_an_unusable_total_is_not_remembered(cloud_capture, unusable):
+    observer = ClaudeAgentObserver(cloud_capture.reporter)
+    await turn(observer, 1.00)
+    await turn(observer, unusable)
+    await turn(observer, 1.10)
+
+    assert run_costs(cloud_capture) == [1.00, ESTIMATE, 0.10]
+
+
+async def test_after_a_run_without_a_result_the_next_one_keeps_its_estimate(cloud_capture):
+    """The next total also holds the cost of the run that was cut off."""
+    observer = ClaudeAgentObserver(cloud_capture.reporter)
+
+    async def cut_off():
+        yield INIT
+        yield AssistantMessage([TextBlock("Hm.")], "claude-opus-5", usage(1000, 100), "msg_1", "s1")
+
+    await turn(observer, 1.00)
+    await collect(observer, cut_off())
+    await turn(observer, 1.30)
+    await turn(observer, 1.40)
+
+    assert run_costs(cloud_capture) == [1.00, ESTIMATE, ESTIMATE, 0.10]
+
+
+async def test_a_stream_closed_late_does_not_lose_a_newer_total(cloud_capture):
+    observer = ClaudeAgentObserver(cloud_capture.reporter)
+
+    async def source():
+        yield INIT
+
+    abandoned = observer.observe(source())
+    await anext(abandoned)
+    await turn(observer, 1.00)
+    await abandoned.aclose()
+    await turn(observer, 1.10)
+
+    assert run_costs(cloud_capture) == [1.00, 0.10]
+
+
+async def test_a_local_command_does_not_count_the_total_of_a_resumed_session(cloud_capture):
+    """/cost and the like make no model call and fire no hook, but report the saved total."""
+    observer = ClaudeAgentObserver(cloud_capture.reporter)
+
+    async def cost_command():
+        yield INIT
+        yield AssistantMessage([TextBlock("$3.00")], "<synthetic>", usage(0, 0), "msg_1", "s1")
+        yield ResultMessage(total_cost_usd=3.00)
+
+    await collect(observer, cost_command())
+    await turn(observer, 3.10)
+
+    assert run_costs(cloud_capture) == [0, 0.10]
+
+
+async def test_cost_of_a_later_result_in_one_stream_counts_in_the_next_run(cloud_capture):
+    observer = ClaudeAgentObserver(cloud_capture.reporter)
+
+    async def two_results():
+        yield INIT
+        yield AssistantMessage([TextBlock("Hm.")], "claude-opus-5", usage(1000, 100), "msg_1", "s1")
+        yield ResultMessage(total_cost_usd=1.00)
+        yield ResultMessage(total_cost_usd=1.50)
+
+    await collect(observer, two_results())
+    await turn(observer, 1.60)
+
+    assert run_costs(cloud_capture) == [1.00, 0.60]
+
+
+async def test_remembered_totals_are_bounded_and_drop_the_least_recent(cloud_capture, monkeypatch):
+    monkeypatch.setattr(adapter, "_MAX_SESSION_TOTALS", 2)
+    observer = ClaudeAgentObserver(cloud_capture.reporter)
+    for session in ("a", "b", "a", "c"):
+        await turn(observer, 1.00, session=session)
+
+    assert list(observer._totals) == ["a", "c"]
+
+
+# ---------------------------------------------------------------------------
 # Real SDK types
 # ---------------------------------------------------------------------------
 
@@ -277,6 +418,28 @@ def test_with_hooks_keeps_user_hooks():
     assert options.hooks["PreToolUse"][0].hooks == [user_hook]
     assert len(options.hooks["PreToolUse"]) == 2
     assert set(options.hooks) >= {"PreToolUse", "PostToolUse", "PostToolUseFailure", "SubagentStart", "SubagentStop", "PreCompact"}
+
+
+@requires_claude_sdk
+@pytest.mark.parametrize("fields, first", [
+    ({"resume": "s1"}, ESTIMATE),
+    ({"resume": "parent", "fork_session": True}, ESTIMATE),  # a new session_id, but the parent's total
+    ({"continue_conversation": True}, ESTIMATE),
+    ({}, 3.00),
+])
+async def test_resumed_session_keeps_the_estimate_for_its_first_result(cloud_capture, fields, first):
+    from claude_agent_sdk import ClaudeAgentOptions
+
+    observer = ClaudeAgentObserver(cloud_capture.reporter)
+    options = observer.with_hooks(ClaudeAgentOptions(**fields))
+    assert options.hooks is not None
+
+    for total in (3.00, 3.10):
+        for matcher in options.hooks["UserPromptSubmit"]:
+            assert await matcher.hooks[0](hook("UserPromptSubmit"), None, {"signal": None}) == {}
+        await turn(observer, total)
+
+    assert run_costs(cloud_capture) == [first, 0.10]
 
 
 @requires_claude_sdk

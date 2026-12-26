@@ -94,6 +94,18 @@ for aggregation. So:
    A total that is not finite is ignored.
 3. `run_complete.total_cost_usd` carries the authoritative figure.
 
+Claude's `total_cost_usd` is a running total for the session, so `ClaudeAgentObserver` remembers the
+last one per `session_id` (the 10,000 most recent) and passes only the difference:
+
+- A lower total is used as it is: `/clear` restarted it.
+- A 0 on an error result, or a total that is not finite, is ignored and not remembered.
+- A resumed, continued or forked session starts from a saved total. The
+  `UserPromptSubmit` hook from `with_hooks(options)` sees that in `options`. If the total is not
+  remembered, the first result sends no correction and the estimate stays. So does the first result
+  of any session if the run used no tokens (`/cost` fires no hook).
+- The same holds for the first result after a run that ended without one: its total can include that run.
+- Only the first result in one `observe()` call counts; what later ones add counts in the next run.
+
 ## Claude Agent SDK mapping
 
 Correlation key: `session_id` (present on every hook input and on `SystemMessage(subtype="init")`
@@ -110,7 +122,7 @@ in run metadata. Hook events for a session with no observed run are dropped with
 | `PostToolUseFailure` hook | `tool_call(..., success=False, error=error)` |
 | `SubagentStart` / `SubagentStop` hooks | `audit("subagent_start" / "subagent_stop", actor=agent_type, {agent_id})` |
 | `PreCompact` hook | `audit("context_compaction", actor="claude-agent-sdk", {trigger})` |
-| `ResultMessage` | `is_error` → `error("ResultError", subtype/errors, harness_cost_usd=total_cost_usd)`, without a cost of 0 (the CLI can report that after a crash); else `complete(num_turns, harness_cost_usd=total_cost_usd)` |
+| `ResultMessage` | `is_error` → `error("ResultError", subtype/errors, harness_cost_usd=own cost)`, without a cost of 0 (the CLI can report that after a crash); else `complete(num_turns, harness_cost_usd=own cost)`. Own cost: see [Cost](#cost) |
 | Exception raised by the wrapped iterator | `error(type(exc).__name__, str(exc))`, then re-raise unchanged |
 | Iterator exhausted with no `ResultMessage` | `error("IncompleteRun", "message stream ended without a result")` |
 
