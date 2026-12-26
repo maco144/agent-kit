@@ -573,7 +573,7 @@ Setting `muted_until` suppresses notifications until that time.
 - `circuit_breaker_open`: the same, for each circuit breaker. If the rule is disabled, a breaker that closes still resolves its alert, and "resolved" goes out once the rule is enabled again. A breaker that opens while the rule is disabled gets no alert; if it only closed for a while, its earlier alert stays open.
 - Other types: something that would set off the rule during the mute is not recorded and sends no alert, also not later. The "resolved" message of a `budget_exceeded` alert is still sent during the mute.
 
-Changing the `config` of a `cost_anomaly`, `error_rate` or `circuit_breaker_open` rule resolves its open alert (for `circuit_breaker_open`, the alerts of all its breakers), so the rule can alert for the new config. For `cost_anomaly` and `error_rate` this includes an acknowledged alert. The `alert.resolved` message goes out at once, or, if the rule is muted or disabled, once that is over. Sending the same `config` again changes nothing.
+Changing the `config` of a `cost_anomaly`, `error_rate` or `circuit_breaker_open` rule resolves its open alert (for `circuit_breaker_open`, the alerts of all its breakers), so the rule can alert for the new config. This includes an acknowledged alert. The `alert.resolved` message goes out at once, or, if the rule is muted or disabled, once that is over. Sending the same `config` again changes nothing.
 
 Pointing a `budget_exceeded` rule at another budget resolves the open alert for the old one, and its `alert.resolved` message goes out at once, also during a mute; a disabled rule sends nothing. The alert stays open if the new `budget_id` still covers its budget, for example `*`, and that budget is still over its limit. A rule pointed at a budget that is already over its limit stays quiet until the next trip.
 
@@ -619,7 +619,7 @@ Acknowledge a firing alert.
 
 Sets `state = "acked"`. The alert remains visible until resolved.
 
-An acknowledged `cost_anomaly` or `error_rate` alert does not repeat while its condition holds. When the condition clears, it resolves, and the rule can fire again. For the other types, a new event alerts even after an acknowledgement.
+An acknowledged `cost_anomaly` or `error_rate` alert does not repeat while its condition holds. When the condition clears, it resolves, and the rule can fire again. For the other types, a new event alerts even after an acknowledgement. An acknowledged `circuit_breaker_open` alert resolves, and sends its `alert.resolved` message, when its breaker closes.
 
 ---
 

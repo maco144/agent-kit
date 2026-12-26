@@ -147,7 +147,7 @@ This alert type is **not auto-resolving.** It requires manual acknowledgement. I
    ┌────▼──────┐         ┌────▼──────┐
    │ resolved  │◄────────│  acked    │
    └───────────┘         └───────────┘
-       condition resolves (cost_anomaly, error_rate)
+       condition resolves (cost_anomaly, error_rate, circuit_breaker_open)
 ```
 
 **Deduplication:** An alert in `firing` state does not send a second notification if the condition remains true. For `cost_anomaly` and `error_rate`, neither does an `acked` one. It sends a second notification only on re-fire after resolving, or if the alert escalates (future feature).
@@ -230,7 +230,7 @@ A background worker process runs the evaluation loop.
 
 **`audit_integrity_failure`** rules are evaluated differently — they're event-driven (triggered by the ingest worker), not polled. They also never auto-resolve.
 
-**`circuit_breaker_open`** rules are event-driven too, with one `AlertFiring` per breaker (agent, project and resource). While such a rule is muted, opens and closes are recorded and their messages kept in `held_event`; the loop sends what still applies after the mute. A close is also recorded while the rule is disabled, and its message is sent once the rule is enabled again.
+**`circuit_breaker_open`** rules are event-driven too, with one `AlertFiring` per breaker (agent, project and resource). While such a rule is muted, opens and closes are recorded and their messages kept in `held_event`; the loop sends what still applies after the mute. A close is also recorded while the rule is disabled, and its message is sent once the rule is enabled again. A close also resolves the breaker's `acked` firings without `resolved_at`; these do not stop a new alert.
 
 ---
 

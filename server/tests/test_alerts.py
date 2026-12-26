@@ -780,6 +780,20 @@ async def test_each_breaker_of_a_rule_has_its_own_alert(client, db, change):
     ("mute opens unmute closes", [("unmute", "firing", 0), ("closes", "resolved", 0)], ["resolved"]),
     ("mute opens closes unmute", [], ["resolved"]),
     ("mute opens ack unmute", [], ["acked"]),
+    # Acknowledged: "resolved" still goes out, once, and a new alert is not blocked
+    ("opens ack closes", [("closes", "resolved", 0)], ["resolved"]),
+    ("opens ack closes closes opens", [("closes", "resolved", 0), ("opens", "firing", 1)], ["resolved", "firing"]),
+    ("opens ack opens", [("opens", "firing", 1)], ["acked", "firing"]),
+    ("opens ack opens closes", [("opens", "firing", 1), ("closes", "resolved", 1), ("closes", "resolved", 0)],
+     ["resolved", "resolved"]),
+    ("opens ack mute closes unmute", [("unmute", "resolved", 0)], ["resolved"]),
+    ("opens mute ack closes opens unmute",
+     [("unmute", "resolved", 0), ("unmute", "firing", 1)], ["resolved", "firing"]),
+    ("mute opens ack closes unmute", [], ["resolved"]),
+    ("mute opens ack unmute closes", [], ["resolved"]),
+    ("opens ack disable closes enable", [("enable", "resolved", 0)], ["resolved"]),
+    ("opens ack disable closes opens enable opens", [("opens", "firing", 1)], ["acked", "firing"]),
+    ("opens mute closes opens ack disable opens unmute enable", [("enable", "resolved", 0)], ["resolved", "acked"]),
     # A disabled rule: what is open still closes, but nothing new opens
     ("opens disable enable", [], ["firing"]),
     ("opens disable closes enable", [("enable", "resolved", 0)], ["resolved"]),
@@ -803,8 +817,8 @@ async def test_muted_or_disabled_breaker_rule_sends_what_is_left_afterwards(clie
             if step in ("opens", "closes"):
                 await (_breaker_opens if step == "opens" else _breaker_closes)(client, BREAKER)
             elif step == "ack":
-                [firing] = await _firings(db, rule["id"])
-                assert (await client.post(f"/v1/alerts/firing/{firing.id}/ack", json={})).status_code == 200
+                newest = (await _firings(db, rule["id"]))[-1]
+                assert (await client.post(f"/v1/alerts/firing/{newest.id}/ack", json={})).status_code == 200
             elif step in ("mute", "unmute"):
                 await _mute(db, rule, 1 if step == "mute" else -1)
             else:
@@ -859,8 +873,10 @@ async def test_config_change_resolves_the_alerts_of_all_breakers(client, db, mut
     rule = await _make_rule(client, "circuit_breaker_open", [ch["channel"]["id"]])
     for change in ({}, *OTHER_BREAKERS):
         await _breaker_opens(client, {**BREAKER, **change})
-    resolved = sorted(("alert.resolved", f.id) for f in await _firings(db, rule["id"]))
+    firings = await _firings(db, rule["id"])
+    resolved = sorted(("alert.resolved", f.id) for f in firings)
     assert len(resolved) == 4
+    assert (await client.post(f"/v1/alerts/firing/{firings[0].id}/ack", json={})).status_code == 200  # it resolves too
     if muted:
         await _mute(db, rule, 1)
 
