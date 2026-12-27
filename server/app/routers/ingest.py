@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import gzip
 import json
 import logging
 import math
@@ -27,6 +26,7 @@ from app.alerting.evaluator import (
 )
 from app.audit_chain import chain_version, load_events, resumes_failed_log, verify_run
 from app.auth import get_current_org
+from app.bodies import BodyTooLarge, gunzip
 from app.budgets import evaluate_after_ingest, period_start
 from app.database import Base, get_db
 from app.models import (
@@ -76,7 +76,9 @@ async def ingest_events(
     content_encoding = request.headers.get("content-encoding", "")
     if content_encoding == "gzip":
         try:
-            body = gzip.decompress(body)
+            body = gunzip(body)
+        except BodyTooLarge as exc:
+            raise HTTPException(status_code=413, detail=str(exc))
         except Exception:
             raise HTTPException(status_code=400, detail="Failed to decompress gzip body.")
 
