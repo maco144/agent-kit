@@ -176,3 +176,27 @@ async def test_fleet_budget_stops_agent_and_records_spend(monkeypatch):
 
 async def _noop_enqueue(event: Any) -> None:
     return None
+
+
+@pytest.mark.parametrize("limit", ["run", "fleet"])
+async def test_a_run_stopped_by_a_budget_sends_its_audit_log(limit, cloud_capture, monkeypatch):
+    async def record(event: Any) -> None:
+        cloud_capture.events.append(event)
+
+    monkeypatch.setattr(cloud_capture.reporter, "_enqueue", record)
+    if limit == "run":
+        config = AgentConfig(cloud=cloud_capture.reporter, max_run_cost_usd=1.5, max_turns=10)
+    else:
+        server = StatusServer([budget(limit=2.0, spent=0.5)])
+        cloud_capture.reporter._budget_guard = BudgetGuard(cloud_capture.reporter, http_client=server.client())
+        config = AgentConfig(cloud=cloud_capture.reporter, enforce_budgets=True, max_turns=10)
+    agent = Agent(PricedProvider(), tools=[noop], config=config)
+
+    with pytest.raises(BudgetExceededError):
+        await agent.run("go", run_id="b1")
+
+    assert cloud_capture.types()[-2:] == ["run_error", "audit_flush"]
+    cloud_capture.assert_chain_intact("b1")
+    assert cloud_capture.audit_types("b1")[-2:] == ["budget_exceeded", "agent_error"]
+    assert agent.audit is not None
+    assert cloud_capture.flush_payload("b1")["final_root_hash"] == agent.audit.root_hash()

@@ -438,3 +438,29 @@ async def test_lead_policy_may_name_its_child_agents_tools(caplog):
     with caplog.at_level("WARNING", logger="agent_kit.hooks"):
         await lead.run("go")
     assert "allow_only" not in caplog.text
+
+
+@pytest.mark.parametrize("stage", ["before_tool", "before_llm"])
+async def test_a_run_stopped_by_a_policy_sends_its_audit_log(stage, cloud_capture, monkeypatch):
+    async def record(event: Any) -> None:
+        cloud_capture.events.append(event)
+
+    monkeypatch.setattr(cloud_capture.reporter, "_enqueue", record)
+    if stage == "before_tool":
+        hooks = Hooks(before_tool=[deny_tools("refund", reason="fraud", stop_run=True)])
+        stop_event = "tool_denied"
+    else:
+        hooks = Hooks(before_llm=[lambda ctx: Decision.deny("outside business hours")])
+        stop_event = "llm_call_denied"
+    provider = ScriptedProvider(calls(("refund", {"order_id": "7"})), final())
+    agent, _ = build(provider, hooks=hooks, cloud=cloud_capture.reporter)
+
+    with pytest.raises(RunStoppedByHookError):
+        await agent.run("go", run_id="p1")
+
+    assert cloud_capture.types()[-2:] == ["run_error", "audit_flush"]
+    cloud_capture.assert_chain_intact("p1")
+    assert stop_event in cloud_capture.audit_types("p1")
+    assert cloud_capture.audit_types("p1")[-1] == "agent_error"
+    assert agent.audit is not None
+    assert cloud_capture.flush_payload("p1")["final_root_hash"] == agent.audit.root_hash()
