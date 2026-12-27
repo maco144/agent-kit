@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import json
 import logging
@@ -44,6 +45,10 @@ from app.timestamps import parse_utc_or_now
 
 router = APIRouter(prefix="/v1/events", tags=["ingest"])
 logger = logging.getLogger("agentkit.cloud.ingest")
+
+# The audit checks still running. The event loop keeps only a weak reference: without this, a check could be dropped
+# before it finishes, and its run would stay 'pending'
+_background_tasks: set[asyncio.Task] = set()
 
 # Counted even without a readable payload. An audit log or breaker state is not: an empty one would raise a
 # false tamper alert or hide an open breaker.
@@ -119,9 +124,9 @@ async def ingest_events(
     # Trigger async verification for any audit runs received in this batch
     for run_id in audit_run_ids:
         if run_id:
-            # Fire-and-forget background verification
-            import asyncio
-            asyncio.create_task(_verify_run_background(run_id, org.id))
+            task = asyncio.create_task(_verify_run_background(run_id, org.id))
+            _background_tasks.add(task)
+            task.add_done_callback(_background_tasks.discard)
 
     return IngestResponse(accepted=accepted, message=message)
 
@@ -322,11 +327,9 @@ async def _handle_run_complete(
         run.completed_at = occurred_at
 
     payload = raw.get("payload", {})
-    if reported := _turn_count(payload.get("total_turns")):
-        total_turns = await _new_turns(raw, org_id, reported, db)
-    else:  # the active run holds only the turns since an earlier run_error
-        active = await find_active_run(org_id, run_id, db)
-        total_turns = active.turns_so_far if active else 0
+    # Without a count, the active run's: it holds only the turns since an earlier run_error
+    reported = _turn_count(payload.get("total_turns"))
+    total_turns = await _new_turns(raw, org_id, reported, db) if reported else None
     await _upsert_metric_snapshot(raw, org_id, occurred_at, total_turns, success=True, db=db)
 
     # The run's calls to its provider worked, so close that breaker's alert: an earlier run may have ended
@@ -473,11 +476,14 @@ async def _upsert_metric_snapshot(
     raw: dict,
     org_id: str,
     occurred_at: datetime,
-    total_turns: int,
+    total_turns: int | None,
     success: bool,
     db: AsyncSession,
 ) -> None:
-    """Aggregate run metrics into the minute bucket and clean up ActiveRunCache."""
+    """
+    Aggregate run metrics into the minute bucket and clean up ActiveRunCache. With total_turns None, count the
+    active run's turns: read from the locked row, like its cost, so a parallel turn is in both or in neither.
+    """
     # Read accumulated data from ActiveRunCache
     cache = await find_active_run(org_id, raw.get("run_id", ""), db, lock=True)
     counted_at = occurred_at
@@ -494,6 +500,8 @@ async def _upsert_metric_snapshot(
     output_tokens = cache.output_tokens if cache else 0
     cost_usd = cache.cost_so_far_usd if cache else 0.0
     started_at = cache.started_at if cache else occurred_at
+    if total_turns is None:
+        total_turns = cache.turns_so_far if cache else 0
     duration_ms = int((occurred_at - started_at).total_seconds() * 1000)
     if not 0 <= duration_ms <= MAX_INT32:  # e.g. one of the two is an arrival time: count the run without it
         duration_ms = 0
@@ -594,12 +602,10 @@ async def _verify_run_background(run_id: str, org_id: str) -> None:
     Background task: re-verify Merkle chain for a run and update integrity status.
     Runs after the ingest commit so all events are visible.
     """
-    import logging
-    _log = logging.getLogger("agentkit.cloud.ingest")
     try:
         from app.database import SessionLocal
     except Exception as exc:
-        _log.debug("verify_run_background: could not import SessionLocal: %s", exc)
+        logger.warning("verify_run_background: could not import SessionLocal: %s", exc)
         return
     try:
       async with SessionLocal() as db:
@@ -609,4 +615,4 @@ async def _verify_run_background(run_id: str, org_id: str) -> None:
 
             await record_and_send(await verify_run(run, db), db)
     except Exception as exc:
-        _log.debug("verify_run_background failed for run %s: %s", run_id, exc)
+        logger.warning("verify_run_background failed for run %s: %s", run_id, exc, exc_info=True)

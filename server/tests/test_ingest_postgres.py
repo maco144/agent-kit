@@ -350,6 +350,34 @@ async def test_a_turn_that_arrives_while_its_run_is_finished_is_kept(server_url,
         await engine.dispose()
 
 
+async def test_a_finish_without_a_turn_count_counts_a_parallel_turn_in_turns_and_cost(server_url, postgres_url):
+    """The turn is committed while the finish waits for the run: it must be in both totals, or in neither."""
+    run_id = str(uuid.uuid4())
+    engine = create_async_engine(postgres_url)
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as db:
+            org, key = await new_org(db)
+        async with (httpx.AsyncClient(base_url=server_url, headers={**_headers(), "Authorization": f"Bearer {key}"},
+                                      timeout=60) as client,
+                    AsyncSession(engine) as turn, asyncio.TaskGroup() as tasks):
+            await client.post("/v1/events", content=ndjson_body([make_run_start(run_id),
+                                                                 make_turn_complete(run_id, cost_usd=1.0)]))
+            run = await find_active_run(org.id, run_id, turn, lock=True)  # what the parallel turn does
+            run.turns_so_far, run.cost_so_far_usd = run.turns_so_far + 1, run.cost_so_far_usd + 1.0
+            await turn.flush()
+            finish = tasks.create_task(client.post("/v1/events", content=ndjson_body([make_run_complete(run_id, total_turns=0)])))
+            await _until(WAITING.format(1), engine)
+            await turn.commit()
+        assert finish.result().json()["accepted"] == 1
+
+        snap = AgentMetricSnapshot
+        async with AsyncSession(engine) as db:
+            totals = await db.execute(select(func.sum(snap.total_turns), func.sum(snap.cost_usd)).where(snap.org_id == org.id))
+            assert tuple(totals.one()) == (2, 2.0)
+    finally:
+        await engine.dispose()
+
+
 async def test_a_span_that_arrives_while_its_run_is_finished_is_retried(server_url, postgres_url):
     """The exporter retries a 503, not a 500; the retry adds the span to the finished run's audit log."""
     chat, root = _trace("agent", recent_ns())
