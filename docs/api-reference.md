@@ -896,7 +896,7 @@ Unauthenticated service pointer:
 
 ### GET /healthz
 
-Unauthenticated liveness probe. Returns `200 OK` with `{"status": "ok"}`.
+Unauthenticated health check. Runs `SELECT 1` against the database: `200 OK` with `{"status": "ok"}` when it answers, `503 Service Unavailable` with `{"status": "unavailable", "database": "unreachable"}` when it cannot be reached within 3 seconds.
 
 ---
 
