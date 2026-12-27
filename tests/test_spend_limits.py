@@ -31,7 +31,7 @@ from agent_kit.memory.budget import max_prompt_tokens
 from agent_kit.providers.anthropic import AnthropicProvider
 from agent_kit.providers.base import ProviderConfig
 from agent_kit.spend import SpendLimit, admit
-from agent_kit.types import BackoffConfig, CircuitBreakerConfig, CostSummary, Message, RetryPolicyConfig, ToolCall, Turn
+from agent_kit.types import BackoffConfig, CostSummary, Message, RetryPolicyConfig, ToolCall, Turn
 
 CALL = 0.30
 NO_RETRY = RetryPolicyConfig(max_attempts=1)
@@ -454,10 +454,7 @@ async def test_a_failed_runs_checkpoint_counts_rejected_answers(tmp_path):
 
 async def test_cut_off_children_count_toward_the_parent_cap():
     meter = Meter()
-    # The 8 children share one breaker; keep it closed so every child's call is made and costed.
-    no_trip = CircuitBreakerConfig(failure_threshold=100)
-    worker_config = AgentConfig(retry_policy=NO_RETRY, circuit_breaker=no_trip)
-    worker = Agent(cut_off_provider(), config=worker_config).as_tool("worker", "Work.")
+    worker = Agent(cut_off_provider(), config=AgentConfig(retry_policy=NO_RETRY)).as_tool("worker", "Work.")
     lead = Agent(Looping(meter, "worker", fan_out=8), tools=[worker], config=AgentConfig(max_run_cost_usd=1.0))
     with pytest.raises(BudgetExceededError) as info:
         await lead.run("go")

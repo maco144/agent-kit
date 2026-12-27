@@ -395,7 +395,7 @@ class AnthropicProvider:
             else:
                 response = await self._client.messages.create(**call_kwargs)
         except anthropic.APIError as exc:
-            raise ProviderError(f"Anthropic API error: {exc}") from exc
+            raise ProviderError(f"Anthropic API error: {exc}", getattr(exc, "status_code", None)) from exc
 
         turn = _turn_from_response(
             response, messages, resolved_model, int((time.monotonic() - t0) * 1000)
@@ -429,7 +429,7 @@ class AnthropicProvider:
                     yield text
                 final = await stream.get_final_message()
         except anthropic.APIError as exc:
-            raise ProviderError(f"Anthropic stream error: {exc}") from exc
+            raise ProviderError(f"Anthropic stream error: {exc}", getattr(exc, "status_code", None)) from exc
 
         if getattr(final, "stop_reason", None) is None:  # the connection closed before message_stop
             raise ProviderError("Anthropic stream ended before the message finished")

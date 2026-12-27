@@ -8,7 +8,7 @@ Common issues, their root causes, and how to resolve them.
 
 **Symptom:** An agent is raising `CircuitOpenError` and not recovering, even though the underlying provider appears healthy.
 
-**Root cause:** The circuit breaker opened after `failure_threshold` consecutive failures and has not yet attempted recovery. Agents in one process that use the same provider and breaker settings share one breaker, so failures from separate runs add up. By default, recovery requires waiting `recovery_timeout_s` (60s) before the breaker enters HALF_OPEN and probes the provider.
+**Root cause:** The circuit breaker opened after `failure_threshold` consecutive failures and has not yet attempted recovery. Agents in one process that use the same provider name, base URL, API key and breaker settings share one breaker, so failures from separate runs add up. Only timeouts, connection errors, `429` and `5xx` count; `400`, `401`, `403`, `404`, `413`, `422` and cut-off responses do not. By default, recovery requires waiting `recovery_timeout_s` (60s) before the breaker enters HALF_OPEN and probes the provider.
 
 **Resolution steps:**
 
