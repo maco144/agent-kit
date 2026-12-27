@@ -110,3 +110,22 @@ async def test_circuit_stats():
     stats = cb.stats()
     assert stats.state == CircuitState.CLOSED
     assert stats.failure_count == 0
+
+
+@pytest.mark.asyncio
+async def test_reset_shared_breakers_closes_breakers_already_in_use():
+    from agent_kit.reliability import reset_shared_breakers, shared_breaker
+
+    config = CircuitBreakerConfig(failure_threshold=1, recovery_timeout_s=999)
+    cb = shared_breaker("test", config)
+    assert shared_breaker("test", config) is cb
+    assert shared_breaker("test", CircuitBreakerConfig(failure_threshold=2)) is not cb
+
+    async def fail():
+        raise RuntimeError("down")
+
+    with pytest.raises(RuntimeError):
+        await cb.call(fail)
+    assert cb.state == CircuitState.OPEN
+    reset_shared_breakers()
+    assert cb.state == CircuitState.CLOSED

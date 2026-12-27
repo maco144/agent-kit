@@ -155,7 +155,7 @@ class CircuitBreaker:
         self._last_failure_at = None
 
 
-_shared: dict[tuple[str, tuple[tuple[str, Any], ...]], CircuitBreaker] = {}
+_shared: dict[tuple[str, str], CircuitBreaker] = {}
 _shared_lock = threading.Lock()
 
 
@@ -165,7 +165,7 @@ def shared_breaker(resource: str, config: CircuitBreakerConfig | None = None) ->
     Runs with the same resource and settings share one breaker; different settings get their own.
     """
     config = config or CircuitBreakerConfig()
-    key = (resource, tuple(sorted(config.model_dump().items())))
+    key = (resource, config.model_dump_json())
     with _shared_lock:
         cb = _shared.get(key)
         if cb is None:
@@ -174,6 +174,8 @@ def shared_breaker(resource: str, config: CircuitBreakerConfig | None = None) ->
 
 
 def reset_shared_breakers() -> None:
-    """Forget every shared breaker (use for testing or manual recovery)."""
+    """Close and forget every shared breaker (use for testing or manual recovery)."""
     with _shared_lock:
+        for cb in _shared.values():
+            cb.reset()  # runs that already hold one see it closed too
         _shared.clear()
