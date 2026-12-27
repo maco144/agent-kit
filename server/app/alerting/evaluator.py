@@ -432,8 +432,11 @@ async def _held_alert(firing_id: str, rule: AlertRule, db: AsyncSession) -> list
     """An event-driven alert that is not sent yet, if it is still open and nobody acknowledged it."""
     if _is_muted(rule):
         return []
-    firing = await db.scalar(
-        select(AlertFiring).where(AlertFiring.id == firing_id, *_unsent_alert()).execution_options(populate_existing=True)
+    firing = await db.scalar(  # locked: an acknowledgement now would not stop the send
+        select(AlertFiring)
+        .where(AlertFiring.id == firing_id, *_unsent_alert())
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     return await _notify(rule, firing, "alert.firing", db) if firing else []
 
@@ -495,12 +498,15 @@ async def _get_unresolved_firing(
     """The firing that stops a new one. For polled rules, an acknowledged firing counts too."""
     if rule.type not in POLLED_TYPES:
         return await _get_active_firing(rule.id, db, breaker)
-    # Only the newest: before acks counted here, each ack left an older row that never got a resolved_at
+    # Only the newest: before acks counted here, each ack left an older row that never got a resolved_at.
+    # Locked and read again: an acknowledgement just before must stop the alert, and keep its comment in the context
     result = await db.execute(
         select(AlertFiring)
         .where(AlertFiring.rule_id == rule.id)
         .order_by(AlertFiring.fired_at.desc())
         .limit(1)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     newest = result.scalar_one_or_none()
     return newest if newest is not None and newest.resolved_at is None else None

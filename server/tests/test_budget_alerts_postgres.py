@@ -1089,3 +1089,30 @@ async def test_a_held_breaker_alert_is_not_lost_if_the_worker_stops_while_it_sen
 
     assert sent == [("rule", "firing")]
     assert await alerts(sessions, rule) == [("a", "firing")]
+
+
+@pytest.mark.parametrize("rule_type", ["cost_anomaly", "circuit_breaker_open"])
+async def test_a_held_alert_acknowledged_while_the_worker_reads_it_is_not_sent(sessions, sent, rule_type):
+    if rule_type == "cost_anomaly":
+        async with sessions() as db:
+            rule = (await add_cost_rules(db, "rule"))["rule"]
+            db.add(AlertFiring(rule_id=rule.id, org_id=rule.org_id, context={"agent_name": "old-agent"},
+                               held_event="alert.firing"))
+            await db.commit()
+    else:
+        rule = await add_held_breaker_alert(sessions)
+
+    async with asyncio.timeout(30), sessions() as db:
+        firing = await db.scalar(select(AlertFiring).with_for_update())  # what ack_firing locks
+        firing.state, firing.acked_at = "acked", NOW
+        firing.context = {**firing.context, "ack_comment": "on it"}
+        await db.flush()
+        cycle = asyncio.create_task(worker.run_cycle())
+        assert await done_or_blocked(cycle, sessions) == "blocked"
+        await db.commit()
+        await cycle
+
+    assert sent == []
+    async with sessions() as db:
+        firing = await db.scalar(select(AlertFiring))
+        assert (firing.state, firing.context["ack_comment"]) == ("acked", "on it")
