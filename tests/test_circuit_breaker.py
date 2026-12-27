@@ -275,3 +275,18 @@ async def test_a_provider_without_endpoint_settings_shares_only_with_itself():
     one, other = Bare(), Bare()
     assert shared_breaker(one) is shared_breaker(one)
     assert shared_breaker(one) is not shared_breaker(other)
+
+
+def test_a_bare_providers_breaker_goes_with_it():
+    import gc
+
+    class Bare:
+        def name(self):
+            return "bare"
+
+    provider = Bare()
+    shared_breaker(provider)
+    before = len(cb_module._shared)
+    del provider
+    gc.collect()
+    assert len(cb_module._shared) == before - 1

@@ -216,14 +216,14 @@ def shared_breaker(provider: Any, config: CircuitBreakerConfig | None = None) ->
 
 
 def _forget(key: tuple[Any, ...]) -> None:
-    with _shared_lock:
-        _shared.pop(key, None)
+    # No lock: GC can run this while the same thread holds _shared_lock. dict.pop is atomic.
+    _shared.pop(key, None)
 
 
 def reset_shared_breakers() -> None:
     """Close and forget every shared breaker (use for testing or manual recovery)."""
     with _shared_lock:
-        for cb in _shared.values():
+        for cb in list(_shared.values()):  # a copy: _forget may drop entries meanwhile
             cb.reset()  # runs that already hold one see it closed too
         _shared.clear()
         _pinned.clear()
