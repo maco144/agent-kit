@@ -370,8 +370,11 @@ async def flush(client, db, org_and_key, monkeypatch):
     async def send(*events: dict) -> tuple[str, dict]:
         resp = await client.post("/v1/events", content=ndjson_body(list(events)), headers={"Content-Encoding": "gzip"})
         assert resp.json()["accepted"] == len(events)
-        await asyncio.gather(*ingest_router._background_tasks)
-        assert not ingest_router._background_tasks  # each one is dropped once it is done
+        def checks() -> list[asyncio.Task]:  # an earlier test's loop may have closed with its check still pending
+            return [t for t in ingest_router._background_tasks if t.get_loop() is asyncio.get_running_loop()]
+
+        await asyncio.gather(*checks())
+        assert not checks()  # each one is dropped once it is done
         run_id = events[-1]["run_id"]
         run = (await client.get(f"/v1/audit/runs/{run_id}")).json()
         return run["integrity"], (await client.get(f"/v1/audit/runs/{run_id}/verify")).json()
