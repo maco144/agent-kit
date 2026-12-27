@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from enum import Enum
 from typing import Any, Callable, TypeVar
@@ -64,7 +65,9 @@ class CircuitBreaker:
         self._failure_count = 0
         self._success_count = 0
         self._last_failure_at: float | None = None
-        self._lock = asyncio.Lock()
+        # A thread lock, not an asyncio one: a shared breaker is used from many event loops,
+        # and no critical section awaits.
+        self._lock = threading.Lock()
 
     @property
     def state(self) -> CircuitState:
@@ -77,7 +80,7 @@ class CircuitBreaker:
         Raises CircuitOpenError if the circuit is OPEN.
         Records success/failure and transitions state accordingly.
         """
-        async with self._lock:
+        with self._lock:
             self._maybe_attempt_recovery()
             if self._state == CircuitState.OPEN:
                 raise CircuitOpenError(self._resource)
@@ -94,7 +97,7 @@ class CircuitBreaker:
             raise
 
     async def _on_success(self) -> None:
-        async with self._lock:
+        with self._lock:
             self._success_count += 1
             if self._state == CircuitState.HALF_OPEN:
                 if self._success_count >= self._config.success_threshold:
@@ -103,7 +106,7 @@ class CircuitBreaker:
                 self._failure_count = 0
 
     async def _on_failure(self) -> None:
-        async with self._lock:
+        with self._lock:
             self._failure_count += 1
             self._last_failure_at = time.monotonic()
             if self._state == CircuitState.HALF_OPEN:
@@ -150,3 +153,27 @@ class CircuitBreaker:
         self._failure_count = 0
         self._success_count = 0
         self._last_failure_at = None
+
+
+_shared: dict[tuple[str, tuple[tuple[str, Any], ...]], CircuitBreaker] = {}
+_shared_lock = threading.Lock()
+
+
+def shared_breaker(resource: str, config: CircuitBreakerConfig | None = None) -> CircuitBreaker:
+    """The process-wide breaker for a resource, so failures count across runs.
+
+    Runs with the same resource and settings share one breaker; different settings get their own.
+    """
+    config = config or CircuitBreakerConfig()
+    key = (resource, tuple(sorted(config.model_dump().items())))
+    with _shared_lock:
+        cb = _shared.get(key)
+        if cb is None:
+            cb = _shared[key] = CircuitBreaker(resource, config)
+        return cb
+
+
+def reset_shared_breakers() -> None:
+    """Forget every shared breaker (use for testing or manual recovery)."""
+    with _shared_lock:
+        _shared.clear()
