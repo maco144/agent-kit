@@ -42,20 +42,32 @@ def cached_input_rate(model: str) -> float | None:
     return _custom_cached[max(matches, key=len)] if matches else None
 
 
+def custom_rates(model: str) -> tuple[float, float] | None:
+    """(input, output) registered with set_price() for the longest matching prefix, or None."""
+    matches = [prefix for prefix in _custom if model.startswith(prefix)]
+    return _custom[max(matches, key=len)] if matches else None
+
+
+def warn_unpriced(model: str) -> None:
+    """Log one warning per model that has no price, so it shows up instead of a silent $0.00."""
+    if model not in _warned:
+        _warned.add(model)
+        logger.warning("No pricing for model %r; cost_usd will be reported as 0.0", model)
+
+
 def lookup_rates(table: dict[str, tuple[float, float]], model: str) -> tuple[float, float] | None:
     """
     Return (input, output) USD per million tokens for the longest table prefix matching ``model``.
 
-    Unknown models return None and log one warning per model, so a missing price
-    shows up in logs instead of as a silent $0.00.
+    Unknown models return None and log one warning per model.
     """
-    for prices in (_custom, table):
-        matches = [prefix for prefix in prices if model.startswith(prefix)]
-        if matches:
-            return prices[max(matches, key=len)]
-    if model not in _warned:
-        _warned.add(model)
-        logger.warning("No pricing for model %r; cost_usd will be reported as 0.0", model)
+    rates = custom_rates(model)
+    if rates is not None:
+        return rates
+    matches = [prefix for prefix in table if model.startswith(prefix)]
+    if matches:
+        return table[max(matches, key=len)]
+    warn_unpriced(model)
     return None
 
 

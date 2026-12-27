@@ -71,9 +71,10 @@ def is_priced(model: str | None) -> bool:
         return False
     try:
         if model.startswith("claude"):
-            from agent_kit.providers.anthropic import _COST_TABLE
-        else:
-            from agent_kit.providers.openai import _COST_TABLE
+            from agent_kit.providers.anthropic import _rates
+
+            return _rates(model) is not None
+        from agent_kit.providers.openai import _COST_TABLE
     except ImportError:
         return False
     from agent_kit.providers.pricing import lookup_rates
