@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import base64
 import binascii
-import gzip
 import json
+import zlib
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -16,6 +16,8 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceResponse,
 )
 from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
+
+from app.bodies import gunzip
 
 PROTOBUF = "application/x-protobuf"
 JSON = "application/json"
@@ -56,8 +58,8 @@ class DecodedBatch:
 def decode_request(body: bytes, content_type: str, content_encoding: str = "") -> DecodedBatch:
     if content_encoding.strip().lower() == "gzip":
         try:
-            body = gzip.decompress(body)
-        except (OSError, EOFError) as exc:
+            body = gunzip(body)  # BodyTooLarge passes through: the caller answers 413
+        except (zlib.error, EOFError) as exc:
             raise DecodeError(f"invalid gzip body: {exc}") from exc
     if content_type == PROTOBUF:
         return _decode_protobuf(body)

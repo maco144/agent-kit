@@ -7,6 +7,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import get_current_org
+from app.bodies import BodyTooLarge
 from app.budgets import evaluate_after_ingest
 from app.database import get_db
 from app.models import Organization
@@ -37,6 +38,8 @@ async def export_traces(
         batch = decode_request(
             await request.body(), content_type, request.headers.get("content-encoding", "")
         )
+    except BodyTooLarge as exc:
+        raise HTTPException(status_code=413, detail=str(exc))
     except DecodeError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
