@@ -16,6 +16,7 @@ from sqlalchemy.orm.exc import StaleDataError
 
 from app.main import app
 from app.models import AlertRule, AuditEvent, AuditRun, CloudEventLog
+from app.routers import ingest as ingest_router
 from tests.conftest import _TestSession
 
 
@@ -369,8 +370,8 @@ async def flush(client, db, org_and_key, monkeypatch):
     async def send(*events: dict) -> tuple[str, dict]:
         resp = await client.post("/v1/events", content=ndjson_body(list(events)), headers={"Content-Encoding": "gzip"})
         assert resp.json()["accepted"] == len(events)
-        checks = [t for t in asyncio.all_tasks() if "_verify_run_background" in repr(t.get_coro())]
-        await asyncio.gather(*checks)
+        await asyncio.gather(*ingest_router._background_tasks)
+        assert not ingest_router._background_tasks  # each one is dropped once it is done
         run_id = events[-1]["run_id"]
         run = (await client.get(f"/v1/audit/runs/{run_id}")).json()
         return run["integrity"], (await client.get(f"/v1/audit/runs/{run_id}/verify")).json()
@@ -380,6 +381,18 @@ async def flush(client, db, org_and_key, monkeypatch):
 
 async def alerts(client) -> int:
     return len((await client.get("/v1/alerts/firing?state=firing")).json()["firings"])
+
+
+async def test_a_failed_check_is_logged_as_a_warning(flush, monkeypatch, caplog):
+    async def broken(run, db):
+        raise RuntimeError("database gone")
+
+    monkeypatch.setattr(ingest_router, "verify_run", broken)
+    run_id = str(uuid.uuid4())
+    integrity, _ = await flush(make_run_start_event(run_id), make_audit_flush_event(run_id, build_audit_chain(3)))
+
+    assert integrity == "pending"
+    assert [r.levelname for r in caplog.records if "verify_run_background failed" in r.message] == ["WARNING"]
 
 
 @pytest.mark.parametrize("version", [1, 2])

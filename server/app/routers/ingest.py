@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import json
 import logging
@@ -44,6 +45,10 @@ from app.timestamps import parse_utc_or_now
 
 router = APIRouter(prefix="/v1/events", tags=["ingest"])
 logger = logging.getLogger("agentkit.cloud.ingest")
+
+# The audit checks still running. The event loop keeps only a weak reference: without this, a check could be dropped
+# before it finishes, and its run would stay 'pending'
+_background_tasks: set[asyncio.Task] = set()
 
 # Counted even without a readable payload. An audit log or breaker state is not: an empty one would raise a
 # false tamper alert or hide an open breaker.
@@ -119,9 +124,9 @@ async def ingest_events(
     # Trigger async verification for any audit runs received in this batch
     for run_id in audit_run_ids:
         if run_id:
-            # Fire-and-forget background verification
-            import asyncio
-            asyncio.create_task(_verify_run_background(run_id, org.id))
+            task = asyncio.create_task(_verify_run_background(run_id, org.id))
+            _background_tasks.add(task)
+            task.add_done_callback(_background_tasks.discard)
 
     return IngestResponse(accepted=accepted, message=message)
 
@@ -594,12 +599,10 @@ async def _verify_run_background(run_id: str, org_id: str) -> None:
     Background task: re-verify Merkle chain for a run and update integrity status.
     Runs after the ingest commit so all events are visible.
     """
-    import logging
-    _log = logging.getLogger("agentkit.cloud.ingest")
     try:
         from app.database import SessionLocal
     except Exception as exc:
-        _log.debug("verify_run_background: could not import SessionLocal: %s", exc)
+        logger.warning("verify_run_background: could not import SessionLocal: %s", exc)
         return
     try:
       async with SessionLocal() as db:
@@ -609,4 +612,4 @@ async def _verify_run_background(run_id: str, org_id: str) -> None:
 
             await record_and_send(await verify_run(run, db), db)
     except Exception as exc:
-        _log.debug("verify_run_background failed for run %s: %s", run_id, exc)
+        logger.warning("verify_run_background failed for run %s: %s", run_id, exc, exc_info=True)
