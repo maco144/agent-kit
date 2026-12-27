@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 
+from agent_kit.providers.claude_prices import PRICES, Rates, claude_rates, cost_at, price_key
+
 logger = logging.getLogger("agent_kit.providers")
 
 _warned: set[str] = set()
@@ -75,3 +77,33 @@ def lookup_multiplier(table: dict[str, float], model: str) -> float | None:
     """The value for the longest prefix of ``model`` in ``table``, or None."""
     matches = [prefix for prefix in table if model.startswith(prefix)]
     return table[max(matches, key=len)] if matches else None
+
+
+def anthropic_rates(model: str, prompt_tokens: int = 0) -> Rates | None:
+    """Claude rates from set_price() or the Claude price table; None (warned once) when unpriced."""
+    custom = custom_rates(model)
+    if custom is not None:
+        read_rate = cached_input_rate(model)
+        if read_rate is None:  # the table's cache discount for this model, else 0.1x
+            key = price_key(model)
+            table = PRICES[key] if key else None
+            read_rate = custom[0] * (table.cache_read / table.input if table else 0.1)
+        return Rates(custom[0], custom[1], read_rate)
+    rates = claude_rates(model, prompt_tokens)
+    if rates is None:
+        warn_unpriced(model)
+    return rates
+
+
+def anthropic_cost(
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    cache_read_tokens: int = 0,
+    cache_write_tokens: int = 0,
+) -> float:
+    """Advisory USD for one Claude call; 0.0 when unpriced (CostSummary.priced says which)."""
+    rates = anthropic_rates(model, input_tokens + cache_read_tokens + cache_write_tokens)
+    if rates is None:
+        return 0.0
+    return cost_at(rates, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)

@@ -55,7 +55,7 @@ def price_call(
         return 0.0
     try:
         if model.startswith("claude"):
-            from agent_kit.providers.anthropic import _estimate_cost as anthropic_cost
+            from agent_kit.providers.pricing import anthropic_cost
 
             return anthropic_cost(model, input_tokens, output_tokens, cache_read, cache_write)
         from agent_kit.providers.openai import _estimate_cost as openai_cost
@@ -71,9 +71,9 @@ def is_priced(model: str | None) -> bool:
         return False
     try:
         if model.startswith("claude"):
-            from agent_kit.providers.anthropic import _rates
+            from agent_kit.providers.pricing import anthropic_rates
 
-            return _rates(model) is not None
+            return anthropic_rates(model) is not None
         from agent_kit.providers.openai import _COST_TABLE
     except ImportError:
         return False

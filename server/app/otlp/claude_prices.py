@@ -8,7 +8,7 @@ server/app/otlp/claude_prices.py is a byte-for-byte copy, because the server ima
 without the SDK. tests/test_claude_prices.py fails when the two differ. Edit this file, then copy it.
 
 A model is priced only when its ID is listed, optionally followed by a date snapshot
-(``-20250514``, ``@20251101``) or ``-latest``. A model not listed is unpriced: it does not
+(``-20250514``, ``@20251101``) or ``-latest``, and a context tag such as ``[1m]``. A model not listed is unpriced: it does not
 inherit an older model's price through a shared prefix.
 """
 
@@ -68,6 +68,8 @@ LONG_PROMPT_PRICES: dict[str, tuple[int, Rates]] = {
 
 def price_key(model: str) -> str | None:
     """The PRICES entry for ``model``, allowing a date snapshot or -latest suffix; None if unlisted."""
+    if model.endswith("]") and "[" in model:  # a context-window tag such as claude-opus-4-6[1m]
+        model = model[: model.rindex("[")]
     if model in PRICES:
         return model
     for sep in ("-", "@"):

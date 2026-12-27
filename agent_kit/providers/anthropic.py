@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING, Any, AsyncIterator
 
 from agent_kit.exceptions import ProviderError, ResponseTruncatedError
 from agent_kit.providers.base import ProviderConfig
-from agent_kit.providers.claude_prices import Rates, claude_rates, cost_at
-from agent_kit.providers.pricing import cached_input_rate, custom_rates, warn_unpriced
+from agent_kit.providers.claude_prices import cost_at
+from agent_kit.providers.pricing import anthropic_cost, anthropic_rates
 from agent_kit.types import CostSummary, Message, RequestOptions, ToolCall, ToolSchema, Turn
 
 if TYPE_CHECKING:
@@ -31,30 +31,7 @@ _COMPACTION_BETA = "compact-2026-01-12"
 _CONTEXT_EDITING_BETA = "context-management-2025-06-27"
 
 
-def _rates(model: str, prompt_tokens: int = 0) -> Rates | None:
-    """Rates from set_price() or the Claude price table; None (warned once) when unpriced."""
-    custom = custom_rates(model)
-    if custom is not None:
-        read_rate = cached_input_rate(model)
-        return Rates(custom[0], custom[1], custom[0] * 0.1 if read_rate is None else read_rate)
-    rates = claude_rates(model, prompt_tokens)
-    if rates is None:
-        warn_unpriced(model)
-    return rates
-
-
-def _estimate_cost(
-    model: str,
-    input_tokens: int,
-    output_tokens: int,
-    cache_read_tokens: int = 0,
-    cache_write_tokens: int = 0,
-) -> float:
-    """Advisory USD for one call; 0.0 when unpriced (CostSummary.priced says which)."""
-    rates = _rates(model, input_tokens + cache_read_tokens + cache_write_tokens)
-    if rates is None:
-        return 0.0
-    return cost_at(rates, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
+_estimate_cost = anthropic_cost
 
 
 def _check_complete(response: Any, max_tokens: int, cost: CostSummary) -> None:
@@ -236,15 +213,16 @@ def _turn_from_response(
 
     input_tokens, output_tokens = total("input_tokens"), total("output_tokens")
     cache_read, cache_write = total("cache_read_input_tokens"), total("cache_creation_input_tokens")
+    rates = anthropic_rates(model, input_tokens + cache_read + cache_write)
     cost = CostSummary(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         cache_read_tokens=cache_read,
         cache_write_tokens=cache_write,
         total_tokens=input_tokens + output_tokens + cache_read + cache_write,
-        cost_usd=_estimate_cost(model, input_tokens, output_tokens, cache_read, cache_write),
+        cost_usd=cost_at(rates, input_tokens, output_tokens, cache_read, cache_write) if rates else 0.0,
         model=model,
-        priced=_rates(model) is not None,
+        priced=rates is not None,
     )
     context_events: list[dict[str, Any]] = [
         {
@@ -319,9 +297,8 @@ class AnthropicProvider:
     def max_call_cost(self, model: str | None, prompt_tokens: int, max_tokens: int) -> float | None:
         """The most one call can cost: the whole prompt written to the cache and the output limit used up."""
         resolved_model = model or self.config.default_model
-        if _rates(resolved_model) is None:
-            return None
-        return _estimate_cost(resolved_model, 0, max_tokens, cache_write_tokens=prompt_tokens)
+        rates = anthropic_rates(resolved_model, prompt_tokens)
+        return None if rates is None else cost_at(rates, 0, max_tokens, 0, prompt_tokens)
 
     def _request(
         self,

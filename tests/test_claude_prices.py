@@ -50,7 +50,7 @@ def test_haiku_5_5_long_prompts_pay_the_higher_rates():
 
 
 @pytest.mark.parametrize("model", [
-    "claude-opus-4-8-20260101", "claude-sonnet-4@20250514", "claude-3-5-sonnet-latest",
+    "claude-opus-4-8-20260101", "claude-sonnet-4@20250514", "claude-3-5-sonnet-latest", "claude-opus-4-6[1m]",
 ])
 def test_snapshots_are_priced_as_their_model(model):
     assert price_key(model) is not None
@@ -71,3 +71,15 @@ def test_every_model_agent_kit_names_has_a_price():
     named = _named_models()
     assert {"claude-opus-5"} <= named  # the default model; the scan works
     assert sorted(m for m in named if price_key(m) is None) == []
+
+
+def test_custom_price_keeps_the_models_cache_discount():
+    from agent_kit.providers.pricing import anthropic_rates, clear_prices, set_price
+
+    set_price("claude-fable-5-2", 8.0, 40.0)
+    try:
+        assert anthropic_rates("claude-fable-5-2").cache_read == pytest.approx(0.20)
+        set_price("claude-custom", 1.0, 2.0)
+        assert anthropic_rates("claude-custom").cache_read == pytest.approx(0.1)
+    finally:
+        clear_prices()
