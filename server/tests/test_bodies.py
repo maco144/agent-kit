@@ -26,6 +26,7 @@ def test_gunzip_matches_gzip_for_one_or_more_members():
     assert gunzip(gzip.compress(b"abc")) == b"abc"
     assert gunzip(gzip.compress(b"ab") + gzip.compress(b"c")) == b"abc"
     assert gunzip(b"") == b""
+    assert gunzip(gzip.compress(b"ab") + bytes(4) + gzip.compress(b"c") + bytes(9)) == b"abc"
     big = os.urandom(3 * 1024 * 1024 + 7) + bytes(5 * 1024 * 1024)  # spans many decompressed pieces
     assert gunzip(gzip.compress(big)) == big
 

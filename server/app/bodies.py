@@ -31,5 +31,5 @@ def gunzip(data: bytes, limit: int = MAX_BODY_BYTES) -> bytes:
             if remaining < 0:
                 raise BodyTooLarge(f"decompressed body exceeds {limit} bytes")
             out.append(chunk)
-        data = member.unused_data
+        data = member.unused_data.lstrip(b"\x00")  # zero padding after a member, skipped as gzip.decompress does
     return b"".join(out)
