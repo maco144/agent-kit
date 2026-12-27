@@ -327,11 +327,9 @@ async def _handle_run_complete(
         run.completed_at = occurred_at
 
     payload = raw.get("payload", {})
-    if reported := _turn_count(payload.get("total_turns")):
-        total_turns = await _new_turns(raw, org_id, reported, db)
-    else:  # the active run holds only the turns since an earlier run_error
-        active = await find_active_run(org_id, run_id, db)
-        total_turns = active.turns_so_far if active else 0
+    # Without a count, the active run's: it holds only the turns since an earlier run_error
+    reported = _turn_count(payload.get("total_turns"))
+    total_turns = await _new_turns(raw, org_id, reported, db) if reported else None
     await _upsert_metric_snapshot(raw, org_id, occurred_at, total_turns, success=True, db=db)
 
     # The run's calls to its provider worked, so close that breaker's alert: an earlier run may have ended
@@ -478,11 +476,14 @@ async def _upsert_metric_snapshot(
     raw: dict,
     org_id: str,
     occurred_at: datetime,
-    total_turns: int,
+    total_turns: int | None,
     success: bool,
     db: AsyncSession,
 ) -> None:
-    """Aggregate run metrics into the minute bucket and clean up ActiveRunCache."""
+    """
+    Aggregate run metrics into the minute bucket and clean up ActiveRunCache. With total_turns None, count the
+    active run's turns: read from the locked row, like its cost, so a parallel turn is in both or in neither.
+    """
     # Read accumulated data from ActiveRunCache
     cache = await find_active_run(org_id, raw.get("run_id", ""), db, lock=True)
     counted_at = occurred_at
@@ -499,6 +500,8 @@ async def _upsert_metric_snapshot(
     output_tokens = cache.output_tokens if cache else 0
     cost_usd = cache.cost_so_far_usd if cache else 0.0
     started_at = cache.started_at if cache else occurred_at
+    if total_turns is None:
+        total_turns = cache.turns_so_far if cache else 0
     duration_ms = int((occurred_at - started_at).total_seconds() * 1000)
     if not 0 <= duration_ms <= MAX_INT32:  # e.g. one of the two is an arrival time: count the run without it
         duration_ms = 0
