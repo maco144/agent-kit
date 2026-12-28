@@ -7,7 +7,7 @@ import sqlite3
 import threading
 from pathlib import Path
 
-from agent_kit.memory.window import window_indices
+from agent_kit.memory.window import window_indices, without_thinking
 from agent_kit.types import Message, ToolCall
 
 
@@ -138,9 +138,7 @@ class SQLiteMemory:
             kept = set(window_indices([row[1] for row in rows], max(0, len(rows) - count)))
             drop_ids = [row[0] for i, row in enumerate(rows) if i not in kept]
             if drop_ids:
-                placeholders = ",".join("?" * len(drop_ids))
-                with self._conn:
-                    self._conn.execute(f"DELETE FROM messages WHERE id IN ({placeholders})", drop_ids)
+                self._drop(drop_ids)
             return len(drop_ids)
 
     def _trim(self) -> None:
@@ -161,10 +159,24 @@ class SQLiteMemory:
         ).fetchall()
         kept = set(window_indices([row[1] for row in rows], keep))
         drop_ids = [row[0] for i, row in enumerate(rows) if i not in kept]
-        if drop_ids:
-            placeholders = ",".join("?" * len(drop_ids))
-            with self._conn:
-                self._conn.execute(f"DELETE FROM messages WHERE id IN ({placeholders})", drop_ids)
+        self._drop(drop_ids)
+
+    def _drop(self, drop_ids: list[int]) -> None:
+        """Delete these rows; then remove the kept turns' thinking, bound to what was deleted."""
+        if not drop_ids:
+            return
+        placeholders = ",".join("?" * len(drop_ids))
+        with self._conn:
+            self._conn.execute(f"DELETE FROM messages WHERE id IN ({placeholders})", drop_ids)
+            rows = self._conn.execute(
+                "SELECT id, role, content, tool_call_id, metadata, tool_calls, native FROM messages "
+                "WHERE native IS NOT NULL"
+            ).fetchall()
+            for row in rows:
+                message = self._message(row)
+                stripped = without_thinking(message)
+                if stripped is not message:
+                    self._conn.execute("UPDATE messages SET native = ? WHERE id = ?", (self._row(stripped)[5], row["id"]))
 
     def __len__(self) -> int:
         with self._lock:

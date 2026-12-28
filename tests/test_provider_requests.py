@@ -42,6 +42,7 @@ class FakeAnthropic:
         self.calls: list[dict[str, Any]] = []
         self._responses = list(responses)
         self.messages = NS(create=self._create)
+        self.beta = NS(messages=NS(create=self._create))  # beta calls carry a "betas" key
 
     async def _create(self, **kwargs: Any) -> NS:
         self.calls.append(kwargs)
@@ -795,7 +796,7 @@ async def test_anthropic_answer_cut_at_max_tokens_is_not_a_completed_run():
 async def test_anthropic_stream_that_ends_without_a_stop_reason_fails():
     provider = AnthropicProvider(api_key="test")
     cut = FakeAnthropicStream(["The answer"], anthropic_response([text_block("The answer")], None))  # type: ignore[arg-type]
-    provider._client = NS(messages=NS(stream=lambda **kw: cut))  # type: ignore[assignment]
+    provider._client = NS(beta=NS(messages=NS(stream=lambda **kw: cut)))  # type: ignore[assignment]
     with pytest.raises(ProviderError, match="ended before"):
         [c async for c in Agent(provider).stream("question")]
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from agent_kit.memory.window import window_indices
+from agent_kit.memory.window import window_indices, without_thinking
 from agent_kit.types import Message
 
 
@@ -49,7 +49,7 @@ class InMemoryStore:
         system = [m for m in self._messages if m.role == "system"]
         non_system = [m for m in self._messages if m.role != "system"]
         kept = window_indices([m.role for m in non_system], max(0, len(non_system) - count))
-        self._messages = system + [non_system[i] for i in kept]
+        self._keep(system, non_system, kept)
         return len(non_system) - len(kept)
 
     def _trim(self) -> None:
@@ -60,7 +60,13 @@ class InMemoryStore:
         non_system = [m for m in self._messages if m.role != "system"]
         keep = max(0, self._window - len(system))
         kept = window_indices([m.role for m in non_system], keep)
-        self._messages = system + [non_system[i] for i in kept]
+        self._keep(system, non_system, kept)
+
+    def _keep(self, system: list[Message], non_system: list[Message], kept: list[int]) -> None:
+        """Keep these messages; after a cut, without the thinking that was bound to the removed ones."""
+        if len(kept) == len(non_system):
+            return
+        self._messages = system + [without_thinking(non_system[i]) for i in kept]
 
     def __len__(self) -> int:
         return len(self._messages)

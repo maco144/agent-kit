@@ -494,6 +494,11 @@ Long tool-heavy runs stay correct, cached, and inside the context window with no
   `context_budget_tokens` (default 150K), the oldest turns are cut once down to half the budget, never
   separating a tool call from its result. Between cuts the history only grows at the end, so the prompt
   prefix — and the cache — stays valid. Each cut is audited as `context_trimmed`.
+- **On Claude models that check history, the API compacts instead.** Claude Opus 5.6 (the default), Opus 5.5,
+  Sonnet 5.6/5.5, Fable 5.2/5.1, Mythos 5.2/5.1 and Haiku 5.5 reject a thinking block whose earlier turns
+  changed, so there `context_budget_tokens` becomes the trigger of server-side compaction (at least 50K)
+  and nothing is cut. A cut that still happens (`memory_window`, or a budget under 50K) removes the
+  thinking of the turns it keeps. Keep `tools` and `system_prompt` the same for the whole conversation.
 
 ```python
 config = AgentConfig(

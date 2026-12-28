@@ -603,10 +603,27 @@ def test_anthropic_call_bound_is_the_dearest_case():
     assert provider.max_call_cost("claude-future-9", 1, 1) is None
 
 
-@pytest.mark.parametrize("options", [{"compaction": Compaction()}, {"provider_options": {"max_tokens": 64000}}])
-def test_options_that_change_the_price_make_the_bound_unknown(options):
-    loop = Agent(AnthropicProvider(api_key="test"), config=AgentConfig(max_run_cost_usd=1.0, **options))._make_loop()
+def test_passthrough_options_make_the_bound_unknown():
+    config = AgentConfig(max_run_cost_usd=1.0, provider_options={"max_tokens": 64000})
+    loop = Agent(AnthropicProvider(api_key="test"), config=config)._make_loop()
     assert loop._max_call_cost("", [], [], None) is None
+
+
+@pytest.mark.parametrize("compaction", [None, Compaction(trigger_tokens=60_000)])
+def test_a_call_that_may_compact_is_bounded_by_two_calls(compaction):
+    """Default compaction (Claude Opus 5.6) or an explicit one: the summary call is one more full prompt."""
+    config = AgentConfig(max_run_cost_usd=100.0, compaction=compaction, context_budget_tokens=60_000)
+    provider = AnthropicProvider(api_key="test")
+    loop = Agent(provider, config=config)._make_loop()
+    trigger = loop._request_options.compaction.trigger_tokens
+    short = [Message(role="user", content="hi")]
+    long = [Message(role="user", content="x" * trigger)]
+
+    assert loop._max_call_cost("", [], short, None) == provider.max_call_cost(None, max_prompt_tokens("", [], short), 4096)
+    assert loop._max_tokens("", [], long) == 16_000  # it also caps the summary
+    loop._turn_max_tokens = 16_000
+    bound = provider.max_call_cost(None, max_prompt_tokens("", [], long), 16_000)
+    assert loop._max_call_cost("", [], long, None) == pytest.approx(2 * bound)
 
 
 def test_events_queued_for_the_server_are_tracked():

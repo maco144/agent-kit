@@ -51,6 +51,14 @@ A stream that closes before the provider finishes the message raises `ProviderEr
 
 ---
 
+## 400 "bound to a different conversation"
+
+**Symptom:** a request to Claude Opus 5.6 (or another model with preserved thinking) fails with a 400 saying a thinking block `is bound to a different conversation`.
+
+**Root cause:** each thinking block is valid only while `system`, `tools` and every earlier message stay as they were when Claude produced it. agent-kit compacts on the server instead of cutting turns on these models, and removes the thinking of kept turns when it does cut (`memory_window`, or `context_budget_tokens` under 50,000). What is left is a change your code makes: registering or removing tools, changing `system_prompt`, editing the agent's memory, or alternating typed runs whose schema goes into the system prompt with untyped runs on one agent.
+
+**Fix:** keep tools and the system prompt the same for the whole conversation, or start a new conversation (`agent.memory.clear()`). See Anthropic's [prefix checks](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks).
+
 ## Audit integrity failure
 
 **Symptom:** An audit run shows `integrity: "failed"` in the dashboard or `GET /v1/audit/runs/{run_id}/verify` returns `verified: false`.
