@@ -193,7 +193,7 @@ def _turn_from_response(
 ) -> Turn:
     """Build a Turn (text, tool calls, cache-aware cost) from a Messages API response.
 
-    ``structured``: the request set output_config.format, so the answer is the JSON in the last text block.
+    ``structured``: the request set output_config.format, so a final answer is the JSON in the last text block.
     """
     text_parts: list[str] = []
     tool_calls: list[ToolCall] = []
@@ -244,7 +244,7 @@ def _turn_from_response(
         messages_in=messages,
         message_out=Message(
             role="assistant",
-            content=text_parts[-1] if structured and text_parts else " ".join(text_parts),
+            content=text_parts[-1] if structured and text_parts and not tool_calls else " ".join(text_parts),
             tool_calls=tool_calls,
             native_content=[_plain(block) for block in response.content],
             native_provider="anthropic",

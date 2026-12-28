@@ -69,7 +69,7 @@ def _named_models() -> set[str]:
 
 def test_every_model_agent_kit_names_has_a_price():
     named = _named_models()
-    assert {"claude-opus-5"} <= named  # the default model; the scan works
+    assert {"claude-opus-5-6", "claude-opus-5"} <= named  # the default model and the old one; the scan works
     assert sorted(m for m in named if price_key(m) is None) == []
 
 

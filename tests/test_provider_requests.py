@@ -735,7 +735,7 @@ async def test_default_requests_send_nothing_claude_opus_5_6_rejects():
 
     assert [c["model"] for c in fake.calls] == ["claude-opus-5-6"] * 2
     for call in fake.calls:
-        assert not {"thinking", "tool_choice", "temperature", "top_p", "top_k"} & call.keys()
+        assert not {"thinking", "tool_choice", "temperature", "top_p", "top_k", "speed"} & call.keys()
 
 
 async def test_anthropic_structured_answer_is_the_last_text_block():
@@ -750,6 +750,16 @@ async def test_anthropic_structured_answer_is_the_last_text_block():
     assert structured.message_out.content == answer
     assert WEATHER.parse(structured.message_out.content) == Weather(city="Oslo", temp_c=4)
     assert plain.message_out.content == f"Checked. {answer}"
+
+
+async def test_anthropic_structured_tool_turn_keeps_all_its_text():
+    provider = AnthropicProvider(api_key="test")
+    blocks = [text_block("Looking."), text_block("Oslo first."), tool_use_block("toolu_1", "get_weather", {"city": "Oslo"})]
+    provider._client = FakeAnthropic([anthropic_response(blocks, "tool_use")])  # type: ignore[assignment]
+
+    turn = await provider.complete(ASK, output_schema=WEATHER)
+
+    assert turn.message_out.content == "Looking. Oslo first."
 
 
 # ---------------------------------------------------------------------------
