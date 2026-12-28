@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database import init_db
+from app.database import get_db, init_db
 from app.routers import alerts, audit, budgets, compliance, ingest, metrics, otlp, support
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    import asyncio
-    import logging
     import os
 
     _log = logging.getLogger("agentkit.cloud")
@@ -82,6 +85,15 @@ async def root() -> dict[str, str]:
     }
 
 
-@app.get("/healthz", tags=["meta"])
-async def health() -> dict[str, str]:
+HEALTH_DB_TIMEOUT_SECONDS = 3.0  # under the compose healthcheck's 5s timeout
+
+
+@app.get("/healthz", tags=["meta"], response_model=None)
+async def health(db: AsyncSession = Depends(get_db)) -> dict[str, str] | JSONResponse:
+    """200 when the database answers a trivial query, 503 when it cannot be reached."""
+    try:
+        await asyncio.wait_for(db.execute(text("SELECT 1")), HEALTH_DB_TIMEOUT_SECONDS)
+    except Exception as exc:  # any failure to reach the database means not healthy
+        logging.getLogger("agentkit.cloud").warning("Health check: database unreachable: %s", type(exc).__name__)
+        return JSONResponse(status_code=503, content={"status": "unavailable", "database": "unreachable"})
     return {"status": "ok"}

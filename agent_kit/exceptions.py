@@ -16,6 +16,10 @@ class AgentKitError(Exception):
 class ProviderError(AgentKitError):
     """LLM provider returned an error or is unreachable."""
 
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        self.status_code = status_code  # the HTTP status the provider answered with, if any
+        super().__init__(message)
+
 
 class ResponseTruncatedError(AgentKitError):
     """The model hit its output token limit: tool arguments or the answer are incomplete. Not retried."""

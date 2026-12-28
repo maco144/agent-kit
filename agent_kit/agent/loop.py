@@ -41,7 +41,7 @@ from agent_kit.memory.in_memory import InMemoryStore
 from agent_kit.observability.tracer import AgentTracer
 from agent_kit.output import OutputParseError, OutputSpec
 from agent_kit.providers.base import BaseProvider
-from agent_kit.reliability.circuit_breaker import CircuitBreaker
+from agent_kit.reliability.circuit_breaker import shared_breaker
 from agent_kit.reliability.retry import max_duration_s, with_retry
 from agent_kit.spend import Admission, SpendLimit, admit
 from agent_kit.tools.registry import ToolRegistry
@@ -129,10 +129,7 @@ class AgentLoop:
         self._max_turns = max_turns
         self._max_tokens_per_turn = max_tokens_per_turn
         self._retry_policy = retry_policy
-        self._cb = CircuitBreaker(
-            provider.name(),
-            circuit_breaker_config,
-        )
+        self._cb = shared_breaker(provider, circuit_breaker_config)  # failures count across runs
         self._reporter = reporter
         self._spend = SpendLimit(max_run_cost_usd, parent_spend)  # this run's cost, delegated runs included
         self._call: Admission | None = None  # the running model call's hold on the cost ceilings
