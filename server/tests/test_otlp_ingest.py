@@ -32,6 +32,7 @@ from tests.otlp_helpers import (
     recent_ns,
 )
 
+
 async def get_run(db, trace_id) -> AuditRun | None:
     result = await db.execute(select(AuditRun).where(AuditRun.run_id == run_id_for_trace(trace_id)))
     return result.scalar_one_or_none()

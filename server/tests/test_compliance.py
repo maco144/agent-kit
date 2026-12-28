@@ -331,7 +331,9 @@ def offline_verifier() -> types.ModuleType:
         package = types.ModuleType("agent_kit")
         package.__path__ = [str(Path(__file__).resolve().parents[2] / "agent_kit")]
         sys.modules["agent_kit"] = package
-    return importlib.import_module("agent_kit.compliance")
+    module = importlib.import_module("agent_kit.compliance")
+    assert Path(module.__file__).resolve().parents[1] == Path(__file__).resolve().parents[2], module.__file__
+    return module
 
 
 async def test_a_run_reported_over_otlp_exports_and_verifies_offline(client, db, org_and_key, tmp_path):

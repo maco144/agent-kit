@@ -118,7 +118,8 @@ Runs in scope: org's `audit_runs` with `started_at` (else `created_at`) in `[fro
 `chain_origins` states, inside what is signed, what each run's `chain_origin` proves: `client` chains were
 built by the SDK as events happened; `ingest` chains were built by the server from OpenTelemetry spans when
 they arrived, so they prove the record is unchanged since receipt, not that the agent reported truly. The
-verifier counts verified `ingest` runs as `runs_reported`, and `agent-kit verify` prints the count.
+verifier checks these counts against `runs.jsonl`, counts verified runs of any origin but `client` as
+`runs_reported`, and `agent-kit verify` prints that count.
 
 ### Retention — `app/compliance/retention.py`
 

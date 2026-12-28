@@ -17,6 +17,7 @@ import base64
 import hashlib
 import json
 import zipfile
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -133,9 +134,14 @@ def verify_bundle(path: str | Path, public_keys: dict[str, bytes]) -> BundleRepo
         if problem is None:
             report.runs_verified += 1
             report.runs_weak += chain_version(events[0]["prev_root"]) == 1
-            report.runs_reported += run.get("chain_origin") == "ingest"
+            report.runs_reported += run.get("chain_origin", "client") != "client"  # unknown origins count as reported
         else:
             report.errors.append(f"run {run['run_id']}: chain {problem}")
+
+    claimed = {o: v.get("runs") for o, v in manifest.get("chain_origins", {}).items() if v.get("runs")}
+    found = dict(Counter(str(run.get("chain_origin", "client")) for run in runs))
+    if "chain_origins" in manifest and claimed != found:
+        report.errors.append(f"manifest chain_origins {claimed} do not match runs.jsonl {found}")
 
     receipts = _jsonl(contents.get("deletions.jsonl", b""))
     report.deletions_total = len(receipts)

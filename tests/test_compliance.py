@@ -73,7 +73,10 @@ def make_bundle(
     }
     manifest = {"format": "agentkit-evidence-bundle/2", "counts": {"runs": 2, "events": 6, "deletions": 1},
                 "files": {name: hashlib.sha256(content).hexdigest() for name, content in files.items()},
-                "signing": {"kid": KID, "alg": "Ed25519"}}
+                "signing": {"kid": KID, "alg": "Ed25519"},
+                "chain_origins": {o: {"runs": sum(r["chain_origin"] == o for r in runs)} for o in {r["chain_origin"] for r in runs}}}
+    if tamper == "origins":  # signed, but misstates which runs were only reported
+        manifest["chain_origins"] = {"client": {"runs": 1}, "ingest": {"runs": 1}}
     if tamper == "event":  # attacker also fixes the file hash, but can't re-sign
         manifest["files"]["events.jsonl"] = hashlib.sha256(files["events.jsonl"]).hexdigest()
     manifest_bytes = json.dumps(manifest, indent=2).encode()
@@ -116,6 +119,7 @@ def test_valid_bundle_verifies(tmp_path, key):
     ("hash-only", "sha256"),
     ("missing", "missing"),
     ("receipt", "receipt"),
+    ("origins", "chain_origins"),
 ])
 def test_tampering_is_detected(tmp_path, key, tamper, expect):
     report = verify_bundle(make_bundle(tmp_path, key, tamper=tamper), keys_for(key))
@@ -178,16 +182,17 @@ def test_v1_chains_verify_but_are_reported_weaker(tmp_path, key, capsys):
 def test_runs_reported_over_otlp_verify_but_are_labelled(tmp_path, key, capsys):
     def edit(runs: Rows, events: Rows) -> None:
         runs[0]["chain_origin"] = "ingest"
+        runs[1]["chain_origin"] = "adapter"  # an origin this verifier does not know counts as reported
 
     path = make_bundle(tmp_path, key, edit=edit)
     report = verify_bundle(path, keys_for(key))
     assert report.ok, report.errors
-    assert (report.runs_verified, report.runs_reported) == (2, 1)
+    assert (report.runs_verified, report.runs_reported) == (2, 2)
 
     keys_path = tmp_path / "keys.json"
     keys_path.write_text(json.dumps(keys_document(key)))
     assert main(["verify", str(path), "--public-key", str(keys_path)]) == 0
-    assert "1 of them reported over OpenTelemetry by agents built elsewhere" in capsys.readouterr().out
+    assert "2 of them only reported to agent-kit, e.g. over OpenTelemetry" in capsys.readouterr().out
 
 
 def test_wrong_or_unknown_key_fails(tmp_path, key):

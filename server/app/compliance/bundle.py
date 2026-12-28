@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import zipfile
+from collections import Counter
 from collections.abc import Iterable
 from datetime import datetime
 from typing import Any
@@ -138,6 +139,7 @@ async def build_bundle(
         "deletions.jsonl": _jsonl({**receipt_fields(r), "kid": r.kid, "signature": r.signature} for r in receipts),
     }
 
+    origin_counts = Counter(r.chain_origin for r in runs)
     days, source = effective_retention(org)
     kid, _ = await signing.active_key(db)
     manifest = {
@@ -151,8 +153,8 @@ async def build_bundle(
             for h in holds
         ],
         "chain_origins": {
-            origin: {"runs": sum(1 for r in runs if r.chain_origin == origin), "meaning": meaning}
-            for origin, meaning in CHAIN_ORIGINS.items()
+            origin: {"runs": origin_counts[origin], "meaning": CHAIN_ORIGINS.get(origin, "Unknown origin.")}
+            for origin in {**CHAIN_ORIGINS, **origin_counts}
         },
         "counts": {
             "runs": len(runs),

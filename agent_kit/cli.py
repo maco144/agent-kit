@@ -40,8 +40,8 @@ def main(argv: list[str] | None = None) -> int:
     if report.runs_weak:
         print(f"  ! {report.runs_weak} of them in the weaker v1 format: tool names and event ids are not covered")
     if report.runs_reported:
-        print(f"  ! {report.runs_reported} of them reported over OpenTelemetry by agents built elsewhere: chained on "
-              "arrival, so they prove the events are unchanged since then, not that they are what the agent did")
+        print(f"  ! {report.runs_reported} of them only reported to agent-kit, e.g. over OpenTelemetry by agents built "
+              "elsewhere: chained on arrival, so they prove the events are unchanged since then, not what the agent did")
     line(report.deletions_verified == report.deletions_total,
          f"deletion receipts: {report.deletions_verified}/{report.deletions_total} verified")
     for error in report.errors:
