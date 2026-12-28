@@ -397,7 +397,7 @@ def cut_off_provider() -> AnthropicProvider:
     async def create(**kw: Any) -> Any:
         return cut_off_response()
 
-    provider = AnthropicProvider(api_key="test")
+    provider = AnthropicProvider(api_key="test", default_model="claude-opus-5")
     provider._client = NS(messages=NS(create=create, stream=lambda **kw: CutStream()))  # type: ignore[assignment]
     return provider
 
@@ -599,7 +599,7 @@ def test_prompt_bound_covers_every_byte_sent():
 
 def test_anthropic_call_bound_is_the_dearest_case():
     provider = AnthropicProvider(api_key="test")
-    assert provider.max_call_cost(None, 1_000_000, 100_000) == pytest.approx(5.00 * 1.25 + 2.50)
+    assert provider.max_call_cost(None, 1_000_000, 100_000) == pytest.approx(4.00 * 1.25 + 2.00)  # claude-opus-5-6
     assert provider.max_call_cost("claude-future-9", 1, 1) is None
 
 

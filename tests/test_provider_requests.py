@@ -719,7 +719,37 @@ async def test_openai_request_options():
 
 
 def test_anthropic_provider_defaults_to_the_current_model():
-    assert AnthropicProvider(api_key="test").config.default_model == "claude-opus-5"
+    assert AnthropicProvider(api_key="test").config.default_model == "claude-opus-5-6"
+
+
+async def test_default_requests_send_nothing_claude_opus_5_6_rejects():
+    """Opus 5.6 400s on disabled thinking, budget_tokens, forced tool_choice and sampling parameters."""
+    agent, fake = anthropic_agent(
+        [
+            anthropic_response([tool_use_block("toolu_1", "get_weather", {"city": "Oslo"})], "tool_use"),
+            anthropic_response([text_block("done")]),
+        ],
+        tools=[get_weather],
+    )
+    await agent.run("weather?")
+
+    assert [c["model"] for c in fake.calls] == ["claude-opus-5-6"] * 2
+    for call in fake.calls:
+        assert not {"thinking", "tool_choice", "temperature", "top_p", "top_k"} & call.keys()
+
+
+async def test_anthropic_structured_answer_is_the_last_text_block():
+    provider = AnthropicProvider(api_key="test")
+    answer = '{"city": "Oslo", "temp_c": 4}'
+    fake = FakeAnthropic([anthropic_response([text_block("Checked."), text_block(answer)])] * 2)
+    provider._client = fake  # type: ignore[assignment]
+
+    structured = await provider.complete(ASK, output_schema=WEATHER)
+    plain = await provider.complete(ASK)
+
+    assert structured.message_out.content == answer
+    assert WEATHER.parse(structured.message_out.content) == Weather(city="Oslo", temp_c=4)
+    assert plain.message_out.content == f"Checked. {answer}"
 
 
 # ---------------------------------------------------------------------------

@@ -328,9 +328,10 @@ Events shipped to agent-kit Cloud. View at your fleet dashboard.
 ```python
 from agent_kit.providers import AnthropicProvider
 
-# Anthropic (default — uses ANTHROPIC_API_KEY env var)
+# Anthropic (default — uses ANTHROPIC_API_KEY env var; model claude-opus-5-6)
 provider = AnthropicProvider()
 provider = AnthropicProvider(api_key="sk-ant-...", default_model="claude-sonnet-5")
+provider = AnthropicProvider(default_model="claude-opus-5")   # the default before 0.6.0
 
 # OpenAI (requires pip install agent-kit-ai[openai])
 from agent_kit.providers.openai import OpenAIProvider
@@ -344,6 +345,12 @@ provider = OllamaProvider(default_model="llama3.2")
 from agent_kit.providers.openai import OpenAIProvider
 provider = OpenAIProvider(base_url="http://localhost:11434/v1", api_key="none", default_model="mistral")
 ```
+
+The default Claude model, Claude Opus 5.6, always thinks: `thinking="disabled"` is rejected (use
+`effort="low"` to think less), and its default effort is `medium`, one level below Claude Opus 5, so
+set `effort="high"` to keep Opus 5's depth. It rejects forced `tool_choice` (`any`, `tool`) and needs
+30-day data retention: zero-data-retention organizations get a 400 and should pass
+`default_model="claude-opus-5"` or another model they may use. See [CHANGELOG 0.6.0](CHANGELOG.md).
 
 ---
 
@@ -481,8 +488,8 @@ Long tool-heavy runs stay correct, cached, and inside the context window with no
 - **Prompt caching is on.** Anthropic requests carry a breakpoint on the system prompt plus automatic
   caching of the growing conversation; cached input shows up in `turn.cost.cache_read_tokens`.
   `AgentConfig(prompt_caching=False)` turns it off.
-- **Thinking and compaction blocks round-trip verbatim.** Claude models that think (Claude Opus 5 and
-  Sonnet 5 do by default) get every thinking block back unchanged, including through `SQLiteMemory`.
+- **Thinking and compaction blocks round-trip verbatim.** Claude models that think (Claude Opus 5.6, the
+  default, always does) get every thinking block back unchanged, including through `SQLiteMemory`.
 - **History is trimmed by tokens, not message count.** When the next request would exceed
   `context_budget_tokens` (default 150K), the oldest turns are cut once down to half the budget, never
   separating a tool call from its result. Between cuts the history only grows at the end, so the prompt
