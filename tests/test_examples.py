@@ -191,7 +191,8 @@ def fake_openai_model(monkeypatch, request) -> None:
     from agents.items import ModelResponse
     from agents.models.interface import Model
     from agents.models.multi_provider import MultiProvider
-    from agents.tracing import get_trace_provider, set_trace_processors
+    from agents.tracing import get_trace_provider, set_trace_provider
+    from agents.tracing.provider import DefaultTraceProvider
     from agents.usage import Usage
     from openai.types.responses import (
         ResponseFunctionToolCall,
@@ -217,9 +218,11 @@ def fake_openai_model(monkeypatch, request) -> None:
             raise NotImplementedError
 
     monkeypatch.setattr(MultiProvider, "get_model", lambda self, name: FakeModel())
-    before = get_trace_provider().get_processors()
-    set_trace_processors([])  # no exporter to OpenAI; the example adds its own processor
-    request.addfinalizer(lambda: set_trace_processors(list(before)))
+    # A fresh provider has no processors, so nothing is exported to OpenAI; the example adds its own.
+    # Swapping the provider (not its processor list) works on every openai-agents >= 0.22.
+    before = get_trace_provider()
+    set_trace_provider(DefaultTraceProvider())
+    request.addfinalizer(lambda: set_trace_provider(before))
 
 
 def prepare(name: str, monkeypatch, request) -> ModuleType:
