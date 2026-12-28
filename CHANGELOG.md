@@ -7,8 +7,6 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 
 ## [0.6.0] — not yet released
 
-This release holds only the new default Claude model. Release the changes listed under 0.5.3 first.
-
 **Upgrading:** to stay on the old model, pass it: `AnthropicProvider(default_model="claude-opus-5")`. Code that already passes `default_model=` or `model=` is not affected. Organizations with zero data retention must do this (or choose another model they may use), because Claude Opus 5.6 needs 30-day retention and answers every request with a 400 otherwise.
 
 ### Changed
@@ -26,7 +24,7 @@ This release holds only the new default Claude model. Release the changes listed
   - **Structured output** can stop with `schema_enforcement_failed`. agent-kit validates every typed answer and asks for a repair up to `output_retries` times, as before. With `output_type`, the answer is now read from the last text block, as the guide says, instead of all text blocks joined.
   - Opus 5.6 shares its rate limits with Opus 5.5, and its thinking blocks do not carry over to another model or account.
 
-## [0.5.3] — not yet released
+## [0.5.3] — 2026-12-28
 
 **Upgrading:** on Postgres, stop the API and worker before migrations 009 and 010; an API that keeps running can lose events (see [Upgrading](docs/self-hosting.md#upgrading)). Migration 009 rewrites `active_run_cache` and `agent_metric_snapshots`, and 010 rewrites `agent_metric_snapshots` again. Both tables are blocked until the upgrade is done: about 10 seconds per million rows in `agent_metric_snapshots` in our test, longer on slow disks. It needs free disk space for two more copies of the tables. Existing rows keep their values.
 
