@@ -34,7 +34,7 @@ from agent_kit.cloud import CloudReporter
 from agent_kit.providers import AnthropicProvider
 
 reporter = CloudReporter(
-    project="production",        # groups agents in the dashboard
+    project="production",        # groups agents in metrics and alerts
     agent_name="billing-agent",  # identifies this agent in the fleet view
 )
 
@@ -59,11 +59,11 @@ That's it. Events are batched and shipped automatically every 5 seconds.
 
 ## Step 3 — Verify data is arriving
 
-Open the fleet dashboard and check:
+There is no dashboard UI; ask the API:
 
-- **Summary** — total runs, active runs, cost
-- **Agents** — your `billing-agent` should appear with run count and error rate
-- **Audit** — if `audit_enabled=True`, the run's Merkle chain is stored and verified
+- `GET /v1/metrics/summary` — total runs, active runs, cost
+- `GET /v1/metrics/agents` — your `billing-agent` should appear with run count and error rate
+- `GET /v1/audit/runs` — if `audit_enabled=True`, the run's Merkle chain is stored and verified
 
 ---
 
@@ -147,7 +147,7 @@ pip install "agent-kit-ai[compliance]"
 agent-kit verify evidence.zip --keys-url $AGENTKIT_BASE_URL/.well-known/agentkit-signing-keys
 ```
 
-The bundle holds every audit chain link for the period, a re-verification report, retention policy and legal holds in force, and signed receipts for anything purged. `agent-kit verify` checks the signature, every file hash, every chain, and every receipt, and exits non-zero on any failure. It supports record-keeping obligations such as EU AI Act Article 12 and SOC 2 evidence requests; it is not a certification.
+The bundle holds every audit chain link for the period, a re-verification report, retention policy and legal holds in force, and signed receipts for anything purged. `agent-kit verify` checks the signature, every file hash, every chain, and every receipt, and exits non-zero on any failure. Each run says where its chain came from: `chain_origin: "client"` runs were recorded by the agent-kit SDK as they happened; `"ingest"` runs were only reported to agent-kit Cloud over OpenTelemetry by an agent built elsewhere and chained when they arrived, so they prove nothing changed after that, not what the agent did. The signed manifest states this under `chain_origins`, and `agent-kit verify` counts the reported runs. It supports record-keeping obligations such as EU AI Act Article 12 and SOC 2 evidence requests; it is not a certification.
 
 ```bash
 # These need an admin key: agentkit-server create-key <org-id> --scope admin
@@ -240,7 +240,7 @@ export OTEL_RESOURCE_ATTRIBUTES="agentkit.project=support"
 ```
 
 - Understood conventions: OpenTelemetry GenAI semantic conventions (`gen_ai.*`) and OpenInference (`openinference.span.kind`). Other spans in the same traces are ignored.
-- Each trace becomes one run with turns, tool calls, tokens, cost, and failures in the fleet dashboard.
+- Each trace becomes one run with turns, tool calls, tokens, cost, and failures in `/v1/metrics/*`.
 - Runs complete when the trace's root span arrives, or after 5 minutes without new spans (for exporters that drop non-GenAI spans).
 - These runs show `chain_origin: "ingest"`: the audit chain is built when spans arrive, so it proves nothing changed after ingest — not what happened before export. Use the SDK or a harness adapter for source-side tamper evidence.
 - Prompt, completion, and tool content attributes are never stored.

@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 
 ## [Unreleased]
 
+### Added
+- **Evidence bundles say which runs agent-kit recorded and which were only reported to it.** The signed manifest has `chain_origins`: `client` runs were recorded by the SDK as they happened; `ingest` runs were reported over OpenTelemetry by an agent built elsewhere and chained when they arrived, so they prove nothing changed after that, not what the agent did. `verify_bundle` counts them as `runs_reported` and `agent-kit verify` prints the count.
+
+### Fixed
+- **Docs no longer point to a dashboard.** There is no dashboard UI; the README, quickstart, troubleshooting guide and `cloud_monitored.py` now name the `/v1/metrics/*` and `/v1/audit/*` endpoints.
+
 ## [0.6.1] — 2026-12-28
 
 ### Fixed

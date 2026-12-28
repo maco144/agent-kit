@@ -1,15 +1,16 @@
 """Cloud-monitored agent — full observability with agent-kit Cloud.
 
 Demonstrates:
-  - CloudReporter shipping events to the fleet dashboard
+  - CloudReporter shipping events to agent-kit Cloud
   - Console tracing for local debugging
   - Tool calls with real HTTP APIs (no API keys needed)
   - Circuit breaker configuration for resilience
   - Complete cost attribution per run
 
 This is the production setup: your agents run anywhere, and the cloud
-dashboard shows you what every agent is doing, what it costs, and whether
-it's healthy — across your entire fleet.
+metrics API (/v1/metrics/*) tells you what every agent is doing, what it
+costs, and whether it's healthy — across your entire fleet. There is no
+dashboard UI yet.
 
 Run:
     export ANTHROPIC_API_KEY=sk-ant-...
@@ -95,7 +96,7 @@ async def main():
             project="demo",
             agent_name="travel-assistant",
         )
-        print("Cloud reporting: ENABLED (events → fleet dashboard)")
+        print("Cloud reporting: ENABLED (events → agent-kit Cloud)")
     else:
         print("Cloud reporting: OFF (set AGENTKIT_BASE_URL and AGENTKIT_API_KEY to enable)")
 
@@ -142,7 +143,7 @@ async def main():
     print(f"Trace ID: {result.trace_id}")
 
     if reporter:
-        print("\nEvents shipped to agent-kit Cloud. View at your fleet dashboard.")
+        print("\nEvents shipped to agent-kit Cloud. Query them with GET /v1/metrics/runs.")
 
 
 if __name__ == "__main__":

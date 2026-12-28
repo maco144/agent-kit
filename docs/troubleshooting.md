@@ -33,7 +33,7 @@ Common issues, their root causes, and how to resolve them.
 
 4. **Close it by hand** once the provider is healthy: `from agent_kit.reliability import reset_shared_breakers; reset_shared_breakers()`.
 
-5. **In the cloud dashboard:** Navigate to Metrics → Circuit Breaker to see the state history and when the breaker opened. The `duration_open_ms` field shows how long it has been open.
+5. **In agent-kit Cloud:** `GET /v1/metrics/circuit-breaker` shows the state history and when the breaker opened. The `duration_open_ms` field shows how long it has been open.
 
 6. **If using cloud alerting:** The `circuit_breaker_open` alert will fire automatically. Check `/v1/alerts/firing` to see the firing record, and acknowledge it once resolved with `POST /v1/alerts/firing/{id}/ack`.
 
@@ -61,7 +61,7 @@ A stream that closes before the provider finishes the message raises `ProviderEr
 
 ## Audit integrity failure
 
-**Symptom:** An audit run shows `integrity: "failed"` in the dashboard or `GET /v1/audit/runs/{run_id}/verify` returns `verified: false`.
+**Symptom:** An audit run shows `integrity: "failed"` in `GET /v1/audit/runs` or `GET /v1/audit/runs/{run_id}/verify` returns `verified: false`.
 
 **Root cause:** The Merkle chain stored server-side does not match what the SDK sent. This can happen due to:
 - Data corruption in transit (rare with HTTPS)
@@ -103,7 +103,7 @@ A stream that closes before the provider finishes the message raises `ProviderEr
 
 ## Unexpected cost spike
 
-**Symptom:** `total_cost_usd` in the metrics dashboard is much higher than expected. A `cost_anomaly` alert has fired.
+**Symptom:** `total_cost_usd` in `GET /v1/metrics/cost` is much higher than expected. A `cost_anomaly` alert has fired.
 
 **Resolution steps:**
 
@@ -233,7 +233,7 @@ result = await dag.run("The future of AI agents")
 
 ## CloudReporter not sending events
 
-**Symptom:** The fleet dashboard shows no data, but the agent is running.
+**Symptom:** `GET /v1/metrics/summary` shows no data, but the agent is running.
 
 **Checklist:**
 

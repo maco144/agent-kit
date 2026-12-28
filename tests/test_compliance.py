@@ -175,6 +175,21 @@ def test_v1_chains_verify_but_are_reported_weaker(tmp_path, key, capsys):
     assert "1 of them in the weaker v1 format" in capsys.readouterr().out
 
 
+def test_runs_reported_over_otlp_verify_but_are_labelled(tmp_path, key, capsys):
+    def edit(runs: Rows, events: Rows) -> None:
+        runs[0]["chain_origin"] = "ingest"
+
+    path = make_bundle(tmp_path, key, edit=edit)
+    report = verify_bundle(path, keys_for(key))
+    assert report.ok, report.errors
+    assert (report.runs_verified, report.runs_reported) == (2, 1)
+
+    keys_path = tmp_path / "keys.json"
+    keys_path.write_text(json.dumps(keys_document(key)))
+    assert main(["verify", str(path), "--public-key", str(keys_path)]) == 0
+    assert "1 of them reported over OpenTelemetry by agents built elsewhere" in capsys.readouterr().out
+
+
 def test_wrong_or_unknown_key_fails(tmp_path, key):
     path = make_bundle(tmp_path, key)
     other = Ed25519PrivateKey.generate()

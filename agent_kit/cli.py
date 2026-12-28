@@ -39,6 +39,9 @@ def main(argv: list[str] | None = None) -> int:
     line(report.runs_verified == report.runs_total, f"audit chains: {report.runs_verified}/{report.runs_total} verified")
     if report.runs_weak:
         print(f"  ! {report.runs_weak} of them in the weaker v1 format: tool names and event ids are not covered")
+    if report.runs_reported:
+        print(f"  ! {report.runs_reported} of them reported over OpenTelemetry by agents built elsewhere: chained on "
+              "arrival, so they prove the events are unchanged since then, not that they are what the agent did")
     line(report.deletions_verified == report.deletions_total,
          f"deletion receipts: {report.deletions_verified}/{report.deletions_total} verified")
     for error in report.errors:

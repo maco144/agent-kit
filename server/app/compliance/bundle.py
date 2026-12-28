@@ -28,6 +28,14 @@ from app.models import AuditEvent, AuditRun, DeletionReceipt, LegalHold, Organiz
 FORMAT = "agentkit-evidence-bundle/1"
 FORMAT_V2 = "agentkit-evidence-bundle/2"  # holds v2 audit chains, which verifiers <= 0.5.1 cannot check
 MAX_RUNS = 10_000
+# What each runs.jsonl chain_origin proves, stated in the signed manifest for whoever checks the bundle.
+CHAIN_ORIGINS = {
+    "client": "Recorded by the agent-kit SDK inside the agent's process: each event was hash-chained as it happened.",
+    "ingest": (
+        "Reported to agent-kit Cloud over OpenTelemetry by an agent built elsewhere. The chain was built here when "
+        "the spans arrived: it proves the events are unchanged since then, not that they are what the agent did."
+    ),
+}
 _CHUNK = 500
 
 
@@ -142,6 +150,10 @@ async def build_bundle(
             {"id": h.id, "project": h.project, "run_id": h.run_id, "reason": h.reason, "created_at": h.created_at.isoformat()}
             for h in holds
         ],
+        "chain_origins": {
+            origin: {"runs": sum(1 for r in runs if r.chain_origin == origin), "meaning": meaning}
+            for origin, meaning in CHAIN_ORIGINS.items()
+        },
         "counts": {
             "runs": len(runs),
             "events": sum(len(v) for v in events_by_run.values()),
