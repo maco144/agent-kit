@@ -371,3 +371,21 @@ async def test_a_run_that_fails_verification_sends_its_alert(client, db, org_and
 
     assert sent == [("tampered", "alert.firing")]
     assert (await get_run(db, trace_id)).integrity == "failed"
+
+
+async def test_unpriced_model_is_marked_not_costed_as_free(client, db, caplog):
+    trace_id = new_trace_id()
+    chat = SpanSpec(trace_id, "chat claude-opus-9",
+                    {"gen_ai.operation.name": "chat", "gen_ai.request.model": "claude-opus-9",
+                     "gen_ai.usage.input_tokens": 1000, "gen_ai.usage.output_tokens": 10},
+                    start_ns=recent_ns(), duration_ms=100)
+
+    with caplog.at_level("WARNING", logger="agentkit.cloud.otlp"):
+        assert (await post(client, [chat])).status_code == 200
+
+    logs = (await db.execute(
+        select(CloudEventLog).where(CloudEventLog.run_id == run_id_for_trace(trace_id),
+                                    CloudEventLog.event_type == "turn_complete")
+    )).scalars().all()
+    assert [(log.payload["cost_usd"], log.payload["priced"]) for log in logs] == [(0.0, False)]
+    assert "claude-opus-9" in caplog.text

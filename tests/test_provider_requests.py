@@ -237,6 +237,10 @@ async def test_openai_tool_calls_round_trip_into_next_request():
         ("claude-sonnet-4-6", 1_000_000, 0, 3.0),
         ("claude-haiku-4-5", 1_000_000, 0, 1.0),
         ("claude-fable-5-1", 0, 1_000_000, 50.0),
+        ("claude-fable-5-2", 1_000_000, 1_000_000, 48.0),
+        ("claude-opus-5-5", 1_000_000, 1_000_000, 24.0),
+        ("claude-sonnet-5-5", 1_000_000, 1_000_000, 12.0),
+        ("claude-haiku-5-5", 10_000, 1_000_000, 0.501),
     ],
 )
 def test_anthropic_pricing_current_models(model, input_tokens, output_tokens, usd):
@@ -252,6 +256,22 @@ def test_anthropic_pricing_cache_tokens():
     assert anthropic_provider._estimate_cost(
         "claude-fable-5-1", 0, 0, cache_read_tokens=1_000_000
     ) == pytest.approx(0.25)
+
+
+def test_anthropic_custom_price_overrides_the_table():
+    set_price("claude-opus-5-5", 1.0, 2.0)
+    try:
+        assert anthropic_provider._estimate_cost("claude-opus-5-5", 1_000_000, 1_000_000) == pytest.approx(3.0)
+    finally:
+        clear_prices()
+
+
+def test_unknown_claude_model_is_reported_unpriced():
+    turn = anthropic_provider._turn_from_response(
+        NS(content=[], usage=NS(input_tokens=10, output_tokens=5)),
+        [], "claude-opus-5-7", 1,
+    )
+    assert (turn.cost.cost_usd, turn.cost.priced) == (0.0, False)
 
 
 def test_unknown_model_warns_once_and_costs_zero(caplog):
