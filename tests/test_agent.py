@@ -382,3 +382,31 @@ async def test_a_failed_run_sends_its_audit_log(cloud_capture, mock_provider, mo
     assert cloud_capture.audit_types("r1") == ["agent_start", "agent_error"]
     assert agent.audit is not None
     assert cloud_capture.flush_payload("r1")["final_root_hash"] == agent.audit.root_hash()
+
+
+@pytest.mark.asyncio
+async def test_circuit_breaker_opens_across_runs_at_default_settings():
+    """Failures from separate runs add up, so the default threshold is reachable."""
+    from agent_kit.exceptions import CircuitOpenError
+    from agent_kit.providers.base import ProviderConfig
+
+    class FailingProvider:
+        config = ProviderConfig(default_model="mock")
+        calls = 0
+        def name(self): return "failing"
+        async def complete(self, messages, **kw):
+            FailingProvider.calls += 1
+            raise RuntimeError("provider down")
+        async def stream(self, *a, **kw):
+            yield ""
+
+    threshold = CircuitBreakerConfig().failure_threshold
+    config = AgentConfig(retry_policy=RetryPolicyConfig(max_attempts=1))
+    for _ in range(threshold):
+        with pytest.raises(RuntimeError):
+            await Agent(FailingProvider(), config=config).run("try")
+    assert FailingProvider.calls == threshold
+
+    with pytest.raises(CircuitOpenError):
+        await Agent(FailingProvider(), config=config).run("try again")
+    assert FailingProvider.calls == threshold  # failed fast, provider not called

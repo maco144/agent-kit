@@ -268,7 +268,7 @@ class OpenAIProvider:
         try:
             response = await self._client.chat.completions.create(**call_kwargs)
         except openai.APIError as exc:
-            raise ProviderError(f"OpenAI API error: {exc}") from exc
+            raise ProviderError(f"OpenAI API error: {exc}", getattr(exc, "status_code", None)) from exc
 
         duration_ms = int((time.monotonic() - t0) * 1000)
         choice = response.choices[0]
@@ -361,7 +361,7 @@ class OpenAIProvider:
                         if tc.function and tc.function.arguments:
                             slot["arguments"] += tc.function.arguments
         except openai.APIError as exc:
-            raise ProviderError(f"OpenAI stream error: {exc}") from exc
+            raise ProviderError(f"OpenAI stream error: {exc}", getattr(exc, "status_code", None)) from exc
 
         if finish_reason is None:  # the connection closed before the final chunk
             raise ProviderError(f"{self.name()} stream ended before the response finished")
