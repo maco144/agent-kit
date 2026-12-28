@@ -25,6 +25,7 @@ from app.models import ActiveRunCache, AuditEvent, AuditRun
 from app.otlp.decode import RawSpan
 from app.otlp.normalize import GenAISpan, normalize
 from app.otlp.pricing import estimate_cost
+from app.plans import admit
 from app.routers.ingest import _process_event, book_earlier_days, lock_active_run, record_activity, rename_run
 from app.runs import find_active_run, find_run
 
@@ -46,10 +47,11 @@ def run_id_for_trace(trace_id: str) -> str:
 class AssembleResult:
     runs_started: list[str] = field(default_factory=list)
     runs_finished: list[str] = field(default_factory=list)
+    runs_refused: list[str] = field(default_factory=list)  # over the monthly run limit (app/plans.py)
 
 
 async def assemble(
-    spans: list[RawSpan], org_id: str, db: AsyncSession, now: datetime | None = None
+    spans: list[RawSpan], org_id: str, db: AsyncSession, now: datetime | None = None, limit: int | None = None
 ) -> AssembleResult:
     """
     Finalize idle runs, then apply ``spans`` trace by trace in end-time order.
@@ -65,7 +67,7 @@ async def assemble(
     for span in sorted(spans, key=lambda s: s.end_ns):
         by_trace[span.trace_id].append(span)
     for trace_id, trace_spans in by_trace.items():
-        await record_and_send(await _apply_trace(trace_id, trace_spans, org_id, db, current, result), db)
+        await record_and_send(await _apply_trace(trace_id, trace_spans, org_id, db, current, result, limit), db)
     return result
 
 
@@ -81,14 +83,18 @@ async def _apply_trace(
     db: AsyncSession,
     now: datetime,
     result: AssembleResult,
+    limit: int | None = None,
 ) -> list[Message]:
-    """Returns the messages of the alerts it recorded."""
+    """Returns the messages of the alerts it recorded. A new run over the org's monthly limit is left out."""
     run_id = run_id_for_trace(trace_id)
     normalized = [(span, normalize(span)) for span in spans]
     genai = [g for _, g in normalized if g is not None]
 
     run = await find_run(org_id, run_id, db)
     if run is None and not genai:
+        return []
+    if run is None and not await admit({"event_type": "run_start", "run_id": run_id}, org_id, limit, db):
+        result.runs_refused.append(run_id)
         return []
     cache = await find_active_run(org_id, run_id, db) if run is not None else None
 

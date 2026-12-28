@@ -17,6 +17,7 @@ from sqlalchemy import (
     String,
     UniqueConstraint,
     case,
+    false,
 )
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -57,6 +58,8 @@ class Organization(Base):
     audit_retention_days: Mapped[int | None] = mapped_column(
         Integer, nullable=True
     )  # None = no automatic deletion
+    # Hosted plan limits (app/plans.py) apply only once the operator switches them on for the org
+    limits_on: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now, nullable=False)
 
     api_keys: Mapped[list[ApiKey]] = relationship("ApiKey", back_populates="organization")
@@ -77,7 +80,7 @@ class ApiKey(Base):
     key_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
     scope: Mapped[str] = mapped_column(
         String(16), nullable=False, default="ingest", server_default="ingest"
-    )  # ingest | admin (may also change plan, retention and legal holds)
+    )  # ingest | admin (may also change plan metadata, retention and legal holds)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now, nullable=False)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
@@ -406,6 +409,20 @@ class DeletionReceipt(Base):
     signature: Mapped[str] = mapped_column(String(128), nullable=False)
 
     __table_args__ = (Index("ix_deletion_receipts_org_deleted", "org_id", "deleted_at"),)
+
+
+# ---------------------------------------------------------------------------
+# Hosted plans
+# ---------------------------------------------------------------------------
+
+
+class RunUsage(Base):
+    """Runs an org started in one calendar month (UTC), counted at the run's first event. See app/plans.py."""
+    __tablename__ = "run_usage"
+
+    org_id: Mapped[str] = mapped_column(String(36), ForeignKey("organizations.id"), primary_key=True)
+    month: Mapped[str] = mapped_column(String(7), primary_key=True)  # "2026-12"
+    runs: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
 
 # ---------------------------------------------------------------------------

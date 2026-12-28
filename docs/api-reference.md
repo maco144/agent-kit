@@ -63,10 +63,15 @@ Payload shapes by `event_type`:
 **Response** `202 Accepted`
 
 ```json
-{"accepted": 5, "message": "ok"}
+{"accepted": 5, "refused": 0, "message": "ok"}
 ```
 
 A line that is not a JSON object, or an event that cannot be stored (such as a `turn_complete` whose `cost_usd` is infinite, `NaN` or, without `reconciliation`, negative, or with a token count that is negative or above 2147483647), is skipped and logged on the server; the rest of the batch is kept and `accepted` counts it. `message` says how many lines were skipped. If no line is a JSON object the answer is `400`. If the batch meets a concurrent write it cannot finish, such as a deadlock, the answer is `503` with `Retry-After`: send the whole batch again. Events already stored are recognized by `event_id` and not counted twice.
+
+When the operator has switched plan limits on for the org, a run counts once, in the month (UTC) its first event
+arrives. Over the tier's monthly limit, the events of a new run are refused and counted in `refused`; runs already
+counted keep sending, finish and keep their audit. A batch whose events are all refused is answered `402`, which the
+SDK does not retry: the agent keeps running, and its events for that run are dropped with a warning.
 
 ---
 
@@ -856,7 +861,9 @@ Rich operational snapshot for support sidebar widgets. Aggregates fleet state ac
 
 ### PATCH /v1/support/tier
 
-Update the org's support tier and optional plan metadata. Needs an [admin key](#authentication) (`403` otherwise).
+Update the org's plan metadata. Needs an [admin key](#authentication) (`403` otherwise). `tier` must be the org's
+current tier: a different one is `403`, since the tier changes only through a payment or the operator
+(`agentkit-server set-tier`).
 
 ```json
 {

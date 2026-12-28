@@ -11,7 +11,6 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
-from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.exc import StaleDataError
@@ -28,7 +27,8 @@ from app.audit_chain import chain_version, load_events, resumes_failed_log, veri
 from app.auth import get_current_org
 from app.bodies import BodyTooLarge, gunzip
 from app.budgets import evaluate_after_ingest, period_start
-from app.database import Base, get_db
+from app.database import get_db
+from app.database import insert as _insert
 from app.models import (
     MAX_CALL_TOKENS,
     ActiveRunCache,
@@ -39,6 +39,7 @@ from app.models import (
     CloudEventLog,
     Organization,
 )
+from app.plans import admit, run_limit
 from app.runs import find_active_run, find_run
 from app.schemas import IngestResponse
 from app.timestamps import parse_utc_or_now
@@ -92,13 +93,17 @@ async def ingest_events(
             raise HTTPException(status_code=400, detail=message)
         return IngestResponse(accepted=0, message="no events")
 
-    accepted = 0
+    accepted = refused = 0
+    limit = run_limit(org)
     audit_run_ids: set[str] = set()
     unsent: list[Message] = []
     for raw in raw_events:
         try:
             # A savepoint per event: a failed flush rolls back only that event, not the whole batch
             async with db.begin_nested():
+                if not await admit(raw, org.id, limit, db):
+                    refused += 1
+                    continue
                 holds_shared_rows, messages = await _process_event(raw, org.id, db)
             accepted += 1
             unsent += messages
@@ -120,6 +125,14 @@ async def ingest_events(
             # Release them now: batches finishing the same agents in another order would deadlock
             await db.commit()
 
+    if refused:
+        over = f"refused {refused} event(s) of new runs: this month's limit of {limit} runs is reached"
+        logger.info("Org %s: %s", org.id, over)
+        if not accepted:
+            await db.commit()
+            raise HTTPException(status_code=402, detail=over)  # not retried by the SDK; its agent runs on
+        message = over if message == "ok" else f"{message}; {over}"
+
     await record_and_send(unsent, db)  # after the whole batch is stored: a slow webhook must not hold it up
     await evaluate_after_ingest(org.id, db)
 
@@ -130,7 +143,7 @@ async def ingest_events(
             _background_tasks.add(task)
             task.add_done_callback(_background_tasks.discard)
 
-    return IngestResponse(accepted=accepted, message=message)
+    return IngestResponse(accepted=accepted, refused=refused, message=message)
 
 
 def retry_later(exc: BaseException) -> bool:
@@ -256,11 +269,6 @@ async def _ensure_active_run(
         cache = await find_active_run(org_id, run_id, db, lock=lock)
         assert cache is not None
     return cache
-
-
-def _insert(model: type[Base], db: AsyncSession) -> postgresql.Insert | sqlite.Insert:
-    """An INSERT that supports ON CONFLICT on the database in use."""
-    return (postgresql.insert if db.get_bind().dialect.name == "postgresql" else sqlite.insert)(model)
 
 
 async def _earlier_payloads(raw: dict, org_id: str, event_type: str, db: AsyncSession) -> list[dict]:

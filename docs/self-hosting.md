@@ -101,14 +101,18 @@ docker compose exec api agentkit-server create-key 6f1e... --name laptop
 #   akt_live_...
 ```
 
-That is an ingest key: it sends and reads the org's data. Changing the plan, audit retention or legal holds needs
+That is an ingest key: it sends and reads the org's data. Changing plan metadata, audit retention or legal holds needs
 an admin key, which should not be given to agents:
 
 ```bash
 docker compose exec api agentkit-server create-key 6f1e... --name admin --scope admin
 ```
 
-Other commands: `list-orgs`, `list-keys [--org <id>]`, `revoke-key <key-id>`. Keys are stored as SHA-256
+Other commands: `list-orgs`, `list-keys [--org <id>]`, `revoke-key <key-id>`, `set-tier <org-id> free|pro|enterprise`
+and `limits <org-id> on|off`. An org's tier changes only this way (or, on the hosted service, by a payment): no API key
+can change it. Plan limits are off for every org unless you switch them on, so a self-hosted server stays unlimited;
+with `limits on`, an org may start the monthly number of runs its tier allows (`server/app/plans.py`), and `list-orgs`
+shows this month's count. Keys are stored as SHA-256
 hashes with a 13-character prefix for identification, so a key is recoverable only at creation time.
 
 Point an agent at the server:
@@ -322,6 +326,7 @@ Migration history:
 | `011` | Fleet budgets by day: `active_run_cache.booked_cost_usd`, `agent_metric_snapshots.budget_shift_usd` |
 | `012` | Muted alert rules: `alert_firings.held_event` |
 | `013` | Acknowledged budget alerts whose budget closed before the upgrade are resolved without a message |
+| `014` | Hosted plans: `organizations.limits_on` (off for existing orgs), `run_usage` |
 
 ---
 
