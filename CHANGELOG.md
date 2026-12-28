@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 
 ## [Unreleased]
 
+## [0.6.1] — 2026-12-28
+
+### Fixed
+- **A conversation is no longer taken for near compaction far too early.** On models that compact on the server, 0.6.0 raises a call's output limit to at least 16,000 tokens and reserves twice its cost once the call may compact. It counted every byte of the conversation as a token, so with ordinary text this happened well before the trigger: calls could write more than `max_tokens_per_turn`, and a run with a spend cap could stop too early. It now starts from the prompt tokens the provider reported for the last call and counts bytes only for what was added since. The byte count still applies to a run's first call, after a resume, when history was cut or summarized, when the system prompt, tools or output schema changed, and with your own `context_management` options.
+
 ## [0.6.0] — 2026-12-28
 
 **Upgrading:** to stay on the old model, pass it: `AnthropicProvider(default_model="claude-opus-5")`. Code that already passes `default_model=` or `model=` is not affected. Organizations with zero data retention must do this (or choose another model they may use), because Claude Opus 5.6 needs 30-day retention and answers every request with a 400 otherwise.
