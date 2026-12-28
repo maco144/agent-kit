@@ -5,6 +5,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 
 ## [Unreleased]
 
+## [0.5.3] — 2026-12-28
+
 **Upgrading:** on Postgres, stop the API and worker before migrations 009 and 010; an API that keeps running can lose events (see [Upgrading](docs/self-hosting.md#upgrading)). Migration 009 rewrites `active_run_cache` and `agent_metric_snapshots`, and 010 rewrites `agent_metric_snapshots` again. Both tables are blocked until the upgrade is done: about 10 seconds per million rows in `agent_metric_snapshots` in our test, longer on slow disks. It needs free disk space for two more copies of the tables. Existing rows keep their values.
 
 Migrations 011 and 012 only add columns and do not rewrite a table. Migration 013 resolves, without a message, the acknowledged `budget_exceeded` alerts whose budget closed before the upgrade, so they send no late "resolved"; their PagerDuty incidents stay open as before. Run it before the new API and worker start (the Docker image does this), or the first budget that closes sends those late messages. For a run under way during the upgrade, all it spent so far counts in fleet budgets on the day of its last turn before the upgrade, or, for SDK runs from 0.5.2 or older, the day it started.
