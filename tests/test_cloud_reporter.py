@@ -454,3 +454,15 @@ async def test_agent_keeps_working_when_cloud_refuses_its_runs(no_backoff, caplo
     assert first.output and second.output and first.audit_root_hash
     assert len(sent) == 2  # each batch once: a refusal is not retried
     assert "402" in caplog.text
+
+
+async def test_events_refused_in_an_accepted_batch_are_warned_about(caplog):
+    import httpx
+
+    reporter = make_reporter(base_url="https://test.agentkit.io")
+    reporter._http = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda request: httpx.Response(202, json={"accepted": 1, "refused": 1, "message": "limit of 1000 runs"})))
+    reporter._queue.put_nowait(_run_start())
+    with caplog.at_level("WARNING", logger="agent_kit.cloud"):
+        await reporter.flush()
+    assert "refused 1 event" in caplog.text and "limit of 1000 runs" in caplog.text

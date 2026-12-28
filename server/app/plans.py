@@ -35,9 +35,6 @@ PLANS: dict[str, Plan] = {
 }
 TIERS = tuple(PLANS)
 
-# Events that belong to a run and so may start one
-RUN_SCOPED = ("run_start", "turn_complete", "run_complete", "run_error", "audit_flush")
-
 
 def month_of(now: datetime) -> str:
     return now.strftime("%Y-%m")
@@ -64,14 +61,20 @@ async def runs_this_month(org_id: str, db: AsyncSession, now: datetime | None = 
     return runs or 0
 
 
-async def admit(raw: dict, org_id: str, limit: int | None, db: AsyncSession) -> bool:
-    """Whether to store this event. With a limit, a run's first event counts it, unless the month is full."""
+SEEN, COUNTED, REFUSED = "seen", "counted", "refused"
+
+
+async def admit(raw: dict, org_id: str, limit: int | None, db: AsyncSession) -> str:
+    """
+    SEEN or COUNTED to store the event, REFUSED to leave it out. With a limit, the first event of any type that names
+    a run counts the run, unless the month is full. COUNTED holds the org's counter row: commit soon.
+    """
     run_id = raw.get("run_id") or ""
-    if limit is None or not run_id or raw.get("event_type") not in RUN_SCOPED:
-        return True
+    if limit is None or not run_id:
+        return SEEN
     seen = await db.scalar(select(exists().where(CloudEventLog.org_id == org_id, CloudEventLog.run_id == run_id)))
     if seen:
-        return True
+        return SEEN
     month = month_of(datetime.utcnow())
     await db.execute(insert(RunUsage, db).values(org_id=org_id, month=month, runs=0).on_conflict_do_nothing())
     # One statement, so parallel batches cannot both take the last run
@@ -80,4 +83,4 @@ async def admit(raw: dict, org_id: str, limit: int | None, db: AsyncSession) -> 
         .where(RunUsage.org_id == org_id, RunUsage.month == month, RunUsage.runs < limit)
         .values(runs=RunUsage.runs + 1)
     )
-    return counted.rowcount == 1
+    return COUNTED if counted.rowcount == 1 else REFUSED

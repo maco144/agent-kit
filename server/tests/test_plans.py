@@ -123,3 +123,13 @@ async def test_the_operator_cli_sets_the_tier_and_limits(db, monkeypatch, capsys
     assert (org.tier, org.limits_on) == ("pro", True)
     with pytest.raises(ValueError):
         await plans.set_tier(org, "diamond", db)
+
+
+async def test_an_event_of_another_type_does_not_open_a_way_past_the_limit(client, db, org_and_key):
+    await _limits_on(db, org_and_key[0])
+    for _ in range(2):
+        await post(client, make_run_start_event(str(uuid.uuid4())))
+    sneaky = str(uuid.uuid4())
+    assert (await post(client, _event("circuit_state_change", sneaky, {"new_state": "open"}))).status_code == 402
+    assert (await post(client, make_run_start_event(sneaky))).status_code == 402
+    assert await plans.runs_this_month(org_and_key[0].id, db) == 2

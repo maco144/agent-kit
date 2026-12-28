@@ -71,7 +71,9 @@ A line that is not a JSON object, or an event that cannot be stored (such as a `
 When the operator has switched plan limits on for the org, a run counts once, in the month (UTC) its first event
 arrives. Over the tier's monthly limit, the events of a new run are refused and counted in `refused`; runs already
 counted keep sending, finish and keep their audit. A batch whose events are all refused is answered `402`, which the
-SDK does not retry: the agent keeps running, and its events for that run are dropped with a warning.
+SDK does not retry: the agent keeps running, and its events for that run are dropped with a warning (the SDK also
+warns when an accepted batch has `refused` events). Over the limit, `POST /v1/traces` counts the spans of a new trace
+in `partialSuccess.rejectedSpans`.
 
 ---
 

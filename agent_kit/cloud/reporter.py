@@ -372,6 +372,7 @@ class CloudReporter:
                 error = f"{type(exc).__name__}: {exc}"
             else:
                 if resp.status_code < 400:
+                    self._warn_refused(resp)
                     return
                 error = f"HTTP {resp.status_code}: {resp.text[:200]}"
                 if not _retryable(resp.status_code):  # the same batch would be rejected again
@@ -380,6 +381,15 @@ class CloudReporter:
             if attempt < len(_BACKOFF_S):
                 await asyncio.sleep(_BACKOFF_S[attempt])
         self._lose(events, f"agent-kit Cloud: dropped %d event(s) after {len(_BACKOFF_S) + 1} attempts — {error}")
+
+    def _warn_refused(self, resp: httpx.Response) -> None:
+        """A hosted org over its monthly run limit: the server stored the rest of the batch, not these."""
+        try:
+            refused = resp.json().get("refused", 0)
+        except Exception:
+            return
+        if isinstance(refused, int) and refused > 0:
+            logger.warning("agent-kit Cloud refused %d event(s) of new runs — %s", refused, resp.json().get("message"))
 
     def _lose(self, events: list[CloudEvent], message: str) -> None:
         self._dropped += len(events)

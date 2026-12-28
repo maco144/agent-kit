@@ -39,7 +39,7 @@ from app.models import (
     CloudEventLog,
     Organization,
 )
-from app.plans import admit, run_limit
+from app.plans import COUNTED, REFUSED, admit, run_limit
 from app.runs import find_active_run, find_run
 from app.schemas import IngestResponse
 from app.timestamps import parse_utc_or_now
@@ -101,10 +101,12 @@ async def ingest_events(
         try:
             # A savepoint per event: a failed flush rolls back only that event, not the whole batch
             async with db.begin_nested():
-                if not await admit(raw, org.id, limit, db):
+                admitted = await admit(raw, org.id, limit, db)
+                if admitted == REFUSED:
                     refused += 1
                     continue
                 holds_shared_rows, messages = await _process_event(raw, org.id, db)
+                holds_shared_rows = holds_shared_rows or admitted == COUNTED  # the org's run counter
             accepted += 1
             unsent += messages
             if raw.get("event_type") == "audit_flush":

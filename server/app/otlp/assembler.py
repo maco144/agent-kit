@@ -25,7 +25,7 @@ from app.models import ActiveRunCache, AuditEvent, AuditRun
 from app.otlp.decode import RawSpan
 from app.otlp.normalize import GenAISpan, normalize
 from app.otlp.pricing import estimate_cost
-from app.plans import admit
+from app.plans import REFUSED, admit
 from app.routers.ingest import _process_event, book_earlier_days, lock_active_run, record_activity, rename_run
 from app.runs import find_active_run, find_run
 
@@ -47,7 +47,7 @@ def run_id_for_trace(trace_id: str) -> str:
 class AssembleResult:
     runs_started: list[str] = field(default_factory=list)
     runs_finished: list[str] = field(default_factory=list)
-    runs_refused: list[str] = field(default_factory=list)  # over the monthly run limit (app/plans.py)
+    spans_refused: int = 0  # of new runs over the monthly run limit (app/plans.py)
 
 
 async def assemble(
@@ -93,8 +93,8 @@ async def _apply_trace(
     run = await find_run(org_id, run_id, db)
     if run is None and not genai:
         return []
-    if run is None and not await admit({"event_type": "run_start", "run_id": run_id}, org_id, limit, db):
-        result.runs_refused.append(run_id)
+    if run is None and await admit({"run_id": run_id}, org_id, limit, db) == REFUSED:
+        result.spans_refused += len(spans)
         return []
     cache = await find_active_run(org_id, run_id, db) if run is not None else None
 
