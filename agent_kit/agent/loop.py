@@ -157,6 +157,9 @@ class AgentLoop:
         self._turn_max_tokens = max_tokens_per_turn  # the next call's output limit
         self._last_prompt_tokens = 0  # prompt tokens the provider reported for the previous call
         self._last_prompt_chars = 0  # characters sent in that call
+        # The tools and messages that call read (from the last summary on), and their byte bound
+        self._last_read: tuple[list[ToolSchema], list[Message]] = ([], [])
+        self._last_read_bound = 0
         self._run_id = ""
         self._context: dict[str, Any] = {}
         self._pending_stop: RunStoppedByHookError | None = None
@@ -399,6 +402,10 @@ class AgentLoop:
 
                         self._last_prompt_tokens = (
                             turn.cost.input_tokens + turn.cost.cache_read_tokens + turn.cost.cache_write_tokens
+                        )
+                        self._last_read = (tool_schemas, since_last_compaction(messages))
+                        self._last_read_bound = self._read_bound(
+                            system, tool_schemas, self._last_read[1], spec if native else None
                         )
                         self._audit_context_events(turn_count, turn)
 
@@ -770,7 +777,17 @@ class AgentLoop:
         if compaction is None:
             return False
         read = since_last_compaction(messages)
-        return max_prompt_tokens(system, tools, read, spec.json_schema if spec else None) >= compaction.trigger_tokens
+        bound = self._read_bound(system, tools, read, spec)
+        sent_tools, sent = self._last_read
+        # Reported tokens are exact for what the last call read; only what was added since is bounded by bytes.
+        # A cut history or a new summary changes what came before, so the byte bound stays.
+        if self._last_prompt_tokens and sent and tools == sent_tools and read[: len(sent)] == sent:
+            bound = min(bound, self._last_prompt_tokens + bound - self._last_read_bound)
+        return bound >= compaction.trigger_tokens
+
+    @staticmethod
+    def _read_bound(system: str, tools: list[ToolSchema], read: list[Message], spec: OutputSpec[Any] | None) -> int:
+        return max_prompt_tokens(system, tools, read, spec.json_schema if spec else None)
 
     def _max_tokens(
         self, system: str, tools: list[ToolSchema], messages: list[Message], spec: OutputSpec[Any] | None
