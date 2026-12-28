@@ -154,3 +154,19 @@ async def test_tools_and_system_prompt_stay_the_same_across_a_long_run():
 
     assert len({json.dumps(_content([c.get("system"), c.get("tools")]), sort_keys=True) for c in fake.requests}) == 1
     assert fake.mismatches == []
+
+
+@pytest.mark.parametrize(
+    ("model", "checked"),
+    [
+        ("claude-opus-5-6", True),
+        ("us.anthropic.claude-opus-5-6-v1:0", True),
+        ("claude-sonnet-5-5@20260101", True),
+        ("claude-opus-5", False),
+        ("claude-opus-5-60", False),
+    ],
+)
+def test_models_that_check_history(model, checked):
+    from agent_kit.providers.claude_models import checks_thinking_prefix
+
+    assert checks_thinking_prefix(model) is checked

@@ -170,7 +170,7 @@ class SQLiteMemory:
             self._conn.execute(f"DELETE FROM messages WHERE id IN ({placeholders})", drop_ids)
             rows = self._conn.execute(
                 "SELECT id, role, content, tool_call_id, metadata, tool_calls, native FROM messages "
-                "WHERE native IS NOT NULL"
+                "WHERE native LIKE '%thinking%'"  # rows stripped by an earlier cut no longer match
             ).fetchall()
             for row in rows:
                 message = self._message(row)

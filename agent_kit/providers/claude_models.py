@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 # Models with preserved thinking: a thinking block is valid only while system, tools and every
 # earlier message stay as they were when it was produced. Opus 5.6, Sonnet 5.6, Fable 5.2 and the
 # Mythos 5.x models answer a changed prefix with a 400; the others may. All of them take
@@ -24,5 +26,5 @@ COMPACTION_MIN_MAX_TOKENS = 16_000  # max_tokens also caps the summary; below th
 
 
 def checks_thinking_prefix(model: str) -> bool:
-    """True for a model (bare id or a platform id such as anthropic.claude-opus-5-6) with preserved thinking."""
-    return any(model == m or model.endswith(f".{m}") or model.startswith(f"{m}@") for m in PREFIX_CHECKED_MODELS)
+    """True for a model with preserved thinking: a bare id, or a platform id with a prefix or a version suffix."""
+    return any(re.search(rf"(^|\.){re.escape(m)}($|@|-v\d|-\d{{8}})", model) for m in PREFIX_CHECKED_MODELS)

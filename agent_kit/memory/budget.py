@@ -44,6 +44,15 @@ def max_prompt_tokens(system: str, tools: list[ToolSchema], messages: list[Messa
     return total
 
 
+def since_last_compaction(messages: list[Message]) -> list[Message]:
+    """The messages a server that compacted reads: from the last message holding a summary on."""
+    for i in range(len(messages) - 1, -1, -1):
+        blocks = messages[i].native_content or []
+        if any(b.get("type") == "compaction" and b.get("content") for b in blocks):
+            return messages[i:]
+    return messages
+
+
 def plan_trim(
     messages: list[Message], chars: int, budget_tokens: int, tokens_per_char: float
 ) -> tuple[int, int, int]:

@@ -36,7 +36,13 @@ from agent_kit.hooks import (
     flagged_payload,
     run_hook,
 )
-from agent_kit.memory.budget import DEFAULT_TOKENS_PER_CHAR, max_prompt_tokens, plan_trim, prompt_chars
+from agent_kit.memory.budget import (
+    DEFAULT_TOKENS_PER_CHAR,
+    max_prompt_tokens,
+    plan_trim,
+    prompt_chars,
+    since_last_compaction,
+)
 from agent_kit.memory.in_memory import InMemoryStore
 from agent_kit.observability.tracer import AgentTracer
 from agent_kit.output import OutputParseError, OutputSpec
@@ -316,7 +322,7 @@ class AgentLoop:
                         tool_schemas = self._registry.schemas()
                         self._trim_context(turn_count, system, tool_schemas)
                         messages = self._memory.history(include_system=False)
-                        self._turn_max_tokens = self._max_tokens(system, tool_schemas, messages)
+                        self._turn_max_tokens = self._max_tokens(system, tool_schemas, messages, spec if native else None)
                         self._last_prompt_chars = prompt_chars(system, tool_schemas, messages)
                         await self._gate_llm(turn_count, len(messages))
                         self._call = await self._admit_call(system, tool_schemas, messages, spec if native else None)
@@ -754,14 +760,23 @@ class AgentLoop:
             return options
         return options.model_copy(update={"compaction": Compaction(trigger_tokens=budget)})
 
-    def _max_tokens(self, system: str, tools: list[ToolSchema], messages: list[Message]) -> int:
-        """The output limit, raised on a call that may compact: it also caps the summary."""
+    def _may_compact(
+        self, system: str, tools: list[ToolSchema], messages: list[Message], spec: OutputSpec[Any] | None
+    ) -> bool:
+        """Whether the server can compact on this call: what it reads (from the last summary on) may reach the trigger."""
         compaction = self._request_options.compaction
-        if compaction is None or self._max_tokens_per_turn >= COMPACTION_MIN_MAX_TOKENS:
-            return self._max_tokens_per_turn
-        if max_prompt_tokens(system, tools, messages) < compaction.trigger_tokens:
-            return self._max_tokens_per_turn  # an upper bound on the prompt: compaction cannot start
-        return COMPACTION_MIN_MAX_TOKENS
+        if compaction is None:
+            return False
+        read = since_last_compaction(messages)
+        return max_prompt_tokens(system, tools, read, spec.json_schema if spec else None) >= compaction.trigger_tokens
+
+    def _max_tokens(
+        self, system: str, tools: list[ToolSchema], messages: list[Message], spec: OutputSpec[Any] | None
+    ) -> int:
+        """The output limit, raised on a call that may compact: it also caps the summary."""
+        if self._max_tokens_per_turn < COMPACTION_MIN_MAX_TOKENS and self._may_compact(system, tools, messages, spec):
+            return COMPACTION_MIN_MAX_TOKENS
+        return self._max_tokens_per_turn
 
     def _trim_context(self, turn: int, system: str, tools: list[ToolSchema]) -> None:
         """Cut history once to half the token budget when the next request would exceed it.
@@ -838,8 +853,7 @@ class AgentLoop:
             return None
         prompt_tokens = max_prompt_tokens(system, tools, messages, spec.json_schema if spec else None)
         bound: float | None = price(self._model, prompt_tokens, self._turn_max_tokens)
-        compaction = self._request_options.compaction
-        if bound is not None and compaction is not None and prompt_tokens >= compaction.trigger_tokens:
+        if bound is not None and self._may_compact(system, tools, messages, spec):
             # Compaction adds one call over the whole prompt; the answer then reads less than that prompt
             bound *= 2
         return bound

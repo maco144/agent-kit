@@ -620,7 +620,11 @@ def test_a_call_that_may_compact_is_bounded_by_two_calls(compaction):
     long = [Message(role="user", content="x" * trigger)]
 
     assert loop._max_call_cost("", [], short, None) == provider.max_call_cost(None, max_prompt_tokens("", [], short), 4096)
-    assert loop._max_tokens("", [], long) == 16_000  # it also caps the summary
+    assert loop._max_tokens("", [], long, None) == 16_000  # it also caps the summary
+    summary = Message(role="assistant", content="", native_provider="anthropic",
+                      native_content=[{"type": "compaction", "content": "Summary."}])
+    after = [*long, summary, Message(role="user", content="next")]
+    assert loop._max_tokens("", [], after, None) == 4096  # the server reads only from the summary on
     loop._turn_max_tokens = 16_000
     bound = provider.max_call_cost(None, max_prompt_tokens("", [], long), 16_000)
     assert loop._max_call_cost("", [], long, None) == pytest.approx(2 * bound)
