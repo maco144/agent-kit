@@ -33,4 +33,4 @@ python examples/hello_agent.py
 - **`cloud_monitored.py` runs without a backend.** Set `AGENTKIT_BASE_URL` (your agent-kit Cloud server — there is no hosted endpoint yet) and `AGENTKIT_API_KEY` to ship events to it — see [`docs/cloud-quickstart.md`](../docs/cloud-quickstart.md).
 - Three of these are reproduced with their real console output in the [README demos](../README.md#demos).
 
-CI byte-compiles every file in this directory, so an example that stops importing fails the build.
+`tests/test_examples.py` runs every example end to end against a fake model, with the network blocked and no keys (`pytest tests/test_examples.py`), so an example that stops working fails the tests. A new example needs an entry there. The MCP and harness examples need their extras (`pip install -e ".[dev,all]"`) and are skipped without them.
