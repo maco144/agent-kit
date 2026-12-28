@@ -636,7 +636,8 @@ def test_reported_tokens_bound_what_the_last_call_read():
     provider = AnthropicProvider(api_key="test")
     loop = Agent(provider, config=config)._make_loop()
     sent = [Message(role="user", content="x" * 30_000), Message(role="assistant", content="y" * 30_000)]
-    loop._last_prompt_tokens, loop._last_read, loop._last_read_bound = 40_000, ([], sent), max_prompt_tokens("", [], sent)
+    loop._last_prompt_tokens, loop._last_read_bound = 40_000, max_prompt_tokens("", [], sent)
+    loop._last_read = ("", [], None, sent)
     added = [*sent, Message(role="user", content="z" * 1_000)]
     assert max_prompt_tokens("", [], added) >= 60_000
 
@@ -648,6 +649,28 @@ def test_reported_tokens_bound_what_the_last_call_read():
                       native_content=[{"type": "compaction", "content": "s" * 61_000}])
     assert loop._max_tokens("", [], [*added, summary], None) == 16_000
     assert loop._max_tokens("", [], [*added, Message(role="user", content="z" * 20_000)], None) == 16_000
+    assert loop._max_tokens("other instructions", [], added, None) == 16_000
+
+
+async def test_a_run_bounds_the_next_call_by_the_tokens_reported():
+    """The first call reads 61K bytes, reported as 40K tokens: the second keeps the default output limit."""
+
+    class Counting(Looping):
+        def __init__(self) -> None:
+            super().__init__(Meter())
+            self.limits: list[int] = []
+
+        async def complete(self, messages: list[Message], **kw: Any) -> Turn:
+            self.limits.append(kw["max_tokens"])
+            if len(self.limits) == 2:
+                return Turn(message_out=Message(role="assistant", content="done"), cost=CostSummary(model="mock"))
+            turn = await super().complete(messages, **kw)
+            return turn.model_copy(update={"cost": CostSummary(input_tokens=40_000, model="mock")})
+
+    provider = Counting()
+    agent = Agent(provider, tools=[noop], config=AgentConfig(compaction=Compaction(trigger_tokens=60_000)))
+    await agent.run("x" * 61_000)
+    assert provider.limits == [16_000, 4096]
 
 
 def test_a_call_that_may_compact_is_priced_at_the_tier_of_both_calls():
