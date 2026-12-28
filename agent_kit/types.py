@@ -189,7 +189,9 @@ class ClearToolResults(BaseModel):
 class RequestOptions(BaseModel):
     """Per-request model settings AgentLoop passes to providers that support them."""
 
+    # "disabled" is a 400 on Claude Opus 5.6 (the default) and 5.5: they always think; lower effort instead
     thinking: Literal["adaptive", "disabled"] | None = None
+    # None = the model's default: "medium" on Claude Opus 5.6, "high" on Claude Opus 5
     effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
     prompt_caching: bool = True
     compaction: Compaction | None = None

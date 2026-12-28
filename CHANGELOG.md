@@ -5,6 +5,25 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-28
+
+**Upgrading:** to stay on the old model, pass it: `AnthropicProvider(default_model="claude-opus-5")`. Code that already passes `default_model=` or `model=` is not affected. Organizations with zero data retention must do this (or choose another model they may use), because Claude Opus 5.6 needs 30-day retention and answers every request with a 400 otherwise.
+
+### Changed
+- **`AnthropicProvider` defaults to `claude-opus-5-6` (was `claude-opus-5`).** It costs $4/$20 per million input/output tokens against $5/$25, and cache reads $0.20 against $0.50. Following [Anthropic's migration guide](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide), these requests that worked on Claude Opus 5 now return a 400:
+  - `thinking="disabled"`, or `provider_options={"thinking": {"type": "enabled", "budget_tokens": ...}}`: Opus 5.6 always thinks. Leave `thinking` unset and use `effort="low"` to think less.
+  - A forced `tool_choice` (`{"type": "any"}` or `{"type": "tool", ...}`) passed through `provider_options`. Use `auto` and say in the prompt which tool to call. agent-kit itself never forces a tool.
+  - `temperature`, `top_p` or `top_k`, `speed="fast"`, the older computer-use tools, and MCP server names with characters such as `:`.
+  - Changing `system`, `tools` or an earlier turn of a conversation that has thinking blocks ("bound to a different conversation"). agent-kit sends history back as it was, and no longer cuts turns that still carry thinking (below). Your own code must not change the tools or system prompt of an agent in the middle of a conversation.
+
+- **Long conversations compact on the server on Claude models that check history** (Opus 5.6 and 5.5, Sonnet 5.6 and 5.5, Fable 5.2 and 5.1, Mythos 5.2 and 5.1, Haiku 5.5). With the default `context_budget_tokens` (150K), agent-kit now sends Anthropic's `compact_20260112` edit with the budget as its trigger instead of cutting the oldest turns, which made the thinking in the kept turns invalid and the next request fail with a 400. The summary is billed as one more call when it runs (audited as `context_compacted`); a run with a cost cap counts a request that may compact as two calls. On such a request agent-kit raises `max_tokens` to at least 16,000, the minimum Anthropic gives for the summary. A budget below 50,000 tokens (the API's minimum trigger) and `context_budget_tokens=None` keep the old behaviour. So does a `context_management` of your own in `provider_options`; its edits are now kept, with agent-kit's own edits added after them.
+- **A cut of history removes the thinking of the turns it keeps**, for `memory_window`, the token-budget trim on other models and budgets, `InMemoryStore` and `SQLiteMemory`. Claude still reads those turns, without the reasoning it had about them, and each later cut does the same again. Thinking produced after the cut goes back as before.
+
+  Behaviour that changes without an error:
+  - **Effort defaults to `medium`**, one level below Claude Opus 5's `high`. Set `AgentConfig(effort="high")` to keep the old depth.
+  - **Structured output** can stop with `schema_enforcement_failed`. agent-kit validates every typed answer and asks for a repair up to `output_retries` times, as before. With `output_type`, the answer is now read from the last text block, as the guide says, instead of all text blocks joined.
+  - Opus 5.6 shares its rate limits with Opus 5.5, and its thinking blocks do not carry over to another model or account.
+
 ## [0.5.3] — 2026-12-28
 
 **Upgrading:** on Postgres, stop the API and worker before migrations 009 and 010; an API that keeps running can lose events (see [Upgrading](docs/self-hosting.md#upgrading)). Migration 009 rewrites `active_run_cache` and `agent_metric_snapshots`, and 010 rewrites `agent_metric_snapshots` again. Both tables are blocked until the upgrade is done: about 10 seconds per million rows in `agent_metric_snapshots` in our test, longer on slow disks. It needs free disk space for two more copies of the tables. Existing rows keep their values.

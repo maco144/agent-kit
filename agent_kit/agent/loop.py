@@ -36,11 +36,22 @@ from agent_kit.hooks import (
     flagged_payload,
     run_hook,
 )
-from agent_kit.memory.budget import DEFAULT_TOKENS_PER_CHAR, max_prompt_tokens, plan_trim, prompt_chars
+from agent_kit.memory.budget import (
+    DEFAULT_TOKENS_PER_CHAR,
+    max_prompt_tokens,
+    plan_trim,
+    prompt_chars,
+    since_last_compaction,
+)
 from agent_kit.memory.in_memory import InMemoryStore
 from agent_kit.observability.tracer import AgentTracer
 from agent_kit.output import OutputParseError, OutputSpec
 from agent_kit.providers.base import BaseProvider
+from agent_kit.providers.claude_models import (
+    COMPACTION_MIN_MAX_TOKENS,
+    COMPACTION_MIN_TRIGGER_TOKENS,
+    checks_thinking_prefix,
+)
 from agent_kit.reliability.circuit_breaker import shared_breaker
 from agent_kit.reliability.retry import max_duration_s, with_retry
 from agent_kit.spend import Admission, SpendLimit, admit
@@ -48,6 +59,7 @@ from agent_kit.tools.registry import ToolRegistry
 from agent_kit.types import (
     AgentResult,
     CircuitBreakerConfig,
+    Compaction,
     CostSummary,
     Message,
     PendingApproval,
@@ -140,8 +152,9 @@ class AgentLoop:
         self._output_retries = output_retries
         self._llm_timeout_s = llm_timeout_s
         self._stream_deadline: float | None = None  # loop time by which the open stream must finish
-        self._request_options = request_options or RequestOptions()
         self._context_budget_tokens = context_budget_tokens
+        self._request_options = self._with_default_compaction(request_options or RequestOptions())
+        self._turn_max_tokens = max_tokens_per_turn  # the next call's output limit
         self._last_prompt_tokens = 0  # prompt tokens the provider reported for the previous call
         self._last_prompt_chars = 0  # characters sent in that call
         self._run_id = ""
@@ -309,6 +322,7 @@ class AgentLoop:
                         tool_schemas = self._registry.schemas()
                         self._trim_context(turn_count, system, tool_schemas)
                         messages = self._memory.history(include_system=False)
+                        self._turn_max_tokens = self._max_tokens(system, tool_schemas, messages, spec if native else None)
                         self._last_prompt_chars = prompt_chars(system, tool_schemas, messages)
                         await self._gate_llm(turn_count, len(messages))
                         self._call = await self._admit_call(system, tool_schemas, messages, spec if native else None)
@@ -362,7 +376,7 @@ class AgentLoop:
                                     model=self._model,
                                     tools=tool_schemas if tool_schemas else None,
                                     system=system or None,
-                                    max_tokens=self._max_tokens_per_turn,
+                                    max_tokens=self._turn_max_tokens,
                                     **output_kwargs,
                                     **options_kwargs,
                                 )
@@ -729,8 +743,48 @@ class AgentLoop:
         """This run's cost and tokens so far, delegated runs included — also for a run that raised."""
         return self._spend.spent_usd, self._totals()[1]
 
+    def _with_default_compaction(self, options: RequestOptions) -> RequestOptions:
+        """
+        On Claude models that check history, compact on the server at the budget instead of cutting turns.
+
+        Cutting the oldest turns invalidates the thinking in the turns kept (a 400 on Claude Opus 5.6),
+        so the trim below removes that thinking. Compaction keeps it: the API checks only what follows
+        its summary. It needs a trigger of at least 50,000 tokens; below that the trim stays.
+        """
+        budget = self._context_budget_tokens
+        if options.compaction is not None or budget is None or budget < COMPACTION_MIN_TRIGGER_TOKENS:
+            return options
+        if "context_management" in options.provider_options:  # the caller manages context on the server
+            return options
+        if self._provider.name() != "anthropic" or not getattr(self._provider, "supports_request_options", False):
+            return options
+        if not checks_thinking_prefix(self._model or self._provider.config.default_model):
+            return options
+        return options.model_copy(update={"compaction": Compaction(trigger_tokens=budget)})
+
+    def _may_compact(
+        self, system: str, tools: list[ToolSchema], messages: list[Message], spec: OutputSpec[Any] | None
+    ) -> bool:
+        """Whether the server can compact on this call: what it reads (from the last summary on) may reach the trigger."""
+        compaction = self._request_options.compaction
+        if compaction is None:
+            return False
+        read = since_last_compaction(messages)
+        return max_prompt_tokens(system, tools, read, spec.json_schema if spec else None) >= compaction.trigger_tokens
+
+    def _max_tokens(
+        self, system: str, tools: list[ToolSchema], messages: list[Message], spec: OutputSpec[Any] | None
+    ) -> int:
+        """The output limit, raised on a call that may compact: it also caps the summary."""
+        if self._max_tokens_per_turn < COMPACTION_MIN_MAX_TOKENS and self._may_compact(system, tools, messages, spec):
+            return COMPACTION_MIN_MAX_TOKENS
+        return self._max_tokens_per_turn
+
     def _trim_context(self, turn: int, system: str, tools: list[ToolSchema]) -> None:
-        """Cut history once to half the token budget when the next request would exceed it."""
+        """Cut history once to half the token budget when the next request would exceed it.
+
+        The memory store removes the thinking of the turns it keeps, which the cut made invalid.
+        """
         budget = self._context_budget_tokens
         if budget is None or self._request_options.compaction is not None:
             return
@@ -796,11 +850,14 @@ class AgentLoop:
         if not self._capped():
             return 0.0
         price = getattr(self._provider, "max_call_cost", None)
-        # Compaction bills an extra call; passthrough options can change the output limit or add tools
-        if price is None or self._request_options.compaction or self._request_options.provider_options:
+        # Passthrough options can change the output limit or add tools
+        if price is None or self._request_options.provider_options:
             return None
         prompt_tokens = max_prompt_tokens(system, tools, messages, spec.json_schema if spec else None)
-        bound: float | None = price(self._model, prompt_tokens, self._max_tokens_per_turn)
+        calls = 2 if self._may_compact(system, tools, messages, spec) else 1
+        # Compaction adds one call over the whole prompt; the answer then reads less than that prompt.
+        # Both are billed at the rate tier of their summed input, so price them as one call of twice the size.
+        bound: float | None = price(self._model, calls * prompt_tokens, calls * self._turn_max_tokens)
         return bound
 
     async def _record_call(self, turn: Turn) -> None:
@@ -852,7 +909,7 @@ class AgentLoop:
             model=self._model,
             tools=tools,
             system=system or None,
-            max_tokens=self._max_tokens_per_turn,
+            max_tokens=self._turn_max_tokens,
             **output_kwargs,
         ).__aiter__()
         timeout = self._llm_timeout_s

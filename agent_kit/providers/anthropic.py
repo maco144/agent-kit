@@ -22,7 +22,9 @@ except ImportError as e:
     ) from e
 
 
-_DEFAULT_MODEL = "claude-opus-5"
+# Claude Opus 5.6 always thinks, rejects forced tool_choice, defaults to effort "medium" and needs
+# 30-day data retention; see CHANGELOG 0.6.0. AnthropicProvider(default_model="claude-opus-5") keeps the old model.
+_DEFAULT_MODEL = "claude-opus-5-6"
 
 # Stop reasons that mean the output was cut off: a tool_use input or the answer is incomplete
 _TRUNCATED_STOP_REASONS = frozenset({"max_tokens", "model_context_window_exceeded"})
@@ -181,15 +183,19 @@ def _apply_options(call_kwargs: dict[str, Any], options: RequestOptions | None) 
             compact["instructions"] = options.compaction.instructions
         edits.append(compact)
         betas.add(_COMPACTION_BETA)
-    if edits:
-        call_kwargs["context_management"] = {"edits": edits}
+    if edits:  # after any edits passed in provider_options
+        passed = call_kwargs.get("context_management") or {}
+        call_kwargs["context_management"] = {**passed, "edits": [*(passed.get("edits") or []), *edits]}
     return sorted(betas)
 
 
 def _turn_from_response(
-    response: Any, messages: list[Message], model: str, duration_ms: int
+    response: Any, messages: list[Message], model: str, duration_ms: int, structured: bool = False
 ) -> Turn:
-    """Build a Turn (text, tool calls, cache-aware cost) from a Messages API response."""
+    """Build a Turn (text, tool calls, cache-aware cost) from a Messages API response.
+
+    ``structured``: the request set output_config.format, so a final answer is the JSON in the last text block.
+    """
     text_parts: list[str] = []
     tool_calls: list[ToolCall] = []
     for block in response.content:
@@ -239,7 +245,7 @@ def _turn_from_response(
         messages_in=messages,
         message_out=Message(
             role="assistant",
-            content=" ".join(text_parts),
+            content=text_parts[-1] if structured and text_parts and not tool_calls else " ".join(text_parts),
             tool_calls=tool_calls,
             native_content=[_plain(block) for block in response.content],
             native_provider="anthropic",
@@ -353,7 +359,7 @@ class AnthropicProvider:
             raise ProviderError(f"Anthropic API error: {exc}", getattr(exc, "status_code", None)) from exc
 
         turn = _turn_from_response(
-            response, messages, resolved_model, int((time.monotonic() - t0) * 1000)
+            response, messages, resolved_model, int((time.monotonic() - t0) * 1000), output_schema is not None
         )
         _check_complete(response, max_tokens, turn.cost)
         return turn
@@ -389,7 +395,7 @@ class AnthropicProvider:
         if getattr(final, "stop_reason", None) is None:  # the connection closed before message_stop
             raise ProviderError("Anthropic stream ended before the message finished")
         turn = _turn_from_response(
-            final, messages, resolved_model, int((time.monotonic() - t0) * 1000)
+            final, messages, resolved_model, int((time.monotonic() - t0) * 1000), output_schema is not None
         )
         _check_complete(final, max_tokens, turn.cost)
         yield turn

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from agent_kit.types import Message
+
 
 def window_indices(roles: list[str], keep: int) -> list[int]:
     """
@@ -37,3 +39,22 @@ def window_indices(roles: list[str], keep: int) -> list[int]:
     if resume <= last_user:
         return list(range(last_user, n))
     return [last_user, *range(resume, n)]
+
+
+_THINKING_BLOCKS = frozenset({"thinking", "redacted_thinking"})
+
+
+def without_thinking(message: Message) -> Message:
+    """
+    The message without its Anthropic thinking blocks, for turns kept after older ones were cut.
+
+    A thinking block is bound to everything before it. Once earlier turns are gone, models with
+    preserved thinking reject the block with a 400 ("bound to a different conversation"), or read
+    reasoning about a history that no longer exists. Claude still reads the turn without it.
+    """
+    if message.native_provider != "anthropic" or not message.native_content:
+        return message
+    kept = [b for b in message.native_content if b.get("type") not in _THINKING_BLOCKS]
+    if len(kept) == len(message.native_content):
+        return message
+    return message.model_copy(update={"native_content": kept or None})

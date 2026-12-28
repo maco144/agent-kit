@@ -43,13 +43,21 @@ Common issues, their root causes, and how to resolve them.
 
 **Symptom:** A run raises `ResponseTruncatedError: anthropic response cut off at max_tokens (4096) mid the answer`, or `... mid a tool call`.
 
-**Root cause:** The model reached its output limit (`stop_reason: max_tokens` on Anthropic, `finish_reason: length` on OpenAI and Ollama). Its tool arguments or its answer are incomplete, so agent-kit stops rather than run a tool on partial input or report half an answer as a completed run. Thinking tokens count against the same limit, so adaptive thinking on Claude Opus 5 can use up the default 4096 before the answer starts.
+**Root cause:** The model reached its output limit (`stop_reason: max_tokens` on Anthropic, `finish_reason: length` on OpenAI and Ollama). Its tool arguments or its answer are incomplete, so agent-kit stops rather than run a tool on partial input or report half an answer as a completed run. Thinking tokens count against the same limit, so adaptive thinking on Claude Opus 5.6 (the default model, which always thinks) can use up the default 4096 before the answer starts.
 
 **Resolution:** Raise the per-turn limit — `AgentConfig(max_tokens_per_turn=16000)` — or lower the thinking effort (`AgentConfig(effort="low")`). The error is not retried: the same request would stop at the same place. The cut-off call is billed, so its cost (`exc.cost`) counts toward the run, the calling run's cap, and fleet budgets.
 
 A stream that closes before the provider finishes the message raises `ProviderError("... stream ended before ...")` instead. It is retried when no text had been yielded yet; after text has been streamed it propagates, since replaying would duplicate output.
 
 ---
+
+## 400 "bound to a different conversation"
+
+**Symptom:** a request to Claude Opus 5.6 (or another model with preserved thinking) fails with a 400 saying a thinking block `is bound to a different conversation`.
+
+**Root cause:** each thinking block is valid only while `system`, `tools` and every earlier message stay as they were when Claude produced it. agent-kit compacts on the server instead of cutting turns on these models, and removes the thinking of kept turns when it does cut (`memory_window`, or `context_budget_tokens` under 50,000). What is left is a change your code makes: registering or removing tools, changing `system_prompt`, editing the agent's memory, or alternating typed runs whose schema goes into the system prompt with untyped runs on one agent.
+
+**Fix:** keep tools and the system prompt the same for the whole conversation, or start a new conversation (`agent.memory.clear()`). See Anthropic's [prefix checks](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks).
 
 ## Audit integrity failure
 

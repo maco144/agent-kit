@@ -42,6 +42,7 @@ class FakeAnthropic:
         self.calls: list[dict[str, Any]] = []
         self._responses = list(responses)
         self.messages = NS(create=self._create)
+        self.beta = NS(messages=NS(create=self._create))  # beta calls carry a "betas" key
 
     async def _create(self, **kwargs: Any) -> NS:
         self.calls.append(kwargs)
@@ -719,7 +720,47 @@ async def test_openai_request_options():
 
 
 def test_anthropic_provider_defaults_to_the_current_model():
-    assert AnthropicProvider(api_key="test").config.default_model == "claude-opus-5"
+    assert AnthropicProvider(api_key="test").config.default_model == "claude-opus-5-6"
+
+
+async def test_default_requests_send_nothing_claude_opus_5_6_rejects():
+    """Opus 5.6 400s on disabled thinking, budget_tokens, forced tool_choice and sampling parameters."""
+    agent, fake = anthropic_agent(
+        [
+            anthropic_response([tool_use_block("toolu_1", "get_weather", {"city": "Oslo"})], "tool_use"),
+            anthropic_response([text_block("done")]),
+        ],
+        tools=[get_weather],
+    )
+    await agent.run("weather?")
+
+    assert [c["model"] for c in fake.calls] == ["claude-opus-5-6"] * 2
+    for call in fake.calls:
+        assert not {"thinking", "tool_choice", "temperature", "top_p", "top_k", "speed"} & call.keys()
+
+
+async def test_anthropic_structured_answer_is_the_last_text_block():
+    provider = AnthropicProvider(api_key="test")
+    answer = '{"city": "Oslo", "temp_c": 4}'
+    fake = FakeAnthropic([anthropic_response([text_block("Checked."), text_block(answer)])] * 2)
+    provider._client = fake  # type: ignore[assignment]
+
+    structured = await provider.complete(ASK, output_schema=WEATHER)
+    plain = await provider.complete(ASK)
+
+    assert structured.message_out.content == answer
+    assert WEATHER.parse(structured.message_out.content) == Weather(city="Oslo", temp_c=4)
+    assert plain.message_out.content == f"Checked. {answer}"
+
+
+async def test_anthropic_structured_tool_turn_keeps_all_its_text():
+    provider = AnthropicProvider(api_key="test")
+    blocks = [text_block("Looking."), text_block("Oslo first."), tool_use_block("toolu_1", "get_weather", {"city": "Oslo"})]
+    provider._client = FakeAnthropic([anthropic_response(blocks, "tool_use")])  # type: ignore[assignment]
+
+    turn = await provider.complete(ASK, output_schema=WEATHER)
+
+    assert turn.message_out.content == "Looking. Oslo first."
 
 
 # ---------------------------------------------------------------------------
@@ -755,7 +796,7 @@ async def test_anthropic_answer_cut_at_max_tokens_is_not_a_completed_run():
 async def test_anthropic_stream_that_ends_without_a_stop_reason_fails():
     provider = AnthropicProvider(api_key="test")
     cut = FakeAnthropicStream(["The answer"], anthropic_response([text_block("The answer")], None))  # type: ignore[arg-type]
-    provider._client = NS(messages=NS(stream=lambda **kw: cut))  # type: ignore[assignment]
+    provider._client = NS(beta=NS(messages=NS(stream=lambda **kw: cut)))  # type: ignore[assignment]
     with pytest.raises(ProviderError, match="ended before"):
         [c async for c in Agent(provider).stream("question")]
 
@@ -945,3 +986,15 @@ def test_openai_pro_models_are_not_priced_as_their_base_model(model, input_usd, 
     from agent_kit.providers import openai as openai_provider
 
     assert openai_provider._estimate_cost(model, 1_000_000, 1_000_000) == pytest.approx(input_usd + output_usd)
+
+
+def test_compaction_is_added_after_context_edits_passed_in_provider_options():
+    from agent_kit.providers.anthropic import _apply_options
+    from agent_kit.types import Compaction, RequestOptions
+
+    own = {"type": "clear_thinking_20251015"}
+    kwargs: dict[str, Any] = {}
+    options = RequestOptions(provider_options={"context_management": {"edits": [own]}},
+                             compaction=Compaction(trigger_tokens=60_000))
+    _apply_options(kwargs, options)
+    assert [e["type"] for e in kwargs["context_management"]["edits"]] == ["clear_thinking_20251015", "compact_20260112"]

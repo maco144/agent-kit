@@ -167,7 +167,7 @@ def endpoint(status_for_key: dict[str, int], calls: list[str]):
             response = NS(status_code=status, headers={}, request=None)
             raise anthropic.APIStatusError(f"HTTP {status}", response=response, body=None)
 
-        p._client = NS(messages=NS(create=create))  # type: ignore[assignment]
+        p._client = NS(messages=NS(create=create), beta=NS(messages=NS(create=create)))  # type: ignore[assignment]
         return p
 
     return provider
