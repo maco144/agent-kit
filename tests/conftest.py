@@ -11,7 +11,16 @@ import pytest
 from agent_kit.cloud.models import CloudEvent
 from agent_kit.cloud.reporter import CloudReporter
 from agent_kit.providers.base import ProviderConfig
+from agent_kit.reliability import reset_shared_breakers
 from agent_kit.types import CostSummary, Message, Turn
+
+
+@pytest.fixture(autouse=True)
+def _fresh_breakers():
+    """Breakers are shared per process; start each test without failures from the last."""
+    reset_shared_breakers()
+    yield
+    reset_shared_breakers()
 
 
 class MockProvider:

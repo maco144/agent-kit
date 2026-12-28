@@ -130,13 +130,17 @@ def test_garbage_token_counts_become_zero():
     ("claude-opus-4-8-20260101", (1_000_000, 0), 5.0),
     ("claude-sonnet-5", (0, 1_000_000), 10.0),
     ("claude-haiku-4-5", (1_000_000, 0), 1.0),
+    ("claude-opus-5-5", (1_000_000, 1_000_000), 24.0),
+    ("claude-fable-5-2", (0, 0, 1_000_000), 0.20),
     ("gpt-4o-mini", (1_000_000, 0), 0.15),
     ("gpt-4o", (1_000_000, 0), 2.5),
-    ("mystery-model", (1_000_000, 1_000_000), 0.0),
-    ("", (1_000_000, 1_000_000), 0.0),
+    ("mystery-model", (1_000_000, 1_000_000), None),
+    ("claude-opus-5-7", (1_000_000, 1_000_000), None),
+    ("", (1_000_000, 1_000_000), None),
 ])
 def test_pricing(model, args, usd):
-    assert estimate_cost(model, *args) == pytest.approx(usd)
+    cost = estimate_cost(model, *args)
+    assert cost is None if usd is None else cost == pytest.approx(usd)
 
 
 def test_pricing_cache_multipliers():

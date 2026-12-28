@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING, Any, AsyncIterator
 
 from agent_kit.exceptions import ProviderError, ResponseTruncatedError
 from agent_kit.providers.base import ProviderConfig
-from agent_kit.providers.pricing import cached_input_rate, lookup_rates
+from agent_kit.providers.claude_prices import cost_at
+from agent_kit.providers.pricing import anthropic_cost, anthropic_rates
 from agent_kit.types import CostSummary, Message, RequestOptions, ToolCall, ToolSchema, Turn
 
 if TYPE_CHECKING:
@@ -21,31 +22,6 @@ except ImportError as e:
     ) from e
 
 
-# USD per million tokens (input, output). Longest matching prefix wins.
-# Advisory — actual billing comes from the Anthropic console.
-_COST_TABLE: dict[str, tuple[float, float]] = {
-    "claude-fable-5":    (10.00, 50.00),
-    "claude-mythos-5":   (10.00, 50.00),
-    "claude-opus-5":     (5.00,  25.00),
-    "claude-opus-4-8":   (5.00,  25.00),
-    "claude-opus-4-7":   (5.00,  25.00),
-    "claude-opus-4-6":   (5.00,  25.00),
-    "claude-opus-4-5":   (5.00,  25.00),
-    "claude-opus-4":     (15.00, 75.00),  # Opus 4 / 4.1
-    "claude-sonnet-5":   (2.00,  10.00),
-    "claude-sonnet-4":   (3.00,  15.00),  # Sonnet 4 / 4.5 / 4.6
-    "claude-haiku-4-5":  (1.00,  5.00),
-    "claude-3-7-sonnet": (3.00,  15.00),
-    "claude-3-5-sonnet": (3.00,  15.00),
-    "claude-3-5-haiku":  (0.80,  4.00),
-    "claude-3-opus":     (15.00, 75.00),
-    "claude-3-haiku":    (0.25,  1.25),
-}
-
-# Cache reads bill at 0.1x input except where listed; 5-minute cache writes at 1.25x.
-_CACHE_READ_MULTIPLIER: dict[str, float] = {"claude-fable-5-1": 0.025}
-_CACHE_WRITE_MULTIPLIER = 1.25
-
 _DEFAULT_MODEL = "claude-opus-5"
 
 # Stop reasons that mean the output was cut off: a tool_use input or the answer is incomplete
@@ -55,28 +31,7 @@ _COMPACTION_BETA = "compact-2026-01-12"
 _CONTEXT_EDITING_BETA = "context-management-2025-06-27"
 
 
-def _estimate_cost(
-    model: str,
-    input_tokens: int,
-    output_tokens: int,
-    cache_read_tokens: int = 0,
-    cache_write_tokens: int = 0,
-) -> float:
-    rates = lookup_rates(_COST_TABLE, model)
-    if rates is None:
-        return 0.0
-    in_rate, out_rate = rates
-    read_rate = cached_input_rate(model)
-    if read_rate is None:
-        read_rate = in_rate * next(
-            (m for prefix, m in _CACHE_READ_MULTIPLIER.items() if model.startswith(prefix)), 0.1
-        )
-    return (
-        input_tokens * in_rate
-        + output_tokens * out_rate
-        + cache_read_tokens * read_rate
-        + cache_write_tokens * in_rate * _CACHE_WRITE_MULTIPLIER
-    ) / 1_000_000
+_estimate_cost = anthropic_cost
 
 
 def _check_complete(response: Any, max_tokens: int, cost: CostSummary) -> None:
@@ -258,15 +213,16 @@ def _turn_from_response(
 
     input_tokens, output_tokens = total("input_tokens"), total("output_tokens")
     cache_read, cache_write = total("cache_read_input_tokens"), total("cache_creation_input_tokens")
+    rates = anthropic_rates(model, input_tokens + cache_read + cache_write)
     cost = CostSummary(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         cache_read_tokens=cache_read,
         cache_write_tokens=cache_write,
         total_tokens=input_tokens + output_tokens + cache_read + cache_write,
-        cost_usd=_estimate_cost(model, input_tokens, output_tokens, cache_read, cache_write),
+        cost_usd=cost_at(rates, input_tokens, output_tokens, cache_read, cache_write) if rates else 0.0,
         model=model,
-        priced=lookup_rates(_COST_TABLE, model) is not None,
+        priced=rates is not None,
     )
     context_events: list[dict[str, Any]] = [
         {
@@ -341,9 +297,8 @@ class AnthropicProvider:
     def max_call_cost(self, model: str | None, prompt_tokens: int, max_tokens: int) -> float | None:
         """The most one call can cost: the whole prompt written to the cache and the output limit used up."""
         resolved_model = model or self.config.default_model
-        if lookup_rates(_COST_TABLE, resolved_model) is None:
-            return None
-        return _estimate_cost(resolved_model, 0, max_tokens, cache_write_tokens=prompt_tokens)
+        rates = anthropic_rates(resolved_model, prompt_tokens)
+        return None if rates is None else cost_at(rates, 0, max_tokens, 0, prompt_tokens)
 
     def _request(
         self,
@@ -395,7 +350,7 @@ class AnthropicProvider:
             else:
                 response = await self._client.messages.create(**call_kwargs)
         except anthropic.APIError as exc:
-            raise ProviderError(f"Anthropic API error: {exc}") from exc
+            raise ProviderError(f"Anthropic API error: {exc}", getattr(exc, "status_code", None)) from exc
 
         turn = _turn_from_response(
             response, messages, resolved_model, int((time.monotonic() - t0) * 1000)
@@ -429,7 +384,7 @@ class AnthropicProvider:
                     yield text
                 final = await stream.get_final_message()
         except anthropic.APIError as exc:
-            raise ProviderError(f"Anthropic stream error: {exc}") from exc
+            raise ProviderError(f"Anthropic stream error: {exc}", getattr(exc, "status_code", None)) from exc
 
         if getattr(final, "stop_reason", None) is None:  # the connection closed before message_stop
             raise ProviderError("Anthropic stream ended before the message finished")

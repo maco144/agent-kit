@@ -8,6 +8,7 @@ see OTLP runs like any other. See specs/08-otlp-ingest.md for the lifecycle.
 
 from __future__ import annotations
 
+import logging
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -26,6 +27,9 @@ from app.otlp.normalize import GenAISpan, normalize
 from app.otlp.pricing import estimate_cost
 from app.routers.ingest import _process_event, book_earlier_days, lock_active_run, record_activity, rename_run
 from app.runs import find_active_run, find_run
+
+logger = logging.getLogger("agentkit.cloud.otlp")
+_warned_unpriced: set[str] = set()
 
 IDLE_TIMEOUT = timedelta(minutes=5)
 
@@ -183,11 +187,14 @@ async def _apply_span(
     if await _event_exists(run.org_id, event_id, db):
         return False
 
-    cost = (
+    priced_cost = (
         estimate_cost(span.model, span.input_tokens, span.output_tokens, span.cache_read_tokens, span.cache_write_tokens)
         if span.kind == "llm"
         else 0.0
     )
+    if priced_cost is None:
+        _warn_unpriced(span.model)
+    cost = priced_cost or 0.0
     if cache is not None:  # before the audit event: requests locking the two rows in another order would deadlock
         await record_activity(cache, now, db)
     db.add(
@@ -206,6 +213,16 @@ async def _apply_span(
     if span.kind == "llm":
         if not cache.model and span.model:
             cache.model = span.model
+        turn: dict[str, Any] = {
+            "turn_index": cache.turns_so_far,
+            "input_tokens": span.input_tokens,
+            "output_tokens": span.output_tokens,
+            "cost_usd": cost,
+            "duration_ms": span.duration_ms,
+            "tool_names": [],
+        }
+        if priced_cost is None:
+            turn["priced"] = False  # cost_usd is 0.0 because the model's price is unknown
         await _process_event(
             {
                 "event_id": _event_id(run.run_id, f"{span.raw.span_id}:turn"),
@@ -214,14 +231,7 @@ async def _apply_span(
                 "agent_name": cache.agent_name,
                 "project": cache.project,
                 "occurred_at": _timestamp(span.raw.end_ns).isoformat(),
-                "payload": {
-                    "turn_index": cache.turns_so_far,
-                    "input_tokens": span.input_tokens,
-                    "output_tokens": span.output_tokens,
-                    "cost_usd": cost,
-                    "duration_ms": span.duration_ms,
-                    "tool_names": [],
-                },
+                "payload": turn,
             },
             run.org_id,
             db,
@@ -360,6 +370,13 @@ def _actor(span: GenAISpan) -> str:
     if span.kind == "llm":
         return span.model or "llm"
     return span.name or span.kind
+
+
+def _warn_unpriced(model: str) -> None:
+    """Log one warning per model with no price: its spans are recorded at $0.00 and marked unpriced."""
+    if model not in _warned_unpriced:
+        _warned_unpriced.add(model)
+        logger.warning("No price for model %r; its calls are recorded as unpriced at $0.00", model)
 
 
 def _audit_payload(span: GenAISpan, cost: float) -> dict[str, Any]:
