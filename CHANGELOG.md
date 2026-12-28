@@ -5,7 +5,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 
 ## [Unreleased]
 
-## [0.6.0] — not yet released
+## [0.6.0] — 2026-12-28
 
 **Upgrading:** to stay on the old model, pass it: `AnthropicProvider(default_model="claude-opus-5")`. Code that already passes `default_model=` or `model=` is not affected. Organizations with zero data retention must do this (or choose another model they may use), because Claude Opus 5.6 needs 30-day retention and answers every request with a 400 otherwise.
 
