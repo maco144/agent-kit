@@ -630,6 +630,49 @@ def test_a_call_that_may_compact_is_bounded_by_two_calls(compaction):
     assert loop._max_call_cost("", [], long, None) == pytest.approx(2 * bound)
 
 
+def test_reported_tokens_bound_what_the_last_call_read():
+    """60K bytes that the provider counted as 40K tokens do not reach a 60K trigger; a cut or a summary does."""
+    config = AgentConfig(max_run_cost_usd=100.0, context_budget_tokens=60_000)
+    provider = AnthropicProvider(api_key="test")
+    loop = Agent(provider, config=config)._make_loop()
+    sent = [Message(role="user", content="x" * 30_000), Message(role="assistant", content="y" * 30_000)]
+    loop._last_prompt_tokens, loop._last_read_bound = 40_000, max_prompt_tokens("", [], sent)
+    loop._last_read = ("", [], None, sent)
+    added = [*sent, Message(role="user", content="z" * 1_000)]
+    assert max_prompt_tokens("", [], added) >= 60_000
+
+    assert loop._max_tokens("", [], added, None) == 4096
+    assert loop._max_call_cost("", [], added, None) == provider.max_call_cost(None, max_prompt_tokens("", [], added), 4096)
+    cut = [Message(role="user", content="w" * 61_000), *added[1:]]
+    assert loop._max_tokens("", [], cut, None) == 16_000  # what came before changed: only bytes bound it
+    summary = Message(role="assistant", content="", native_provider="anthropic",
+                      native_content=[{"type": "compaction", "content": "s" * 61_000}])
+    assert loop._max_tokens("", [], [*added, summary], None) == 16_000
+    assert loop._max_tokens("", [], [*added, Message(role="user", content="z" * 20_000)], None) == 16_000
+    assert loop._max_tokens("other instructions", [], added, None) == 16_000
+
+
+async def test_a_run_bounds_the_next_call_by_the_tokens_reported():
+    """The first call reads 61K bytes, reported as 40K tokens: the second keeps the default output limit."""
+
+    class Counting(Looping):
+        def __init__(self) -> None:
+            super().__init__(Meter())
+            self.limits: list[int] = []
+
+        async def complete(self, messages: list[Message], **kw: Any) -> Turn:
+            self.limits.append(kw["max_tokens"])
+            if len(self.limits) == 2:
+                return Turn(message_out=Message(role="assistant", content="done"), cost=CostSummary(model="mock"))
+            turn = await super().complete(messages, **kw)
+            return turn.model_copy(update={"cost": CostSummary(input_tokens=40_000, model="mock")})
+
+    provider = Counting()
+    agent = Agent(provider, tools=[noop], config=AgentConfig(compaction=Compaction(trigger_tokens=60_000)))
+    await agent.run("x" * 61_000)
+    assert provider.limits == [16_000, 4096]
+
+
 def test_a_call_that_may_compact_is_priced_at_the_tier_of_both_calls():
     """claude-haiku-5-5 bills above 100K input at higher rates; the summary and the answer add up."""
     config = AgentConfig(max_run_cost_usd=100.0, context_budget_tokens=60_000, model="claude-haiku-5-5")

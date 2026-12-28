@@ -157,6 +157,9 @@ class AgentLoop:
         self._turn_max_tokens = max_tokens_per_turn  # the next call's output limit
         self._last_prompt_tokens = 0  # prompt tokens the provider reported for the previous call
         self._last_prompt_chars = 0  # characters sent in that call
+        # What that call read (system, tools, schema, messages from the last summary on), and its byte bound
+        self._last_read: tuple[Any, ...] = ()
+        self._last_read_bound = 0
         self._run_id = ""
         self._context: dict[str, Any] = {}
         self._pending_stop: RunStoppedByHookError | None = None
@@ -400,6 +403,10 @@ class AgentLoop:
                         self._last_prompt_tokens = (
                             turn.cost.input_tokens + turn.cost.cache_read_tokens + turn.cost.cache_write_tokens
                         )
+                        read = since_last_compaction(messages)
+                        sent_spec = spec if native else None
+                        self._last_read = (system, tool_schemas, sent_spec and sent_spec.json_schema, read)
+                        self._last_read_bound = self._read_bound(system, tool_schemas, read, sent_spec)
                         self._audit_context_events(turn_count, turn)
 
                         await self._record_call(turn)
@@ -770,7 +777,23 @@ class AgentLoop:
         if compaction is None:
             return False
         read = since_last_compaction(messages)
-        return max_prompt_tokens(system, tools, read, spec.json_schema if spec else None) >= compaction.trigger_tokens
+        bound = self._read_bound(system, tools, read, spec)
+        # Reported tokens are exact for what the last call read; only what was added since is bounded by bytes.
+        # A cut history, a new summary, other instructions or server-side context edits change what came
+        # before, so the byte bound stays.
+        if (
+            self._last_prompt_tokens
+            and self._last_read
+            and "context_management" not in self._request_options.provider_options
+            and self._last_read[:3] == (system, tools, spec and spec.json_schema)
+            and read[: len(self._last_read[3])] == self._last_read[3]
+        ):
+            bound += min(0, self._last_prompt_tokens - self._last_read_bound)
+        return bound >= compaction.trigger_tokens
+
+    @staticmethod
+    def _read_bound(system: str, tools: list[ToolSchema], read: list[Message], spec: OutputSpec[Any] | None) -> int:
+        return max_prompt_tokens(system, tools, read, spec.json_schema if spec else None)
 
     def _max_tokens(
         self, system: str, tools: list[ToolSchema], messages: list[Message], spec: OutputSpec[Any] | None
