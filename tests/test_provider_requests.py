@@ -986,3 +986,15 @@ def test_openai_pro_models_are_not_priced_as_their_base_model(model, input_usd, 
     from agent_kit.providers import openai as openai_provider
 
     assert openai_provider._estimate_cost(model, 1_000_000, 1_000_000) == pytest.approx(input_usd + output_usd)
+
+
+def test_compaction_is_added_after_context_edits_passed_in_provider_options():
+    from agent_kit.providers.anthropic import _apply_options
+    from agent_kit.types import Compaction, RequestOptions
+
+    own = {"type": "clear_thinking_20251015"}
+    kwargs: dict[str, Any] = {}
+    options = RequestOptions(provider_options={"context_management": {"edits": [own]}},
+                             compaction=Compaction(trigger_tokens=60_000))
+    _apply_options(kwargs, options)
+    assert [e["type"] for e in kwargs["context_management"]["edits"]] == ["clear_thinking_20251015", "compact_20260112"]

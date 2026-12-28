@@ -162,11 +162,21 @@ async def test_tools_and_system_prompt_stay_the_same_across_a_long_run():
         ("claude-opus-5-6", True),
         ("us.anthropic.claude-opus-5-6-v1:0", True),
         ("claude-sonnet-5-5@20260101", True),
+        ("claude-opus-5-6[1m]", True),
+        ("claude-sonnet-5-6-latest", True),
         ("claude-opus-5", False),
         ("claude-opus-5-60", False),
+        ("claude-opus-5[1m]", False),
     ],
 )
 def test_models_that_check_history(model, checked):
     from agent_kit.providers.claude_models import checks_thinking_prefix
 
     assert checks_thinking_prefix(model) is checked
+
+
+def test_context_management_passed_by_the_caller_is_kept_and_not_compacted_by_default():
+    own = {"edits": [{"type": "clear_thinking_20251015"}]}
+    config = AgentConfig(provider_options={"context_management": own})
+    loop = Agent(AnthropicProvider(api_key="test"), config=config)._make_loop()
+    assert loop._request_options.compaction is None  # the caller's edits are sent as given

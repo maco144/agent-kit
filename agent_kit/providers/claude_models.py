@@ -26,5 +26,11 @@ COMPACTION_MIN_MAX_TOKENS = 16_000  # max_tokens also caps the summary; below th
 
 
 def checks_thinking_prefix(model: str) -> bool:
-    """True for a model with preserved thinking: a bare id, or a platform id with a prefix or a version suffix."""
-    return any(re.search(rf"(^|\.){re.escape(m)}($|@|-v\d|-\d{{8}})", model) for m in PREFIX_CHECKED_MODELS)
+    """True for a model with preserved thinking: a bare id, or a platform id with a prefix or a version suffix.
+
+    A context-window tag such as ``[1m]`` and a ``-latest`` alias count too, as in ``price_key``.
+    """
+    model = re.sub(r"\[[^\]]*\]$", "", model)
+    return any(
+        re.search(rf"(^|\.){re.escape(m)}($|@|-v\d|-\d{{8}}|-latest$)", model) for m in PREFIX_CHECKED_MODELS
+    )

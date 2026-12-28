@@ -183,8 +183,9 @@ def _apply_options(call_kwargs: dict[str, Any], options: RequestOptions | None) 
             compact["instructions"] = options.compaction.instructions
         edits.append(compact)
         betas.add(_COMPACTION_BETA)
-    if edits:
-        call_kwargs["context_management"] = {"edits": edits}
+    if edits:  # after any edits passed in provider_options
+        passed = call_kwargs.get("context_management") or {}
+        call_kwargs["context_management"] = {**passed, "edits": [*(passed.get("edits") or []), *edits]}
     return sorted(betas)
 
 

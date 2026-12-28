@@ -630,6 +630,20 @@ def test_a_call_that_may_compact_is_bounded_by_two_calls(compaction):
     assert loop._max_call_cost("", [], long, None) == pytest.approx(2 * bound)
 
 
+def test_a_call_that_may_compact_is_priced_at_the_tier_of_both_calls():
+    """claude-haiku-5-5 bills above 100K input at higher rates; the summary and the answer add up."""
+    config = AgentConfig(max_run_cost_usd=100.0, context_budget_tokens=60_000, model="claude-haiku-5-5")
+    provider = AnthropicProvider(api_key="test")
+    loop = Agent(provider, config=config)._make_loop()
+    long = [Message(role="user", content="x" * 60_000)]
+    prompt = max_prompt_tokens("", [], long)
+    assert prompt < 100_000 < 2 * prompt
+    assert loop._max_call_cost("", [], long, None) == pytest.approx(
+        provider.max_call_cost("claude-haiku-5-5", 2 * prompt, 2 * loop._turn_max_tokens)
+    )
+    assert loop._max_call_cost("", [], long, None) > 2 * provider.max_call_cost("claude-haiku-5-5", prompt, loop._turn_max_tokens)
+
+
 def test_events_queued_for_the_server_are_tracked():
     reporter = CloudReporter(api_key="akt_test", base_url="https://cloud.test", max_queue_size=1)
     kept, dropped = (CloudEvent(event_type="run_start", run_id="r", agent_name="a", project="p") for _ in range(2))

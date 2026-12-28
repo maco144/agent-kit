@@ -754,6 +754,8 @@ class AgentLoop:
         budget = self._context_budget_tokens
         if options.compaction is not None or budget is None or budget < COMPACTION_MIN_TRIGGER_TOKENS:
             return options
+        if "context_management" in options.provider_options:  # the caller manages context on the server
+            return options
         if self._provider.name() != "anthropic" or not getattr(self._provider, "supports_request_options", False):
             return options
         if not checks_thinking_prefix(self._model or self._provider.config.default_model):
@@ -852,10 +854,10 @@ class AgentLoop:
         if price is None or self._request_options.provider_options:
             return None
         prompt_tokens = max_prompt_tokens(system, tools, messages, spec.json_schema if spec else None)
-        bound: float | None = price(self._model, prompt_tokens, self._turn_max_tokens)
-        if bound is not None and self._may_compact(system, tools, messages, spec):
-            # Compaction adds one call over the whole prompt; the answer then reads less than that prompt
-            bound *= 2
+        calls = 2 if self._may_compact(system, tools, messages, spec) else 1
+        # Compaction adds one call over the whole prompt; the answer then reads less than that prompt.
+        # Both are billed at the rate tier of their summed input, so price them as one call of twice the size.
+        bound: float | None = price(self._model, calls * prompt_tokens, calls * self._turn_max_tokens)
         return bound
 
     async def _record_call(self, turn: Turn) -> None:
