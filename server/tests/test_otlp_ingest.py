@@ -21,37 +21,16 @@ from app.models import (
 )
 from app.otlp.assembler import IDLE_TIMEOUT, assemble, run_id_for_trace
 from app.otlp.decode import JSON, PROTOBUF, decode_request
-from tests.otlp_helpers import SpanSpec, json_body, new_trace_id, protobuf_body, recent_ns
-
-RESOURCE = {"service.name": "support-svc", "agentkit.project": "otlp"}
-
-
-async def post(client, spans, content_type=PROTOBUF, resource=RESOURCE):
-    body = protobuf_body(spans, resource) if content_type == PROTOBUF else json_body(spans, resource)
-    return await client.post("/v1/traces", content=body, headers={"Content-Type": content_type})
-
-
-def agent_trace(trace_id: str, *, tool_error: bool = False, root_error: bool = False) -> list[SpanSpec]:
-    now = recent_ns()
-    root = SpanSpec(trace_id, "POST /chat", {"http.method": "POST"}, start_ns=now, duration_ms=900, error=root_error)
-    agent = SpanSpec(trace_id, "invoke_agent support",
-                     {"gen_ai.operation.name": "invoke_agent", "gen_ai.agent.name": "support"},
-                     parent=root.span_id, start_ns=now + 1_000, duration_ms=800)
-    chat1 = SpanSpec(trace_id, "chat claude-opus-5",
-                     {"gen_ai.operation.name": "chat", "gen_ai.request.model": "claude-opus-5",
-                      "gen_ai.usage.input_tokens": 2000, "gen_ai.usage.output_tokens": 100,
-                      "gen_ai.usage.cache_read.input_tokens": 1000,
-                      "gen_ai.input.messages": "SECRET PROMPT"},
-                     parent=agent.span_id, start_ns=now + 2_000, duration_ms=300)
-    tool = SpanSpec(trace_id, "execute_tool lookup_order",
-                    {"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "lookup_order",
-                     "gen_ai.tool.call.id": "call_1", "gen_ai.tool.call.arguments": "SECRET ARGS"},
-                    parent=agent.span_id, start_ns=now + 400_000_000, duration_ms=50, error=tool_error)
-    chat2 = SpanSpec(trace_id, "chat claude-opus-5",
-                     {"gen_ai.operation.name": "chat", "gen_ai.request.model": "claude-opus-5",
-                      "gen_ai.usage.input_tokens": 500, "gen_ai.usage.output_tokens": 40},
-                     parent=agent.span_id, start_ns=now + 500_000_000, duration_ms=200)
-    return [root, agent, chat1, tool, chat2]
+from tests.otlp_helpers import (
+    RESOURCE,
+    SpanSpec,
+    agent_trace,
+    json_body,
+    new_trace_id,
+    post,
+    protobuf_body,
+    recent_ns,
+)
 
 
 async def get_run(db, trace_id) -> AuditRun | None:

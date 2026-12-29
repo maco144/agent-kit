@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib
 import io
 import json
+import sys
+import types
 import uuid
 import zipfile
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
@@ -20,6 +24,7 @@ from app.compliance import signing
 from app.compliance.retention import effective_retention, purge_expired, receipt_fields
 from app.models import AuditEvent, AuditRun, DeletionReceipt, LegalHold, Organization, SigningKey
 from tests.conftest import new_org
+from tests.otlp_helpers import agent_trace, new_trace_id, post
 
 
 def verify_sig(public_key_b64: str, signature_b64: str, data: bytes) -> None:
@@ -315,6 +320,54 @@ async def test_export_bundle_is_signed_and_self_consistent(client, db, org_and_k
 
     scoped = open_bundle((await client.get("/v1/compliance/export", params={**params, "project": "prod"})).content)
     assert [r["run_id"] for r in jsonl(scoped["runs.jsonl"])] == [in_range[0].run_id]
+
+
+def offline_verifier() -> types.ModuleType:
+    """
+    This repo's agent_kit.compliance, the verifier an outsider runs. Loaded without agent_kit/__init__.py,
+    which imports the Anthropic SDK the server does not install.
+    """
+    if "agent_kit" not in sys.modules:
+        package = types.ModuleType("agent_kit")
+        package.__path__ = [str(Path(__file__).resolve().parents[2] / "agent_kit")]
+        sys.modules["agent_kit"] = package
+    module = importlib.import_module("agent_kit.compliance")
+    assert Path(module.__file__).resolve().parents[1] == Path(__file__).resolve().parents[2], module.__file__
+    return module
+
+
+async def test_a_run_reported_over_otlp_exports_and_verifies_offline(client, db, org_and_key, tmp_path):
+    verifier = offline_verifier()
+    trace_id = new_trace_id()
+    assert (await post(client, agent_trace(trace_id))).status_code == 200
+    now = datetime.utcnow()
+    resp = await client.get("/v1/compliance/export", params={"from": (now - timedelta(hours=1)).isoformat(), "to": (now + timedelta(minutes=1)).isoformat()})
+    keys_path = tmp_path / "keys.json"
+    keys_path.write_bytes((await client.get("/.well-known/agentkit-signing-keys")).content)
+    keys = verifier.load_public_keys(str(keys_path))
+
+    files = open_bundle(resp.content)
+    assert [r["chain_origin"] for r in jsonl(files["runs.jsonl"])] == ["ingest"]
+    origins = json.loads(files["manifest.json"])["chain_origins"]
+    assert (origins["ingest"]["runs"], origins["client"]["runs"]) == (1, 0)
+    assert "not that they are what the agent did" in origins["ingest"]["meaning"]
+
+    bundle_path = tmp_path / "bundle.zip"
+    bundle_path.write_bytes(resp.content)
+    report = verifier.verify_bundle(bundle_path, keys)
+    assert report.ok, report.errors
+    assert (report.runs_total, report.runs_verified, report.runs_reported) == (1, 1, 1)
+
+    events = jsonl(files["events.jsonl"])
+    events[1]["actor"] = "someone-else"
+    edited = {**files, "events.jsonl": "".join(json.dumps(e) + "\n" for e in events).encode()}
+    with zipfile.ZipFile(bundle_path, "w") as zf:
+        for name, content in edited.items():
+            zf.writestr(name, content)
+    report = verifier.verify_bundle(bundle_path, keys)
+    assert not report.ok and report.runs_verified == 0
+    assert any("events.jsonl sha256" in e for e in report.errors), report.errors
+    assert any("chain broken at seq 1" in e for e in report.errors), report.errors
 
 
 async def test_export_reports_a_tampered_stored_chain(client, db, org_and_key):

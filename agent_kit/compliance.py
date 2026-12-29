@@ -6,7 +6,9 @@ Verify agent-kit evidence bundles offline.
     report = verify_bundle("agentkit-evidence-2026-09-01-2026-10-01.zip", keys)
 
 Checks the manifest signature, every file's SHA-256, every run's hash chain, and every
-deletion receipt's signature. Requires ``pip install agent-kit-ai[compliance]``.
+deletion receipt's signature. Runs with ``chain_origin: "ingest"`` were reported over
+OpenTelemetry by agents built elsewhere and chained when they arrived: their chains prove the
+events are unchanged since then, not that they are what the agent did (``runs_reported``). Requires ``pip install agent-kit-ai[compliance]``.
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ import base64
 import hashlib
 import json
 import zipfile
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -41,6 +44,7 @@ class BundleReport:
     runs_total: int = 0
     runs_verified: int = 0
     runs_weak: int = 0  # verified, but as v1 chains: their hashes leave out actor and event_id
+    runs_reported: int = 0  # verified, but chained by agent-kit Cloud from OpenTelemetry spans, not recorded by the SDK
     deletions_total: int = 0
     deletions_verified: int = 0
     errors: list[str] = field(default_factory=list)
@@ -130,8 +134,14 @@ def verify_bundle(path: str | Path, public_keys: dict[str, bytes]) -> BundleRepo
         if problem is None:
             report.runs_verified += 1
             report.runs_weak += chain_version(events[0]["prev_root"]) == 1
+            report.runs_reported += run.get("chain_origin", "client") != "client"  # unknown origins count as reported
         else:
             report.errors.append(f"run {run['run_id']}: chain {problem}")
+
+    claimed = {o: v.get("runs") for o, v in manifest.get("chain_origins", {}).items() if v.get("runs")}
+    found = dict(Counter(str(run.get("chain_origin", "client")) for run in runs))
+    if "chain_origins" in manifest and claimed != found:
+        report.errors.append(f"manifest chain_origins {claimed} do not match runs.jsonl {found}")
 
     receipts = _jsonl(contents.get("deletions.jsonl", b""))
     report.deletions_total = len(receipts)

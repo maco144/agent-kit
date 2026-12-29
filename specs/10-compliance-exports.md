@@ -108,11 +108,18 @@ Runs in scope: org's `audit_runs` with `started_at` (else `created_at`) in `[fro
   "scope": {"from": "…", "to": "…", "project": null, "agent_name": null},
   "retention": {"audit_retention_days": 2555, "source": "override"},
   "legal_holds": [{"id": "…", "project": "claims", "run_id": null, "reason": "…", "created_at": "…"}],
+  "chain_origins": {"client": {"runs": 130, "meaning": "Recorded by the agent-kit SDK …"}, "ingest": {"runs": 12, "meaning": "Reported … over OpenTelemetry …"}},
   "counts": {"runs": 142, "events": 2210, "deletions": 3},
   "files": {"runs.jsonl": "<sha256>", "events.jsonl": "<sha256>", "verification.json": "<sha256>", "deletions.jsonl": "<sha256>"},
   "signing": {"kid": "ak-…", "alg": "Ed25519", "keys_url": "/.well-known/agentkit-signing-keys"}
 }
 ```
+
+`chain_origins` states, inside what is signed, what each run's `chain_origin` proves: `client` chains were
+built by the SDK as events happened; `ingest` chains were built by the server from OpenTelemetry spans when
+they arrived, so they prove the record is unchanged since receipt, not that the agent reported truly. The
+verifier checks these counts against `runs.jsonl`, counts verified runs of any origin but `client` as
+`runs_reported`, and `agent-kit verify` prints that count.
 
 ### Retention — `app/compliance/retention.py`
 

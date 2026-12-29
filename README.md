@@ -76,7 +76,7 @@ trusted. agent-kit produces that evidence as a by-product of running the agent:
 | Who or what could act, and what was blocked? (SOC 2 CC6 — logical access) | Allowlists, policy hooks, and approval decisions, each recorded in the audit chain |
 | How do you detect anomalies? (SOC 2 CC7.2 — monitoring) | Fleet metrics; circuit breaker, error-rate, cost, budget, and flagged-tool-output alerts |
 | How do you evaluate and respond to incidents? (SOC 2 CC7.3–CC7.4) | Alert firings with acknowledgement history, and a per-run audit trail to investigate from |
-| Can the logs be trusted and handed over? (EU AI Act record-keeping, SOC 2 evidence requests) | Hash-chained audit verified server-side; signed evidence bundles verifiable offline |
+| Can the logs be trusted and handed over? (EU AI Act record-keeping, SOC 2 evidence requests) | Hash-chained audit verified server-side; signed evidence bundles verifiable offline, which say which runs the SDK recorded and which an agent built elsewhere only reported over OpenTelemetry |
 | How long is data kept, and how is it disposed of? (SOC 2 C1.2) | Retention policies, legal holds, and signed deletion receipts |
 
 agent-kit doesn't make an organization SOC 2 or EU AI Act compliant, and agent-kit Cloud has no SOC 2 report of
@@ -277,14 +277,14 @@ agent = Agent(
         retry_policy=RetryPolicyConfig(max_attempts=3),
         circuit_breaker=CircuitBreakerConfig(failure_threshold=5, recovery_timeout_s=30),
         tracer=AgentTracer(backend="console"),
-        cloud=reporter,  # optional — ships events to fleet dashboard
+        cloud=reporter,  # optional — ships events to agent-kit Cloud
     ),
 )
 ```
 
 ```
 $ python examples/cloud_monitored.py
-Cloud reporting: ENABLED (events → fleet dashboard)
+Cloud reporting: ENABLED (events → agent-kit Cloud)
 
 Agent: Agent(provider='anthropic', tools=['get_weather', 'top_hn_story', 'country_facts'], model='claude-sonnet-4-20250514')
 ============================================================
@@ -318,7 +318,7 @@ Tokens: 1,847
 Audit hash: f7a2e19c830d...
 Trace ID: 4c91b7a3-8e2f-4d1a-b3c9-7f2e1a3d5b8c
 
-Events shipped to agent-kit Cloud. View at your fleet dashboard.
+Events shipped to agent-kit Cloud. Query them with GET /v1/metrics/runs.
 ```
 
 ---
@@ -832,7 +832,7 @@ million input / output tokens, longest prefix wins). Ollama models are free and 
 ### Already on another harness?
 
 Keep it. Adapters report Claude Agent SDK and OpenAI Agents SDK runs — turns, tool calls,
-subagents, handoffs, guardrails, cost — to the same audit trail, fleet dashboard, and alerts. The
+subagents, handoffs, guardrails, cost — to the same audit trail, fleet metrics API, and alerts. The
 audit chain is built on your machine, and nothing changes on the server:
 
 ```python
