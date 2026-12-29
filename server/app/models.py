@@ -450,3 +450,40 @@ class CloudEventLog(Base):
         Index("ix_cloud_event_log_org_run", "org_id", "run_id"),
         Index("ix_cloud_event_log_org_type", "org_id", "event_type"),
     )
+
+
+class RunCount(Base):
+    """
+    A run's events since it last counted toward its org's month. A run counts again in a new month and after
+    plans.EVENTS_PER_RUN events. See app/plans.py.
+    """
+    __tablename__ = "run_counts"
+
+    org_id: Mapped[str] = mapped_column(String(36), ForeignKey("organizations.id"), primary_key=True)
+    run_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    month: Mapped[str | None] = mapped_column(String(7), nullable=True)  # when it last counted; None: never
+    events: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    finishing: Mapped[int] = mapped_column(Integer, nullable=False, default=0)  # finishing events let in uncounted
+
+
+# ---------------------------------------------------------------------------
+# Billing (app/billing.py). Never read from organizations.plan_metadata, which an admin key can write.
+# ---------------------------------------------------------------------------
+
+
+class BillingAccount(Base):
+    """One org's Square checkout and subscription: Square's ids, dates and the state worked out from them."""
+    __tablename__ = "billing_accounts"
+
+    org_id: Mapped[str] = mapped_column(String(36), ForeignKey("organizations.id"), primary_key=True)
+    record: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=_now, onupdate=_now)
+
+
+class BillingPayment(Base):
+    """A Square payment that counted for an org. The primary key lets a payment count once, for one org."""
+    __tablename__ = "billing_payments"
+
+    payment_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    org_id: Mapped[str] = mapped_column(String(36), ForeignKey("organizations.id"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=_now)

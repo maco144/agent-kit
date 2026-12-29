@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 
 class IngestResponse(BaseModel):
     accepted: int
-    refused: int = 0  # events of new runs over the org's monthly run limit (app/plans.py)
+    refused: int = 0  # events of runs that cannot count under the org's monthly run limit (app/plans.py)
     message: str = "ok"
 
 

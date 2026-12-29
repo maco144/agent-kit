@@ -47,7 +47,7 @@ def run_id_for_trace(trace_id: str) -> str:
 class AssembleResult:
     runs_started: list[str] = field(default_factory=list)
     runs_finished: list[str] = field(default_factory=list)
-    spans_refused: int = 0  # of new runs over the monthly run limit (app/plans.py)
+    spans_refused: int = 0  # of runs that cannot count under the monthly run limit (app/plans.py)
 
 
 async def assemble(
@@ -85,7 +85,7 @@ async def _apply_trace(
     result: AssembleResult,
     limit: int | None = None,
 ) -> list[Message]:
-    """Returns the messages of the alerts it recorded. A new run over the org's monthly limit is left out."""
+    """Returns the messages of the alerts it recorded. A run that cannot count under the org's monthly limit is left out (app/plans.py)."""
     run_id = run_id_for_trace(trace_id)
     normalized = [(span, normalize(span)) for span in spans]
     genai = [g for _, g in normalized if g is not None]
@@ -93,8 +93,10 @@ async def _apply_trace(
     run = await find_run(org_id, run_id, db)
     if run is None and not genai:
         return []
-    if run is None and await admit({"run_id": run_id}, org_id, limit, db) == REFUSED:
+    ends = "run_complete" if any(not span.parent_span_id for span in spans) else "span"
+    if await admit({"run_id": run_id, "event_type": ends}, org_id, limit, db, events=len(spans)) == REFUSED:
         result.spans_refused += len(spans)
+        await db.commit()  # releases the run's and the org's counter rows
         return []
     cache = await find_active_run(org_id, run_id, db) if run is not None else None
 

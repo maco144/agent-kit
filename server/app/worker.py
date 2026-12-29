@@ -20,7 +20,8 @@ CYCLE_SECONDS = 60.0
 
 
 async def run_cycle() -> None:
-    """One pass: evaluate alert rules, then budgets, then purge expired audit data."""
+    """One pass: evaluate alert rules, then budgets, purge expired audit data, then follow Square when billing is on."""
+    from app import billing
     from app.alerting.evaluator import evaluate_all_rules
     from app.budgets import evaluate_all_budgets, retry_unsent_alerts
     from app.compliance.retention import purge_expired
@@ -32,6 +33,7 @@ async def run_cycle() -> None:
         await db.commit()
         await retry_unsent_alerts(db)  # commits around each message
         await purge_expired(db)  # commits per org
+        await billing.tick(db)  # commits per org; does nothing without the SQUARE_* settings
 
 
 async def run_forever(cycle_seconds: float = CYCLE_SECONDS) -> None:

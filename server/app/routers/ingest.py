@@ -39,7 +39,7 @@ from app.models import (
     CloudEventLog,
     Organization,
 )
-from app.plans import COUNTED, REFUSED, admit, run_limit
+from app.plans import REFUSED, SEEN, admit, run_limit
 from app.runs import find_active_run, find_run
 from app.schemas import IngestResponse
 from app.timestamps import parse_utc_or_now
@@ -100,17 +100,19 @@ async def ingest_events(
     for raw in raw_events:
         try:
             # A savepoint per event: a failed flush rolls back only that event, not the whole batch
+            holds_shared_rows, messages = False, []
             async with db.begin_nested():
                 admitted = await admit(raw, org.id, limit, db)
-                if admitted == REFUSED:
-                    refused += 1
-                    continue
-                holds_shared_rows, messages = await _process_event(raw, org.id, db)
-                holds_shared_rows = holds_shared_rows or admitted == COUNTED  # the org's run counter
-            accepted += 1
-            unsent += messages
-            if raw.get("event_type") == "audit_flush":
-                audit_run_ids.add(raw.get("run_id", ""))
+                if admitted != REFUSED:
+                    holds_shared_rows, messages = await _process_event(raw, org.id, db)
+                holds_shared_rows = holds_shared_rows or admitted != SEEN  # the run's and the org's run counters
+            if admitted == REFUSED:
+                refused += 1
+            else:
+                accepted += 1
+                unsent += messages
+                if raw.get("event_type") == "audit_flush":
+                    audit_run_ids.add(raw.get("run_id", ""))
         except Exception as exc:
             if not retry_later(exc):
                 logger.warning("Skipped malformed %s event %s", raw.get("event_type"), raw.get("event_id"),
@@ -128,7 +130,7 @@ async def ingest_events(
             await db.commit()
 
     if refused:
-        over = f"refused {refused} event(s) of new runs: this month's limit of {limit} runs is reached"
+        over = f"refused {refused} event(s): this month's limit of {limit} runs is reached"
         logger.info("Org %s: %s", org.id, over)
         if not accepted:
             await db.commit()

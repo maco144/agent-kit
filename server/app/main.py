@@ -14,7 +14,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db, init_db
-from app.routers import alerts, audit, budgets, compliance, ingest, metrics, otlp, support
+from app.routers import alerts, audit, billing, budgets, compliance, ingest, metrics, otlp, support
 
 
 @asynccontextmanager
@@ -69,6 +69,7 @@ app.include_router(alerts.router)
 app.include_router(support.router)
 app.include_router(otlp.router)
 app.include_router(budgets.router)
+app.include_router(billing.router)
 app.include_router(compliance.wellknown_router)
 app.include_router(compliance.router)
 
