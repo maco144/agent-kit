@@ -6,6 +6,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 ## [Unreleased]
 
 ### Added
+- **`AGENTKIT_CORS_ORIGINS` sets which browser origins may call the Cloud server**, as a comma-separated list (see [self-hosting](docs/self-hosting.md#environment-variables)). Unset, none may. Clients outside a browser, such as the SDK, are not affected.
 - **Evidence bundles say which runs agent-kit recorded and which were only reported to it.** The signed manifest has `chain_origins`: `client` runs were recorded by the SDK as they happened; `ingest` runs were reported over OpenTelemetry by an agent built elsewhere and chained when they arrived, so they prove nothing changed after that, not what the agent did. `verify_bundle` counts them as `runs_reported` and `agent-kit verify` prints the count.
 
 ### Fixed

@@ -2,7 +2,7 @@
   "project": "agent-kit",
   "version": "0.6.1",
   "server_version": "0.1.0",
-  "generated": "2026-09-15",
+  "generated": "2026-12-29",
   "description": "Production-ready framework for building AI agents. Type-safe. Observable. Circuit-broken.",
   "license": "Apache-2.0 (server/: Rising Sun License v1.0)",
   "python_requires": ">=3.11",
@@ -12,7 +12,7 @@
     "server": "server/app/main.py (uvicorn app.main:app)",
     "tests": "pytest",
     "server_tests": "cd server && pytest",
-    "server_cli": "agentkit-server = app.cli:main (create-org, list-orgs, create-key, list-keys, revoke-key)",
+    "server_cli": "agentkit-server = app.cli:main (create-org, list-orgs, set-tier, limits, create-key, list-keys, revoke-key)",
     "server_worker": "python -m app.worker (alerts, budgets, retention; 60s cadence)",
     "server_stack": "cd server && docker compose up -d --build (api, worker, postgres)"
   },
@@ -401,14 +401,15 @@
     "server/app/routers/audit.py": "GET /v1/audit/runs[/{id}[/verify|/export]], GET /v1/audit/events",
     "server/app/routers/alerts.py": "/v1/alerts/{channels,rules,firings}",
     "server/app/routers/support.py": "GET /v1/support/{sla,context}, PATCH /v1/support/tier",
+    "server/app/routers/billing.py": "GET /v1/billing, POST /v1/billing/{checkout,cancel}, POST /v1/billing/square (off unless configured)",
     "server/app/routers/budgets.py": "/v1/budgets, /v1/budgets/{id}, GET /v1/budgets/status",
     "server/app/routers/compliance.py": "GET /.well-known/agentkit-signing-keys, /v1/compliance/{export,retention,holds,holds/{id}/release,deletions}"
   },
-  "server_route_count": 39,
+  "server_route_count": 44,
   "migrations": {
     "tool": "alembic",
     "path": "server/migrations/versions/",
-    "count": 10,
+    "count": 15,
     "versions": {
       "001_initial_schema": [
         "organizations",
@@ -456,6 +457,23 @@
       "010_bigint_run_totals": [
         "agent_metric_snapshots.total_turns",
         "agent_metric_snapshots.total_duration_ms"
+      ],
+      "011_budget_day_split": [
+        "active_run_cache.booked_cost_usd",
+        "agent_metric_snapshots.budget_shift_usd"
+      ],
+      "012_held_alert_event": [
+        "alert_firings.held_event"
+      ],
+      "013_close_acked_budget_alerts": [],
+      "014_hosted_plans": [
+        "organizations.limits_on",
+        "run_usage"
+      ],
+      "015_billing": [
+        "run_counts",
+        "billing_accounts",
+        "billing_payments"
       ]
     }
   },
@@ -520,30 +538,35 @@
   },
   "tests": {
     "sdk": {
-      "collected": 365,
+      "collected": 659,
       "files": [
         "test_agent.py",
         "test_agent_tool.py",
         "test_audit.py",
         "test_budgets.py",
         "test_circuit_breaker.py",
+        "test_claude_prices.py",
         "test_cloud_reporter.py",
         "test_compliance.py",
         "test_context_budget.py",
         "test_dag.py",
         "test_durable_runs.py",
+        "test_examples.py",
         "test_hooks.py",
         "test_integrations_claude.py",
         "test_integrations_openai_agents.py",
         "test_integrations_recorder.py",
+        "test_interrupted_runs.py",
         "test_mcp.py",
         "test_memory_window.py",
         "test_output.py",
         "test_pipeline.py",
+        "test_prefix_checks.py",
         "test_provider_requests.py",
         "test_retry.py",
         "test_run_store.py",
         "test_scanning.py",
+        "test_spend_limits.py",
         "test_sqlite_memory.py",
         "test_tools.py",
         "test_typed_results.py"
@@ -556,18 +579,28 @@
       "provider_mocking": "fake clients recording request kwargs (respx does not intercept anthropic>=1.0 httpx2)"
     },
     "server": {
-      "collected": 175,
+      "collected": 606,
       "files": [
         "test_alerts.py",
         "test_audit_chain_append.py",
+        "test_billing.py",
+        "test_billing_postgres.py",
+        "test_bodies.py",
+        "test_budget_alerts_postgres.py",
         "test_budgets.py",
         "test_cli.py",
         "test_compliance.py",
+        "test_compliance_postgres.py",
+        "test_cors.py",
         "test_ingest.py",
+        "test_ingest_postgres.py",
         "test_metrics.py",
+        "test_migrations.py",
+        "test_org_isolation.py",
         "test_otlp_decode.py",
         "test_otlp_ingest.py",
         "test_otlp_normalize.py",
+        "test_plans.py",
         "test_root.py",
         "test_support.py",
         "test_tool_output_flagged.py",
@@ -575,9 +608,11 @@
       ],
       "helpers": [
         "server/tests/conftest.py",
-        "server/tests/otlp_helpers.py"
+        "server/tests/otlp_helpers.py",
+        "server/tests/fake_square.py"
       ],
-      "db": "in-process aiosqlite, never mocked"
+      "db": "in-process aiosqlite, never mocked",
+      "postgres_only": 95
     },
     "asyncio_mode": "auto"
   },
@@ -603,6 +638,7 @@
     "CONTRIBUTING.md",
     "README.md",
     "docs/api-reference.md",
+    "docs/billing.md",
     "docs/cloud-quickstart.md",
     "docs/deploy-rising.md",
     "docs/self-hosting.md",
