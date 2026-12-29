@@ -27,7 +27,7 @@ class Plan:
     price_cents: int | None  # USD a month through Square checkout; None: not sold there
 
 
-# Placeholders until Alex sets them. The one place limits and prices live.
+# Placeholders until the real ones are set. The one place limits and prices live.
 PLANS: dict[str, Plan] = {
     "free": Plan(monthly_runs=1_000, price_cents=None),
     "pro": Plan(monthly_runs=100_000, price_cents=4_900),
