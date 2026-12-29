@@ -134,7 +134,7 @@ async def test_a_refund_takes_the_plan_back(square, admin):
     assert next(iter(square.subs.values())).get("canceled_date")
 
 
-async def test_a_dispute_on_a_renewal_ends_the_plan(square, admin, caplog):
+async def test_a_lost_dispute_on_a_renewal_ends_the_plan(square, admin, caplog):
     org_id, client = admin
     await hook(client, "payment", await buy(square, client))
     sub = next(iter(square.subs.values()))
@@ -144,26 +144,70 @@ async def test_a_dispute_on_a_renewal_ends_the_plan(square, admin, caplog):
     square.payments[renewal["id"]] = renewal
     stranger = {"id": "pay_other_product", "status": "COMPLETED", "order_id": "order_elsewhere", "customer_id": "CUST"}
     square.payments[stranger["id"]] = stranger
-    await hook(client, "dispute", square.dispute(stranger))  # same buyer, another product: not ours
+    await hook(client, "dispute", square.dispute(stranger, "LOST"))  # same buyer, another product: not ours
     assert await tier(org_id) == "pro"
+    dispute = square.dispute(renewal)
     resp = await client.post("/v1/billing/square", **signed({"type": "dispute.created", "data": {"object": {
-        "dispute": square.dispute(renewal)}}}))
+        "dispute": dispute}}}))
     assert resp.status_code == 200
+    assert await tier(org_id) == "pro"  # open: an alarm with the date to answer by, and the plan stays
+    assert f"answer by {dispute['due_at']}" in caplog.text and not sub.get("canceled_date")
+    dispute["state"] = "LOST"
+    await hook(client, "dispute", dispute)
     assert await tier(org_id) == "free"
-    assert "chargeback" in caplog.text
+    assert sub.get("canceled_date") and "plan ended" in caplog.text
 
 
-async def test_a_dispute_ends_the_plan_also_when_its_webhook_is_lost(square, admin, caplog):
+@pytest.mark.parametrize("end", ["WON", "INQUIRY_CLOSED"])
+async def test_a_dispute_won_or_closed_changes_nothing(square, admin, caplog, end):
     org_id, client = admin
     payment = await buy(square, client)
     await hook(client, "payment", payment)
-    square.dispute(payment)  # no webhook
+    dispute = square.dispute(payment, "INQUIRY_EVIDENCE_REQUIRED" if end == "INQUIRY_CLOSED" else "EVIDENCE_REQUIRED")
+    await hook(client, "dispute", dispute)
+    dispute["state"] = end
+    await hook(client, "dispute", dispute)
+    await sweep()
+    assert await tier(org_id) == "pro"
+    assert not next(iter(square.subs.values())).get("canceled_date")
+    assert caplog.text.count("BILLING ALARM") == 1  # the open dispute only
+
+
+async def test_a_lost_dispute_is_found_also_when_its_webhook_is_lost(square, admin, caplog):
+    org_id, client = admin
+    payment = await buy(square, client)
+    await hook(client, "payment", payment)
+    dispute = square.dispute(payment)  # no webhook
+    await sweep()
+    assert await tier(org_id) == "pro"
+    assert "answer by" in caplog.text
+    await sweep()  # once per state
+    assert caplog.text.count("answer by") == 1
+    dispute["state"] = "ACCEPTED"
     await sweep()
     assert await tier(org_id) == "free"
     assert next(iter(square.subs.values())).get("canceled_date")
-    assert "BILLING ALARM" in caplog.text and "chargeback" in caplog.text
-    await sweep()  # once only
-    assert caplog.text.count("chargeback") == 1
+    assert caplog.text.count("plan ended") == 1
+    await sweep()
+    assert caplog.text.count("plan ended") == 1
+    # Buying again works, and the old dispute does not end the new plan
+    await hook(client, "payment", await buy(square, client))
+    assert await tier(org_id) == "pro"
+    await sweep()
+    assert await tier(org_id) == "pro"
+
+
+async def test_a_dispute_on_an_earlier_purchase_leaves_a_newer_plan(square, admin, caplog):
+    org_id, client = admin
+    first = await buy(square, client)
+    await hook(client, "payment", first)
+    await hook(client, "refund", square.refund(first))
+    await hook(client, "payment", await buy(square, client))
+    assert await tier(org_id) == "pro"
+    await hook(client, "dispute", square.dispute(first, "LOST"))
+    assert await tier(org_id) == "pro"
+    assert "an earlier purchase" in caplog.text
+    assert not list(square.subs.values())[-1].get("canceled_date")
 
 
 @pytest.mark.parametrize("money", [{"amount": 1, "currency": "USD"}, {"amount": 4_900, "currency": "EUR"}])
@@ -180,8 +224,11 @@ async def test_a_subscription_never_found(square, admin, caplog, monkeypatch):
     await hook(client, "payment", payment)
     assert await tier(org_id) == "pro"  # paid for, while we look
     monkeypatch.setattr(billing, "ALARM_SECONDS", -1)
+    monkeypatch.setattr(billing, "_today", lambda: fake_square.datetime.now(fake_square.UTC).date()
+                        + fake_square.timedelta(days=60))
     await sweep()
     assert "no subscription found" in caplog.text
+    assert await tier(org_id) == "pro"  # Square may be charging them: kept however long it takes
     assert (await client.post("/v1/billing/cancel")).json()["state"] == "ending"
     # When it turns up, it is cancelled at once
     sub = square.subscribe(next(iter(square.links.values())))
@@ -285,3 +332,84 @@ async def test_cancel_closes_an_open_checkout_page(square, admin):
     assert (await client.post("/v1/billing/checkout")).status_code == 200
     await client.post("/v1/billing/cancel")
     assert not square.links
+
+
+async def test_the_operator_attaches_a_subscription_found_by_hand(square, admin, db):
+    org_id, client = admin
+    await hook(client, "payment", await buy(square, client, subscribe=False))
+    sub = square.subscribe(next(iter(square.links.values())))
+    sub["created_at"] = "2020-01-01T00:00:00Z"  # too early for the sync to take it
+    await sweep()
+    assert (await _record(org_id)).get("subscription_id") is None
+    other, _ = await new_org(db, "Other")
+    await db.commit()
+    async with _TestSession() as s:
+        with pytest.raises(ValueError):
+            await billing.attach_subscription(other.id, sub["id"], s)  # no paid checkout there
+        strangers = square.subscribe(next(iter(square.links.values())), customer="SOMEONE_ELSE")
+        with pytest.raises(ValueError):
+            await billing.attach_subscription(org_id, strangers["id"], s)  # another customer's
+        record = await billing.attach_subscription(org_id, sub["id"], s)
+    assert record["subscription_id"] == sub["id"] and record["state"] == "active"
+    assert record["until"] == sub["charged_through_date"]
+
+
+async def test_two_orgs_of_one_customer_each_get_their_own_subscription(square, admin, db, caplog):
+    org_id, client = admin
+    other, _ = await new_org(db, "Second")
+    key = await new_key(db, other, scope="admin")
+    async with client_for(key) as theirs:
+        mine = await buy(square, client, subscribe=False)
+        await hook(client, "payment", mine)
+        theirs_paid = await buy(square, theirs, subscribe=False)
+        await hook(theirs, "payment", theirs_paid)
+    links = list(square.links.values())
+    sub_mine, sub_theirs = square.subscribe(links[0]), square.subscribe(links[1])
+    mine["created_at"], sub_mine["created_at"] = "2030-01-01T00:00:00Z", "2030-01-01T00:00:05Z"
+    theirs_paid["created_at"], sub_theirs["created_at"] = "2030-01-01T00:10:00Z", "2030-01-01T00:10:05Z"
+    async with _TestSession() as s:
+        for org, paid in ((org_id, mine), (other.id, theirs_paid)):
+            row = await billing._lock(org, s)
+            row.record = {**row.record, "paid_at": billing._timestamp(paid["created_at"])}
+            await s.commit()
+    await sweep()
+    assert (await _record(org_id))["subscription_id"] == sub_mine["id"]  # not the newer one
+    assert (await _record(other.id))["subscription_id"] == sub_theirs["id"]
+
+
+async def test_a_subscription_as_close_to_two_payments_is_not_taken(square, admin, db, caplog):
+    org_id, client = admin
+    other, _ = await new_org(db, "Second")
+    key = await new_key(db, other, scope="admin")
+    async with client_for(key) as theirs:
+        await hook(client, "payment", await buy(square, client, subscribe=False, customer="TWIN"))
+        await hook(theirs, "payment", await buy(square, theirs, subscribe=False, customer="TWIN"))
+    square.subscribe(next(iter(square.links.values())), customer="TWIN")
+    async with _TestSession() as s:
+        for org in (org_id, other.id):
+            row = await billing._lock(org, s)
+            row.record = {**row.record, "paid_at": 1_000.0}
+            await s.commit()
+    await sweep()
+    assert (await _record(org_id)).get("subscription_id") is None
+    assert (await _record(other.id)).get("subscription_id") is None
+    assert "attach it by hand" in caplog.text
+    assert (await tier(org_id), await tier(other.id)) == ("pro", "pro")
+
+
+async def test_the_price_saved_with_the_checkout_counts(square, admin, monkeypatch):
+    org_id, client = admin
+    payment = await buy(square, client)
+    monkeypatch.setitem(plans.PLANS, "pro", plans.Plan(monthly_runs=100_000, price_cents=5_900))
+    await hook(client, "payment", payment)
+    assert await tier(org_id) == "pro"
+
+
+async def test_a_partly_refunded_renewal_takes_the_month_back(square, admin):
+    org_id, client = admin
+    await hook(client, "payment", await buy(square, client))
+    sub = next(iter(square.subs.values()))
+    square.renew(sub)["status"] = "PARTIALLY_REFUNDED"
+    await hook(client, "subscription", sub)
+    assert await tier(org_id) == "free"
+    assert sub.get("canceled_date")

@@ -38,14 +38,22 @@ Square account is shared with other products: events that match none of our own 
 
 ## What changes the plan
 
-- A completed checkout payment of exactly the `PLANS` price in USD gives pro. Another amount or currency does not
+- A completed checkout payment of exactly the price saved with its checkout (the `PLANS` price in USD when the page
+  was made) gives pro. Another amount or currency does not
   count and raises an alarm. A payment id counts once, for one org.
 - A failed renewal keeps pro for 14 days with a link to pay; then the subscription is cancelled and the org is free.
-- A refund of the checkout payment, or a refunded renewal, takes pro back and cancels the subscription.
-- A dispute (chargeback), from its webhook or the hourly sweep, raises an alarm, ends pro and cancels the
+- A refund of the checkout payment, or a refunded or partly refunded renewal, takes pro back and cancels the
   subscription.
-- A paid checkout whose subscription cannot be found keeps pro for 31 days. The server keeps looking at every sweep
-  and raises an alarm after 30 minutes. Cancelling then is remembered: the subscription is cancelled when found.
+- A dispute (chargeback), from its webhook or the hourly sweep, raises an alarm with its answer-by date while open;
+  pro stays. Only a `LOST` or `ACCEPTED` dispute about the current purchase or one of its renewals ends pro and
+  cancels the subscription; `WON` and `INQUIRY_CLOSED` change nothing, and one about an earlier purchase raises an
+  alarm and leaves the newer plan alone. Each state a dispute reaches is acted on once. Buying again afterwards works.
+- A paid checkout whose subscription cannot be found keeps pro, as Square may be charging for it. The server keeps
+  looking at every sweep and raises an alarm after 30 minutes and at every sweep after. Find the subscription in the
+  Square dashboard and place it with `agentkit-server attach-subscription <org-id> <subscription-id>`. Cancelling
+  meanwhile is remembered: the subscription is cancelled when found.
+- One Square customer may pay for several orgs. Each takes the subscription created closest to its own payment; if
+  that is as close to another org's payment, none is taken and an alarm asks for `attach-subscription`.
 - Billing raises only a free org to pro and takes back only the pro it gave: a tier set with `set-tier` stays.
 
 Alarms are log lines at ERROR that start with `BILLING ALARM:`; send those to the operator.

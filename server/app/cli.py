@@ -5,6 +5,7 @@ agentkit-server — org and API key administration for a self-hosted agent-kit C
     agentkit-server create-key <org-id> --name aios [--scope admin]
     agentkit-server list-orgs | list-keys [--org <org-id>] | revoke-key <key-id>
     agentkit-server set-tier <org-id> pro | limits <org-id> on|off
+    agentkit-server attach-subscription <org-id> <square-subscription-id>
 
 Reads DATABASE_URL from the environment, like the server itself. A created key is printed once and stored
 only as a SHA-256 hash.
@@ -74,6 +75,22 @@ async def switch_limits(org_id: str, on: bool) -> int:
         org.limits_on = on
         await db.commit()
     print(f"plan limits {'on' if on else 'off'} for org {org_id}")
+    return 0
+
+
+async def attach_subscription(org_id: str, sub_id: str) -> int:
+    """For the alarm 'no subscription found': places one found by hand in the Square dashboard."""
+    from app import billing
+
+    async with SessionLocal() as db:
+        if await _org(db, org_id) is None:
+            return 2
+        try:
+            record = await billing.attach_subscription(org_id, sub_id, db)
+        except (ValueError, billing.SquareError) as exc:
+            print(exc)
+            return 2
+    print(f"org {org_id}: subscription {sub_id} attached, {record.get('state')} until {record.get('until')}")
     return 0
 
 
@@ -153,6 +170,10 @@ def _parser() -> argparse.ArgumentParser:
     limits = sub.add_parser("limits", help="switch an organization's monthly run limit on or off")
     limits.add_argument("org_id")
     limits.add_argument("state", choices=["on", "off"])
+
+    attach = sub.add_parser("attach-subscription", help="place a Square subscription found by hand on a paid checkout")
+    attach.add_argument("org_id")
+    attach.add_argument("subscription_id")
     return parser
 
 
@@ -173,6 +194,8 @@ async def _dispatch(args: argparse.Namespace) -> int:
         return await change_tier(args.org_id, args.tier)
     if args.command == "limits":
         return await switch_limits(args.org_id, args.state == "on")
+    if args.command == "attach-subscription":
+        return await attach_subscription(args.org_id, args.subscription_id)
     return await revoke_key(args.key_id)
 
 

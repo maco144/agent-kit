@@ -53,12 +53,14 @@ GRACE_DAYS = 14  # a failed renewal keeps the plan this long
 LINK_DAYS = 3  # an unpaid checkout page is closed after this, or within a worker cycle once sales are closed
 REUSE_SECONDS = 3600
 SWEEP_SECONDS = 3600
-ALARM_SECONDS = 1800  # a payment without a subscription after this raises an alarm at every sweep
-LOOK_DAYS = 31  # a payment without a subscription found keeps the plan this long
+ALARM_SECONDS = 1800  # a payment without a subscription after this raises an alarm at every sweep; the plan stays
 API_VERSION = "2026-11-18"
 HOSTS = {"sandbox": "https://connect.squareupsandbox.com", "production": "https://connect.squareup.com"}
 PUBLIC_HOSTS = ("eudaimonia.win",)  # and every name under it: sandbox is refused on these
 LIVE = ("active", "ending", "past_due")  # states that include the paid plan
+# Square's dispute states. Only a lost or accepted one ends the plan; won or closed ones change nothing.
+DISPUTE_LOST = ("LOST", "ACCEPTED")
+DISPUTE_CLOSED = ("WON", "INQUIRY_CLOSED", *DISPUTE_LOST)
 STATEMENT_NOTE = "Your card statement shows Rising Sun's Square business name, not agent-kit."
 
 Record = dict[str, Any]
@@ -193,9 +195,14 @@ def _refunded(payment: dict[str, Any]) -> bool:
     return paid > 0 and back > 0  # any refund of the checkout payment takes the plan back
 
 
-def _right_amount(payment: dict[str, Any]) -> bool:
+def _price() -> dict[str, Any]:
+    return {"amount": PLANS[PAID_TIER].price_cents, "currency": CURRENCY}
+
+
+def _right_amount(payment: dict[str, Any], price: dict[str, Any]) -> bool:
+    """The payment is the price saved with its checkout: a price changed since does not undo a purchase."""
     money = payment.get("amount_money") or {}
-    return money.get("amount") == PLANS[PAID_TIER].price_cents and money.get("currency") == CURRENCY
+    return money.get("amount") == price["amount"] and money.get("currency") == price["currency"]
 
 
 async def _order_payments(order_id: str, payment_id: str | None) -> list[dict[str, Any]]:
@@ -208,16 +215,33 @@ async def _order_payments(order_id: str, payment_id: str | None) -> list[dict[st
 
 
 async def _find_subscription(org_id: str, record: Record, db: AsyncSession) -> str | None:
-    """The subscription this checkout started. Square links the two only through the customer."""
+    """
+    The subscription this checkout started. Square links the two only through the customer, and one customer may
+    pay for several orgs: the subscription created closest to this org's payment is taken, unless it is as close to
+    another org's payment still without one. Then nothing is taken, as a wrong one could be cancelled for the
+    other org, and an alarm asks the operator to attach it by hand (agentkit-server attach-subscription).
+    """
     s = settings()
     if s is None or not record.get("customer_id"):
         return None
     found = (await _square("POST", "/v2/subscriptions/search", {"query": {"filter": {
         "customer_ids": [record["customer_id"]], "location_ids": [s.location]}}})).get("subscriptions") or []
-    taken = {r.get("subscription_id") for o, r in (await _records(db)).items() if o != org_id}
+    records = await _records(db)
+    taken = {r.get("subscription_id") for o, r in records.items() if o != org_id}
     fits = [x for x in found if x["id"] not in taken and x.get("plan_variation_id") == s.variation
             and _timestamp(x["created_at"]) >= record["asked_at"] - 60]
-    return max(fits, key=lambda x: x["created_at"])["id"] if fits else None
+    if not fits:
+        return None
+    best = min(fits, key=lambda x: abs(_timestamp(x["created_at"]) - record["paid_at"]))
+    gap = abs(_timestamp(best["created_at"]) - record["paid_at"])
+    rivals = [o for o, r in records.items() if o != org_id and r.get("payment_id") and not r.get("subscription_id")
+              and r.get("customer_id") == record["customer_id"] and r.get("paid_at") is not None
+              and abs(_timestamp(best["created_at"]) - r["paid_at"]) <= gap]
+    if rivals:
+        alarm("subscription %s of customer %s may be org %s's or org %s's; none attached, attach it by hand",
+              best["id"], record["customer_id"], org_id, ", ".join(rivals))
+        return None
+    return best["id"]
 
 
 async def _subscription(sub_id: str) -> dict[str, Any]:
@@ -247,8 +271,9 @@ async def _read_subscription(record: Record) -> Record:
     invoice = (await _square("GET", f"/v2/invoices/{invoices[0]}"))["invoice"] if invoices else None
     since = _unpaid_since(invoice)
     until, pay_url = sub.get("charged_through_date"), None
-    if invoice and invoice.get("status") == "REFUNDED":
-        state, until = "refunded", _today().isoformat()  # a refunded renewal takes back the month it paid for
+    if invoice and invoice.get("status") in ("REFUNDED", "PARTIALLY_REFUNDED"):
+        # A refunded renewal takes back the month it paid for; any refund, as for the checkout payment
+        state, until = "refunded", _today().isoformat()
         await _cancel_subscription(sub)
     elif sub["status"] not in ("ACTIVE", "PENDING"):
         state, until = "ended", sub.get("canceled_date") or until
@@ -272,17 +297,18 @@ async def _sync_locked(org_id: str, row: BillingAccount, db: AsyncSession, payme
     record = dict(row.record)
     was_live = row.record.get("state") in LIVE
     pending = record.get("pending")
-    if pending and record.get("state") not in LIVE and not record.get("disputed"):
+    if pending and record.get("state") not in LIVE:
+        price = pending.get("price") or _price()  # checkouts saved before prices were saved with them
         for payment in await _order_payments(pending["order_id"], payment_id):
             if payment.get("status") != "COMPLETED":
                 continue
-            if not _right_amount(payment):
+            if not _right_amount(payment, price):
                 alarm("payment %s for org %s is not %s %s; not counted", payment["id"], org_id,
-                      PLANS[PAID_TIER].price_cents, CURRENCY)
+                      price["amount"], price["currency"])
                 continue
             if await _claim_payment(org_id, payment["id"], db):
-                # A new purchase: what an earlier, ended one left is not carried over
-                record = {"gave": record.get("gave"), "payment_id": payment["id"],
+                # A new purchase: what an earlier, ended one left is not carried over, but disputes stay known
+                record = {"gave": record.get("gave"), "disputes": record.get("disputes"), "payment_id": payment["id"],
                           "customer_id": payment.get("customer_id"), "paid_at": _timestamp(payment["created_at"]),
                           "asked_at": pending["asked_at"]}
                 break
@@ -299,12 +325,11 @@ async def _sync_locked(org_id: str, row: BillingAccount, db: AsyncSession, payme
         elif record["subscription_id"]:
             record = await _read_subscription(record)
         else:
-            # They paid, so they get what they paid for while we keep looking
+            # They paid and Square may be charging them, so the plan stays while we look, however long that takes
             if time.time() - record["paid_at"] > ALARM_SECONDS:
-                alarm("no subscription found for org %s, payment %s", org_id, record["payment_id"])
-            ends = datetime.fromtimestamp(record["paid_at"], UTC).date() + timedelta(days=LOOK_DAYS)
-            live = "ending" if record.get("cancel_asked") else "active"
-            record.update(state=live if _today() <= ends else "ended", until=ends.isoformat(), pay_url=None)
+                alarm("no subscription found for org %s, payment %s; attach it with agentkit-server "
+                      "attach-subscription", org_id, record["payment_id"])
+            record.update(state="ending" if record.get("cancel_asked") else "active", until=None, pay_url=None)
     if "state" in record:
         await _set_tier(org_id, record, was_live, db)
     if record != row.record:
@@ -372,9 +397,9 @@ async def checkout(org_id: str, db: AsyncSession) -> str:
     row = await _lock(org_id, db)
     try:
         record = await _sync_locked(org_id, row, db)
-        if record.get("state") in LIVE or record.get("disputed"):
+        if record.get("state") in LIVE:
             await db.commit()  # keeps what the sync just found
-            raise AlreadyPaid if record.get("state") in LIVE else SquareError(f"org {org_id} has a dispute")
+            raise AlreadyPaid
         pending = record.get("pending")
         if pending and time.time() - pending["asked_at"] < REUSE_SECONDS:
             await db.commit()
@@ -382,17 +407,16 @@ async def checkout(org_id: str, db: AsyncSession) -> str:
         record = await _close_link(record)
         if record.get("pending"):  # paid in the meantime
             raise SquareError(f"checkout for {org_id} paid but not yet placed")
-        price = PLANS[PAID_TIER].price_cents
+        price = _price()
         link = (await _square("POST", "/v2/online-checkout/payment-links", {
             "idempotency_key": str(uuid.uuid4()),
-            "quick_pay": {"name": "agent-kit Cloud pro, monthly",
-                          "price_money": {"amount": price, "currency": CURRENCY}, "location_id": s.location},
+            "quick_pay": {"name": "agent-kit Cloud pro, monthly", "price_money": price, "location_id": s.location},
             "checkout_options": {"subscription_plan_id": s.variation, "redirect_url": f"{s.site}/?paid"},
             "payment_note": f"agent-kit org {org_id}",
         }))["payment_link"]
         # Saved before the customer sees the page: a payment we cannot place is the worst outcome
         row.record = {**record, "pending": {"order_id": link["order_id"], "link_id": link["id"], "url": link["url"],
-                                            "asked_at": time.time()}}
+                                            "asked_at": time.time(), "price": price}}
     except AlreadyPaid:
         raise
     except BaseException:
@@ -421,6 +445,33 @@ async def cancel(org_id: str, db: AsyncSession) -> Record:
     return record
 
 
+async def attach_subscription(org_id: str, sub_id: str, db: AsyncSession) -> Record:
+    """
+    The operator's way to place a subscription the sync could not, for a paid checkout. Raises ValueError unless the
+    subscription is pro's, the same customer's and no other org's.
+    """
+    s = settings()
+    if s is None:
+        raise SquareError("not set up")
+    row = await _lock(org_id, db)
+    try:
+        record = row.record
+        if not record.get("payment_id") or record.get("subscription_id"):
+            raise ValueError(f"org {org_id} has no paid checkout waiting for a subscription")
+        sub = await _subscription(sub_id)
+        if sub.get("plan_variation_id") != s.variation or sub.get("customer_id") != record.get("customer_id"):
+            raise ValueError(f"subscription {sub_id} is not pro for customer {record.get('customer_id')}")
+        if any(r.get("subscription_id") == sub_id for r in (await _records(db)).values()):
+            raise ValueError(f"subscription {sub_id} is already another org's")
+        row.record = {**record, "subscription_id": sub_id}
+        record = await _sync_locked(org_id, row, db)
+    except BaseException:
+        await db.rollback()
+        raise
+    await db.commit()
+    return record
+
+
 async def summary(org_id: str, db: AsyncSession) -> dict[str, Any]:
     """What GET /v1/billing shows. Reads nothing from Square; no price unless on sale."""
     record = await db.scalar(select(BillingAccount.record).where(BillingAccount.org_id == org_id)) or {}
@@ -434,14 +485,15 @@ async def summary(org_id: str, db: AsyncSession) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Disputes: alarm, end the plan, cancel the subscription
+# Disputes: an open one alarms with its answer-by date; only a lost or accepted one about the current plan ends it
 # ---------------------------------------------------------------------------
 
 
-async def _org_for_payment(payment_id: str, db: AsyncSession) -> str | None:
+async def _org_for_payment(payment_id: str, db: AsyncSession) -> tuple[str | None, bool]:
+    """The org whose payment this is, and whether it is a renewal of the org's current subscription."""
     holder = await db.scalar(select(BillingPayment.org_id).where(BillingPayment.payment_id == payment_id))
     if holder:
-        return holder
+        return holder, False
     # A renewal's payment: its order is the order of one of our subscription's invoices. The customer alone does not
     # decide, as one person can buy from several products on the shared account.
     paid = (await _square("GET", f"/v2/payments/{payment_id}"))["payment"]
@@ -456,25 +508,40 @@ async def _org_for_payment(payment_id: str, db: AsyncSession) -> str | None:
                 raise
             continue  # one record Square does not know must not hide the others
         if paid.get("order_id") and paid["order_id"] in orders:
-            return org_id
-    return None
+            return org_id, True
+    return None, False
 
 
 async def handle_dispute(dispute_id: str, db: AsyncSession) -> bool:
-    """True if the dispute is about one of our orgs' payments."""
+    """True if the dispute is about one of our orgs' payments. Each state it reaches is acted on once."""
     dispute = (await _square("GET", f"/v2/disputes/{dispute_id}"))["dispute"]
     payment_id = (dispute.get("disputed_payment") or {}).get("payment_id")
-    org_id = payment_id and await _org_for_payment(payment_id, db)
+    org_id, renewal = await _org_for_payment(payment_id, db) if payment_id else (None, False)
     if not org_id:
         return False  # another product's
+    state = dispute.get("state") or "UNKNOWN"
     row = await _lock(org_id, db)
     try:
-        if not row.record.get("disputed"):
-            alarm("chargeback %s on payment %s of org %s: plan ended, subscription cancelled", dispute_id,
-                  payment_id, org_id)
-            if row.record.get("subscription_id"):
-                await _cancel_subscription(await _subscription(row.record["subscription_id"]))
-            row.record = {**row.record, "disputed": dispute_id}
+        disputes = dict(row.record.get("disputes") or {})
+        if disputes.get(dispute_id) != state:
+            disputes[dispute_id] = state
+            record = {**row.record, "disputes": disputes}
+            # An earlier purchase's payment leaves a newer plan alone
+            current = renewal or record.get("payment_id") == payment_id
+            what = (dispute_id, state, payment_id, org_id)
+            if state not in DISPUTE_CLOSED:
+                alarm("dispute %s (%s) on payment %s of org %s: answer by %s; the plan stays", *what,
+                      dispute.get("due_at") or "unknown")
+            elif state in DISPUTE_LOST and current:
+                alarm("dispute %s %s on payment %s of org %s: plan ended, subscription cancelled", *what)
+                if record.get("subscription_id"):
+                    await _cancel_subscription(await _subscription(record["subscription_id"]))
+                record["disputed"] = dispute_id
+            elif state in DISPUTE_LOST:
+                alarm("dispute %s %s on payment %s of org %s, an earlier purchase: the plan stays", *what)
+            else:
+                logger.info("Billing: dispute %s %s on payment %s of org %s: nothing changes", *what)
+            row.record = record
         await _sync_locked(org_id, row, db)
     except BaseException:
         await db.rollback()
@@ -503,7 +570,7 @@ async def _orgs_for(event: dict[str, Any], db: AsyncSession) -> list[tuple[str, 
     payment, sub, invoice, refund = (thing.get(k) for k in ("payment", "subscription", "invoice", "refund"))
     if refund and refund.get("payment_id"):
         try:
-            org_id = await _org_for_payment(refund["payment_id"], db)
+            org_id, _ = await _org_for_payment(refund["payment_id"], db)
         except SquareError as exc:
             if exc.status == 404:
                 return []
@@ -537,12 +604,12 @@ async def _sweep_disputes(db: AsyncSession) -> None:
     """Disputes whose webhook was lost."""
     s = settings()
     assert s is not None
-    known = {r.get("disputed") for r in (await _records(db)).values()}
+    known = {(i, state) for r in (await _records(db)).values() for i, state in (r.get("disputes") or {}).items()}
     cursor = ""
     while True:
         page = await _square("GET", "/v2/disputes", location_id=s.location, **({"cursor": cursor} if cursor else {}))
         for dispute in page.get("disputes") or []:
-            if dispute["id"] in known or dispute["id"] in _not_ours:
+            if (dispute["id"], dispute.get("state")) in known or dispute["id"] in _not_ours:
                 continue
             try:
                 if not await handle_dispute(dispute["id"], db):

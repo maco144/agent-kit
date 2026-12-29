@@ -108,10 +108,11 @@ class FakeSquare(httpx.AsyncBaseTransport):
         ref = self._id("ref")
         return {"id": ref, "status": "COMPLETED", "payment_id": payment["id"], "amount_money": payment["amount_money"]}
 
-    def dispute(self, payment):
-        """The cardholder disputes a payment with their bank."""
+    def dispute(self, payment, state="EVIDENCE_REQUIRED"):
+        """The cardholder disputes a payment with their bank; set its "state" as the bank decides."""
         i = self._id("dsp")
-        self.disputes[i] = {"id": i, "state": "EVIDENCE_REQUIRED", "disputed_payment": {"payment_id": payment["id"]}}
+        self.disputes[i] = {"id": i, "state": state, "disputed_payment": {"payment_id": payment["id"]},
+                            "due_at": day(7)}
         return self.disputes[i]
 
     def renew(self, sub, paid=True):
