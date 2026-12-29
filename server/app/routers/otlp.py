@@ -13,6 +13,7 @@ from app.database import get_db
 from app.models import Organization
 from app.otlp.assembler import assemble
 from app.otlp.decode import JSON, PROTOBUF, DecodeError, decode_request, encode_response
+from app.plans import run_limit
 from app.routers.ingest import retry_later
 
 router = APIRouter(tags=["otlp"])
@@ -44,7 +45,7 @@ async def export_traces(
         raise HTTPException(status_code=400, detail=str(exc))
 
     try:
-        await assemble(batch.spans, org.id, db)
+        result = await assemble(batch.spans, org.id, db, limit=run_limit(org))
     except Exception as exc:
         # Another request extended or finished the same run concurrently; exporters retry 503, not 500.
         if not (isinstance(exc, IntegrityError) or retry_later(exc)):
@@ -53,8 +54,12 @@ async def export_traces(
         return Response(status_code=503, headers={"Retry-After": "1"})
 
     await evaluate_after_ingest(org.id, db)
+    error_message = batch.error_message
+    if result.spans_refused:
+        over = "spans of new runs refused: this month's run limit is reached"
+        error_message = f"{error_message}; {over}" if error_message else over
 
     return Response(
-        content=encode_response(content_type, batch.rejected, batch.error_message),
+        content=encode_response(content_type, batch.rejected + result.spans_refused, error_message),
         media_type=content_type,
     )

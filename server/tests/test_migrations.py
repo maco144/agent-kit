@@ -28,7 +28,7 @@ LOG = ("INSERT INTO cloud_event_log (id, event_id, org_id, run_id, agent_name, p
        " received_at) VALUES ('{0}', '{1}', '{2}', 'r1', 'a', 'p', 't', '{{}}', '" + NOW + "', '" + NOW + "')")
 ACTIVE = "INSERT INTO active_run_cache (run_id, org_id, project, agent_name, started_at) VALUES ('r1', '{0}', 'p', 'a', '" + NOW + "')"
 TABLES = ("organizations", "api_keys", "audit_runs", "audit_events", "cloud_event_log", "active_run_cache")
-ADDED_LATER = ("scope", "booked_cost_usd")  # columns that are not in 007
+ADDED_LATER = ("scope", "booked_cost_usd", "limits_on")  # columns that are not in 007
 
 
 def _alembic(url: str, *args: str) -> subprocess.CompletedProcess[str]:
@@ -72,6 +72,7 @@ async def test_org_scoping_keeps_existing_rows(tmp_path):
         assert before[table] <= after[table], table
     async with engine.connect() as conn:
         assert (await conn.execute(text("SELECT scope FROM api_keys"))).scalar_one() == "ingest"
+        assert not any((await conn.execute(text("SELECT limits_on FROM organizations"))).scalars())  # plans off
         runs = (await conn.execute(text(
             "SELECT run_id, org_id, final_root_hash, event_count, integrity FROM audit_runs ORDER BY run_id, org_id"))).all()
     assert runs == [

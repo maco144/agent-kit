@@ -428,3 +428,41 @@ async def test_flush_drains_the_whole_queue():
     reporter, seen = await _shipping([202, 202, 202], events=450)
     await reporter.flush()
     assert seen == [200, 200, 50] and reporter._queue.empty()
+
+
+async def test_agent_keeps_working_when_cloud_refuses_its_runs(no_backoff, caplog, mock_provider):
+    """A hosted org over its monthly run limit gets 402: the agent still runs; the events are dropped, loudly."""
+    import httpx
+
+    from agent_kit import Agent, AgentConfig
+
+    sent: list[int] = []
+
+    def over_limit(request: httpx.Request) -> httpx.Response:
+        sent.append(1)
+        return httpx.Response(402, json={"detail": "this month's limit of 1000 runs is reached"})
+
+    reporter = make_reporter(base_url="https://test.agentkit.io")
+    reporter._http = httpx.AsyncClient(transport=httpx.MockTransport(over_limit))
+    agent = Agent(mock_provider, config=AgentConfig(cloud=reporter))
+    with caplog.at_level("WARNING", logger="agent_kit.cloud"):
+        first = await agent.run("hi")
+        await reporter.flush()
+        second = await agent.run("again")
+        await reporter.flush()
+
+    assert first.output and second.output and first.audit_root_hash
+    assert len(sent) == 2  # each batch once: a refusal is not retried
+    assert "402" in caplog.text
+
+
+async def test_events_refused_in_an_accepted_batch_are_warned_about(caplog):
+    import httpx
+
+    reporter = make_reporter(base_url="https://test.agentkit.io")
+    reporter._http = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda request: httpx.Response(202, json={"accepted": 1, "refused": 1, "message": "limit of 1000 runs"})))
+    reporter._queue.put_nowait(_run_start())
+    with caplog.at_level("WARNING", logger="agent_kit.cloud"):
+        await reporter.flush()
+    assert "refused 1 event" in caplog.text and "limit of 1000 runs" in caplog.text

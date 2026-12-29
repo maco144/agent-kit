@@ -4,6 +4,7 @@ agentkit-server — org and API key administration for a self-hosted agent-kit C
     agentkit-server create-org "Rising Sun"
     agentkit-server create-key <org-id> --name aios [--scope admin]
     agentkit-server list-orgs | list-keys [--org <org-id>] | revoke-key <key-id>
+    agentkit-server set-tier <org-id> pro | limits <org-id> on|off
 
 Reads DATABASE_URL from the environment, like the server itself. A created key is printed once and stored
 only as a SHA-256 hash.
@@ -22,6 +23,7 @@ from sqlalchemy import select
 
 from app.database import SessionLocal
 from app.models import ApiKey, Organization
+from app.plans import TIERS, run_limit, runs_this_month, set_tier
 
 KEY_PREFIX_LEN = 13  # "akt_live_" + 4 hex characters, as stored by app/auth.py
 
@@ -38,11 +40,40 @@ async def create_org(name: str, tier: str = "free") -> int:
 async def list_orgs() -> int:
     async with SessionLocal() as db:
         rows = (await db.execute(select(Organization).order_by(Organization.created_at))).scalars().all()
-    if not rows:
-        print("no organizations")
-        return 0
-    for org in rows:
-        print(f"{org.id}  {org.tier:<10} {org.name}")
+        if not rows:
+            print("no organizations")
+            return 0
+        for org in rows:
+            limit = run_limit(org)
+            runs = f"{await runs_this_month(org.id, db)}/{limit} runs" if limit is not None else "no limit"
+            print(f"{org.id}  {org.tier:<10} {runs:<20} {org.name}")
+    return 0
+
+
+async def _org(db, org_id: str) -> Organization | None:
+    org = (await db.execute(select(Organization).where(Organization.id == org_id))).scalar_one_or_none()
+    if org is None:
+        print(f"org {org_id!r} not found")
+    return org
+
+
+async def change_tier(org_id: str, tier: str) -> int:
+    """The operator's way to change a plan; customers' keys cannot."""
+    async with SessionLocal() as db:
+        if (org := await _org(db, org_id)) is None:
+            return 2
+        await set_tier(org, tier, db)
+    print(f"org {org_id} is now on {tier}")
+    return 0
+
+
+async def switch_limits(org_id: str, on: bool) -> int:
+    async with SessionLocal() as db:
+        if (org := await _org(db, org_id)) is None:
+            return 2
+        org.limits_on = on
+        await db.commit()
+    print(f"plan limits {'on' if on else 'off'} for org {org_id}")
     return 0
 
 
@@ -99,7 +130,7 @@ def _parser() -> argparse.ArgumentParser:
 
     org = sub.add_parser("create-org", help="create an organization")
     org.add_argument("name")
-    org.add_argument("--tier", default="free", choices=["free", "pro", "enterprise"])
+    org.add_argument("--tier", default="free", choices=TIERS)
 
     sub.add_parser("list-orgs", help="list organizations")
 
@@ -107,13 +138,21 @@ def _parser() -> argparse.ArgumentParser:
     key.add_argument("org_id")
     key.add_argument("--name", default="default", help="label shown by list-keys")
     key.add_argument("--scope", default="ingest", choices=["ingest", "admin"],
-                     help="admin keys may also change the plan, audit retention and legal holds")
+                     help="admin keys may also change plan metadata, audit retention and legal holds")
 
     keys = sub.add_parser("list-keys", help="list API keys (prefixes only)")
     keys.add_argument("--org", dest="org_id", default=None)
 
     revoke = sub.add_parser("revoke-key", help="delete an API key")
     revoke.add_argument("key_id")
+
+    tier = sub.add_parser("set-tier", help="change an organization's plan")
+    tier.add_argument("org_id")
+    tier.add_argument("tier", choices=TIERS)
+
+    limits = sub.add_parser("limits", help="switch an organization's monthly run limit on or off")
+    limits.add_argument("org_id")
+    limits.add_argument("state", choices=["on", "off"])
     return parser
 
 
@@ -130,6 +169,10 @@ async def _dispatch(args: argparse.Namespace) -> int:
         return await create_key(args.org_id, args.name, args.scope)
     if args.command == "list-keys":
         return await list_keys(args.org_id)
+    if args.command == "set-tier":
+        return await change_tier(args.org_id, args.tier)
+    if args.command == "limits":
+        return await switch_limits(args.org_id, args.state == "on")
     return await revoke_key(args.key_id)
 
 

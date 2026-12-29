@@ -21,6 +21,7 @@ from app.models import (
     CircuitBreakerEvent,
     Organization,
 )
+from app.plans import TIERS
 from app.runs import is_active
 from app.schemas import (
     AgentStatusRow,
@@ -39,7 +40,7 @@ router = APIRouter(prefix="/v1/support", tags=["support"])
 # SLA response time matrix
 # ---------------------------------------------------------------------------
 
-_VALID_TIERS = {"free", "pro", "enterprise"}
+_VALID_TIERS = set(TIERS)
 
 _SLA: dict[str, SLADefinition] = {
     "free": SLADefinition(
@@ -139,13 +140,17 @@ async def update_tier(
     org: Organization = Depends(get_admin_org),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """Update the org's support tier and plan metadata. Needs an admin key."""
+    """Update the org's plan metadata. Needs an admin key. The tier itself changes only by payment or the operator."""
     if body.tier not in _VALID_TIERS:
         raise HTTPException(
             status_code=400,
             detail=f"Invalid tier. Must be one of: {sorted(_VALID_TIERS)}",
         )
-    org.tier = body.tier
+    if body.tier != org.tier:
+        raise HTTPException(
+            status_code=403,
+            detail="The plan changes only through a payment or the operator.",
+        )
     if body.plan_metadata:
         org.plan_metadata = {**(org.plan_metadata or {}), **body.plan_metadata}
     await db.commit()

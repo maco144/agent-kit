@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
+from app.plans import set_tier
 from app.models import AgentMetricSnapshot, AlertFiring, AlertRule, AuditRun, CircuitBreakerEvent
 
 
@@ -79,9 +80,9 @@ async def test_sla_default_tier_is_free(client, org_and_key):
 
 
 @pytest.mark.asyncio
-async def test_sla_changes_after_tier_upgrade(admin_client):
-    await admin_client.patch("/v1/support/tier", json={"tier": "enterprise"})
-    resp = await admin_client.get("/v1/support/sla")
+async def test_sla_changes_after_tier_upgrade(client, db, org_and_key):
+    await set_tier(org_and_key[0], "enterprise", db)
+    resp = await client.get("/v1/support/sla")
     data = resp.json()
     assert data["tier"] == "enterprise"
     assert data["p1_response_hours"] == 1
@@ -89,21 +90,17 @@ async def test_sla_changes_after_tier_upgrade(admin_client):
     assert data["p2_response_hours"] == 4
     assert data["max_contacts"] is None  # unlimited
 
-    # Reset to free for other tests
-    await admin_client.patch("/v1/support/tier", json={"tier": "free"})
-
 
 @pytest.mark.asyncio
-async def test_pro_sla(admin_client):
-    await admin_client.patch("/v1/support/tier", json={"tier": "pro"})
-    resp = await admin_client.get("/v1/support/sla")
+async def test_pro_sla(client, db, org_and_key):
+    await set_tier(org_and_key[0], "pro", db)
+    resp = await client.get("/v1/support/sla")
     data = resp.json()
     assert data["tier"] == "pro"
     assert data["p1_response_hours"] == 4
     assert data["p2_response_hours"] == 8
     assert data["p3_response_hours"] == 24
     assert data["max_contacts"] == 3
-    await admin_client.patch("/v1/support/tier", json={"tier": "free"})
 
 
 # ---------------------------------------------------------------------------
@@ -112,7 +109,8 @@ async def test_pro_sla(admin_client):
 
 
 @pytest.mark.asyncio
-async def test_update_tier_with_metadata(admin_client):
+async def test_update_plan_metadata(admin_client, db, org_and_key):
+    await set_tier(org_and_key[0], "enterprise", db)
     resp = await admin_client.patch(
         "/v1/support/tier",
         json={
@@ -130,7 +128,16 @@ async def test_update_tier_with_metadata(admin_client):
     assert data["plan_metadata"]["cse_name"] == "Jane Smith"
     assert data["sla"]["p1_response_hours"] == 1
 
-    await admin_client.patch("/v1/support/tier", json={"tier": "free"})
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tier", ["pro", "enterprise"])
+async def test_an_admin_key_cannot_raise_its_own_plan(admin_client, db, org_and_key, tier):
+    resp = await admin_client.patch("/v1/support/tier", json={"tier": tier, "plan_metadata": {"x": 1}})
+
+    assert resp.status_code == 403
+    db.expire_all()
+    await db.refresh(org_and_key[0])
+    assert (org_and_key[0].tier, org_and_key[0].plan_metadata) == ("free", {})
 
 
 @pytest.mark.asyncio
