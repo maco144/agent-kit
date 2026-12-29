@@ -68,7 +68,7 @@ EVENTS_PER_RUN = 1_000
 # Events that end a run or keep its audit. A run that counted before but cannot count again still gets this many
 # of them, so it finishes and keeps its audit.
 FINISHING = ("run_complete", "run_error", "audit_flush")
-FINISHING_EVENTS = 20
+FINISHING_EVENTS = 100
 
 SEEN, KNOWN, COUNTED, REFUSED = "seen", "known", "counted", "refused"
 
@@ -96,8 +96,8 @@ async def admit(raw: dict, org_id: str, limit: int | None, db: AsyncSession, eve
     if await _count_run(org_id, month, limit, db):
         await db.execute(update(RunCount).where(*this_run).values(month=month, events=events, finishing=0))
         return COUNTED
-    if run.month is not None and raw.get("event_type") in FINISHING and run.finishing < FINISHING_EVENTS:
-        await db.execute(update(RunCount).where(*this_run).values(finishing=RunCount.finishing + 1))
+    if run.month is not None and raw.get("event_type") in FINISHING and run.finishing + events <= FINISHING_EVENTS:
+        await db.execute(update(RunCount).where(*this_run).values(finishing=RunCount.finishing + events))
         return KNOWN
     return REFUSED
 

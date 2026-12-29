@@ -137,7 +137,7 @@ async def test_an_event_of_another_type_does_not_open_a_way_past_the_limit(clien
 
 async def test_one_run_id_cannot_carry_unlimited_work(client, db, org_and_key, monkeypatch):
     monkeypatch.setattr(plans, "EVENTS_PER_RUN", 3)
-    monkeypatch.setattr(plans, "FINISHING_EVENTS", 2)
+    monkeypatch.setattr(plans, "FINISHING_EVENTS", 2)  # events
     await _limits_on(db, org_and_key[0])
     run_id = str(uuid.uuid4())
     turn = _event("turn_complete", run_id, {"cost_usd": 0.1})

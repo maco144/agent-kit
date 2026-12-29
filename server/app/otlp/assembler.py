@@ -96,6 +96,7 @@ async def _apply_trace(
     ends = "run_complete" if any(not span.parent_span_id for span in spans) else "span"
     if await admit({"run_id": run_id, "event_type": ends}, org_id, limit, db, events=len(spans)) == REFUSED:
         result.spans_refused += len(spans)
+        await db.commit()  # releases the run's and the org's counter rows
         return []
     cache = await find_active_run(org_id, run_id, db) if run is not None else None
 

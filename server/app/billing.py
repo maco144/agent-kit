@@ -65,6 +65,7 @@ Record = dict[str, Any]
 
 _transport: httpx.AsyncBaseTransport | None = None  # replaced in tests
 _last_sweep: float | None = None
+_not_ours: set[str] = set()  # disputes on the shared account found to be another product's
 
 
 class SquareError(Exception):
@@ -269,8 +270,9 @@ async def _read_subscription(record: Record) -> Record:
 async def _sync_locked(org_id: str, row: BillingAccount, db: AsyncSession, payment_id: str | None = None) -> Record:
     """Works out the org's state from Square and sets its tier on a change. The caller commits."""
     record = dict(row.record)
+    was_live = row.record.get("state") in LIVE
     pending = record.get("pending")
-    if pending and not record.get("payment_id"):
+    if pending and record.get("state") not in LIVE and not record.get("disputed"):
         for payment in await _order_payments(pending["order_id"], payment_id):
             if payment.get("status") != "COMPLETED":
                 continue
@@ -279,9 +281,10 @@ async def _sync_locked(org_id: str, row: BillingAccount, db: AsyncSession, payme
                       PLANS[PAID_TIER].price_cents, CURRENCY)
                 continue
             if await _claim_payment(org_id, payment["id"], db):
-                record.update(payment_id=payment["id"], customer_id=payment.get("customer_id"),
-                              paid_at=_timestamp(payment["created_at"]), asked_at=pending["asked_at"])
-                record.pop("pending")
+                # A new purchase: what an earlier, ended one left is not carried over
+                record = {"gave": record.get("gave"), "payment_id": payment["id"],
+                          "customer_id": payment.get("customer_id"), "paid_at": _timestamp(payment["created_at"]),
+                          "asked_at": pending["asked_at"]}
                 break
     if record.get("disputed"):
         record.update(state="disputed", until=_today().isoformat(), pay_url=None)
@@ -303,18 +306,21 @@ async def _sync_locked(org_id: str, row: BillingAccount, db: AsyncSession, payme
             live = "ending" if record.get("cancel_asked") else "active"
             record.update(state=live if _today() <= ends else "ended", until=ends.isoformat(), pay_url=None)
     if "state" in record:
-        await _set_tier(org_id, record, db)
+        await _set_tier(org_id, record, was_live, db)
     if record != row.record:
         row.record = record
     return record
 
 
-async def _set_tier(org_id: str, record: Record, db: AsyncSession) -> None:
-    """Raises free to pro, and takes back only a pro that billing gave: a tier the operator set stays."""
+async def _set_tier(org_id: str, record: Record, was_live: bool, db: AsyncSession) -> None:
+    """
+    Raises free to pro when a payment starts the plan, and takes back only a pro that billing gave: a tier the
+    operator set, before or after, stays.
+    """
     org = await db.get(Organization, org_id)
     if org is None:
         return
-    if record["state"] in LIVE and org.tier == FREE_TIER:
+    if record["state"] in LIVE and not was_live and org.tier == FREE_TIER:
         await set_tier(org, PAID_TIER, db, commit=False)
         record["gave"] = True
         logger.info("Billing: org %s is now %s (%s)", org_id, PAID_TIER, record["state"])
@@ -366,8 +372,9 @@ async def checkout(org_id: str, db: AsyncSession) -> str:
     row = await _lock(org_id, db)
     try:
         record = await _sync_locked(org_id, row, db)
-        if record.get("state") in LIVE:
-            raise AlreadyPaid
+        if record.get("state") in LIVE or record.get("disputed"):
+            await db.commit()  # keeps what the sync just found
+            raise AlreadyPaid if record.get("state") in LIVE else SquareError(f"org {org_id} has a dispute")
         pending = record.get("pending")
         if pending and time.time() - pending["asked_at"] < REUSE_SECONDS:
             await db.commit()
@@ -386,6 +393,8 @@ async def checkout(org_id: str, db: AsyncSession) -> str:
         # Saved before the customer sees the page: a payment we cannot place is the worst outcome
         row.record = {**record, "pending": {"order_id": link["order_id"], "link_id": link["id"], "url": link["url"],
                                             "asked_at": time.time()}}
+    except AlreadyPaid:
+        raise
     except BaseException:
         await db.rollback()
         raise
@@ -398,6 +407,9 @@ async def cancel(org_id: str, db: AsyncSession) -> Record:
     row = await _lock(org_id, db)
     try:
         record = await _sync_locked(org_id, row, db)
+        if record.get("pending"):
+            row.record = await _close_link(record)
+            record = await _sync_locked(org_id, row, db)  # paid just before it closed: a paid checkout counts
         if record.get("state") in LIVE:
             # Without a subscription found yet, the sync cancels it as soon as it is found
             row.record = {**record, "cancel_asked": True}
@@ -448,12 +460,13 @@ async def _org_for_payment(payment_id: str, db: AsyncSession) -> str | None:
     return None
 
 
-async def handle_dispute(dispute_id: str, db: AsyncSession) -> None:
+async def handle_dispute(dispute_id: str, db: AsyncSession) -> bool:
+    """True if the dispute is about one of our orgs' payments."""
     dispute = (await _square("GET", f"/v2/disputes/{dispute_id}"))["dispute"]
     payment_id = (dispute.get("disputed_payment") or {}).get("payment_id")
     org_id = payment_id and await _org_for_payment(payment_id, db)
     if not org_id:
-        return  # another product's
+        return False  # another product's
     row = await _lock(org_id, db)
     try:
         if not row.record.get("disputed"):
@@ -467,6 +480,7 @@ async def handle_dispute(dispute_id: str, db: AsyncSession) -> None:
         await db.rollback()
         raise
     await db.commit()
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -528,8 +542,13 @@ async def _sweep_disputes(db: AsyncSession) -> None:
     while True:
         page = await _square("GET", "/v2/disputes", location_id=s.location, **({"cursor": cursor} if cursor else {}))
         for dispute in page.get("disputes") or []:
-            if dispute["id"] not in known:
-                await handle_dispute(dispute["id"], db)
+            if dispute["id"] in known or dispute["id"] in _not_ours:
+                continue
+            try:
+                if not await handle_dispute(dispute["id"], db):
+                    _not_ours.add(dispute["id"])
+            except Exception as exc:
+                logger.warning("Billing: dispute %s not checked: %s", dispute["id"], exc)
         cursor = page.get("cursor") or ""
         if not cursor:
             return

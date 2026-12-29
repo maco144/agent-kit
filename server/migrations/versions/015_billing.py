@@ -7,6 +7,8 @@ Create Date: 2026-12-28
 
 from __future__ import annotations
 
+from datetime import datetime
+
 import sqlalchemy as sa
 from alembic import op
 
@@ -24,6 +26,16 @@ def upgrade() -> None:
         sa.Column("month", sa.String(7), nullable=True),
         sa.Column("events", sa.Integer, nullable=False, server_default="0"),
         sa.Column("finishing", sa.Integer, nullable=False, server_default="0"),
+    )
+    # Runs already seen this month were counted then: they keep that count instead of counting again
+    now = datetime.utcnow()
+    op.get_bind().execute(
+        sa.text(
+            "INSERT INTO run_counts (org_id, run_id, month, events, finishing)"
+            " SELECT DISTINCT l.org_id, l.run_id, :month, 0, 0 FROM cloud_event_log l"
+            " JOIN organizations o ON o.id = l.org_id WHERE l.run_id <> '' AND l.received_at >= :start"
+        ),
+        {"month": now.strftime("%Y-%m"), "start": now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)},
     )
     op.create_table(
         "billing_accounts",

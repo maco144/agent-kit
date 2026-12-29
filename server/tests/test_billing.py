@@ -258,3 +258,30 @@ async def test_square_down_changes_nothing(square, admin):
     square.down = False
     await sweep()  # the sweep finds what the webhook could not
     assert await tier(org_id) == "pro"
+
+
+async def test_buying_again_after_a_refund(square, admin):
+    org_id, client = admin
+    first = await buy(square, client)
+    await hook(client, "payment", first)
+    await hook(client, "refund", square.refund(first))
+    assert await tier(org_id) == "free"
+    await hook(client, "payment", await buy(square, client))
+    assert await tier(org_id) == "pro"
+
+
+async def test_the_operator_can_take_pro_from_a_paying_org(square, admin, db):
+    org_id, client = admin
+    await hook(client, "payment", await buy(square, client))
+    org = await db.get(Organization, org_id)
+    await db.refresh(org)
+    await plans.set_tier(org, "free", db)
+    await sweep()
+    assert await tier(org_id) == "free"
+
+
+async def test_cancel_closes_an_open_checkout_page(square, admin):
+    org_id, client = admin
+    assert (await client.post("/v1/billing/checkout")).status_code == 200
+    await client.post("/v1/billing/cancel")
+    assert not square.links
