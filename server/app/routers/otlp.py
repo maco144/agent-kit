@@ -56,7 +56,7 @@ async def export_traces(
     await evaluate_after_ingest(org.id, db)
     error_message = batch.error_message
     if result.spans_refused:
-        over = "spans of new runs refused: this month's run limit is reached"
+        over = "spans refused: this month's run limit is reached"
         error_message = f"{error_message}; {over}" if error_message else over
 
     return Response(

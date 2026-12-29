@@ -133,3 +133,20 @@ async def test_an_event_of_another_type_does_not_open_a_way_past_the_limit(clien
     assert (await post(client, _event("circuit_state_change", sneaky, {"new_state": "open"}))).status_code == 402
     assert (await post(client, make_run_start_event(sneaky))).status_code == 402
     assert await plans.runs_this_month(org_and_key[0].id, db) == 2
+
+
+async def test_one_run_id_cannot_carry_unlimited_work(client, db, org_and_key, monkeypatch):
+    monkeypatch.setattr(plans, "EVENTS_PER_RUN", 3)
+    monkeypatch.setattr(plans, "FINISHING_EVENTS", 2)
+    await _limits_on(db, org_and_key[0])
+    run_id = str(uuid.uuid4())
+    turn = _event("turn_complete", run_id, {"cost_usd": 0.1})
+    # Three events per count, two runs a month: the seventh event needs a third count
+    for _ in range(6):
+        assert (await post(client, turn)).status_code == 202
+    assert await plans.runs_this_month(org_and_key[0].id, db) == 2
+    assert (await post(client, turn)).status_code == 402
+    # A run that counted before still finishes, within a bound
+    for _ in range(2):
+        assert (await post(client, _event("run_complete", run_id, {"total_turns": 1}))).status_code == 202
+    assert (await post(client, _event("run_complete", run_id, {"total_turns": 1}))).status_code == 402

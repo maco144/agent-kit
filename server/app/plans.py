@@ -5,8 +5,9 @@ Only the operator (``agentkit-server set-tier``) or a payment (app/billing.py) c
 key cannot. Limits apply to an org only after the operator switches them on (``agentkit-server limits <org> on``).
 They are off for every org that existed before plans did, and the SDK and self-hosted servers stay unlimited.
 
-A run counts once, in the calendar month (UTC) in which its first event arrives. Over the month's limit the events of
-a new run are refused; a run that was already counted keeps sending turns, finishes, and keeps its audit.
+A run counts in the calendar month (UTC) in which its first event arrives, and again in each later month it sends
+events and after every EVENTS_PER_RUN events. Over the month's limit the events of a new run are refused. A run that
+counted before but cannot count again still has FINISHING_EVENTS events to end and keep its audit.
 """
 
 from __future__ import annotations
@@ -14,11 +15,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import exists, select, update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import insert
-from app.models import CloudEventLog, Organization, RunUsage
+from app.models import Organization, RunCount, RunUsage
 
 
 @dataclass(frozen=True)
@@ -61,21 +62,46 @@ async def runs_this_month(org_id: str, db: AsyncSession, now: datetime | None = 
     return runs or 0
 
 
-SEEN, COUNTED, REFUSED = "seen", "counted", "refused"
+# A run counts again after this many events, so one run id cannot carry unlimited work
+EVENTS_PER_RUN = 1_000
+# Events that end a run or keep its audit. A run that counted before but cannot count again still gets this many
+# of them, so it finishes and keeps its audit.
+FINISHING = ("run_complete", "run_error", "audit_flush")
+FINISHING_EVENTS = 20
+
+SEEN, KNOWN, COUNTED, REFUSED = "seen", "known", "counted", "refused"
 
 
-async def admit(raw: dict, org_id: str, limit: int | None, db: AsyncSession) -> str:
+async def admit(raw: dict, org_id: str, limit: int | None, db: AsyncSession, events: int = 1) -> str:
     """
-    SEEN or COUNTED to store the event, REFUSED to leave it out. With a limit, the first event of any type that names
-    a run counts the run, unless the month is full. COUNTED holds the org's counter row: commit soon.
+    SEEN, KNOWN or COUNTED to store the event, REFUSED to leave it out. With a limit, any event that names a run counts
+    the run when it is new, in a new month, or past EVENTS_PER_RUN events since it last counted, unless the month is
+    full. ``events`` is how many events the call stands for. Anything but SEEN holds the run's row and maybe the org's counter: commit soon.
     """
     run_id = raw.get("run_id") or ""
     if limit is None or not run_id:
         return SEEN
-    seen = await db.scalar(select(exists().where(CloudEventLog.org_id == org_id, CloudEventLog.run_id == run_id)))
-    if seen:
-        return SEEN
     month = month_of(datetime.utcnow())
+    this_run = (RunCount.org_id == org_id, RunCount.run_id == run_id)
+    await db.execute(insert(RunCount, db).values(org_id=org_id, run_id=run_id, events=0).on_conflict_do_nothing())
+    run = (
+        await db.execute(
+            update(RunCount).where(*this_run).values(events=RunCount.events + events)
+            .returning(RunCount.month, RunCount.events, RunCount.finishing)
+        )
+    ).one()
+    if run.month == month and run.events <= EVENTS_PER_RUN:
+        return KNOWN
+    if await _count_run(org_id, month, limit, db):
+        await db.execute(update(RunCount).where(*this_run).values(month=month, events=events, finishing=0))
+        return COUNTED
+    if run.month is not None and raw.get("event_type") in FINISHING and run.finishing < FINISHING_EVENTS:
+        await db.execute(update(RunCount).where(*this_run).values(finishing=RunCount.finishing + 1))
+        return KNOWN
+    return REFUSED
+
+
+async def _count_run(org_id: str, month: str, limit: int, db: AsyncSession) -> bool:
     await db.execute(insert(RunUsage, db).values(org_id=org_id, month=month, runs=0).on_conflict_do_nothing())
     # One statement, so parallel batches cannot both take the last run
     counted = await db.execute(
@@ -83,4 +109,4 @@ async def admit(raw: dict, org_id: str, limit: int | None, db: AsyncSession) -> 
         .where(RunUsage.org_id == org_id, RunUsage.month == month, RunUsage.runs < limit)
         .values(runs=RunUsage.runs + 1)
     )
-    return COUNTED if counted.rowcount == 1 else REFUSED
+    return counted.rowcount == 1
