@@ -41,12 +41,13 @@ def month_of(now: datetime) -> str:
     return now.strftime("%Y-%m")
 
 
-async def set_tier(org: Organization, tier: str, db: AsyncSession) -> None:
-    """For the operator CLI and payments only. Commits."""
+async def set_tier(org: Organization, tier: str, db: AsyncSession, commit: bool = True) -> None:
+    """For the operator CLI and payments (app/billing.py) only."""
     if tier not in PLANS:
         raise ValueError(f"unknown tier {tier!r}; one of {', '.join(TIERS)}")
     org.tier = tier
-    await db.commit()
+    if commit:
+        await db.commit()
 
 
 def run_limit(org: Organization) -> int | None:
