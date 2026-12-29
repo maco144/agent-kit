@@ -208,6 +208,16 @@ async def test_a_dispute_on_an_earlier_purchase_leaves_a_newer_plan(square, admi
     assert await tier(org_id) == "pro"
     assert "an earlier purchase" in caplog.text
     assert not list(square.subs.values())[-1].get("canceled_date")
+    # A renewal of the earlier subscription too
+    old = next(iter(square.subs.values()))
+    square.renew(old)["order_id"] = "order_old_renewal"
+    old_renewal = {"id": "pay_old_renewal", "status": "COMPLETED", "order_id": "order_old_renewal",
+                   "customer_id": "CUST"}
+    square.payments[old_renewal["id"]] = old_renewal
+    caplog.clear()
+    await hook(client, "dispute", square.dispute(old_renewal, "LOST"))
+    assert await tier(org_id) == "pro"
+    assert "an earlier purchase" in caplog.text
 
 
 @pytest.mark.parametrize("money", [{"amount": 1, "currency": "USD"}, {"amount": 4_900, "currency": "EUR"}])
@@ -370,7 +380,8 @@ async def test_two_orgs_of_one_customer_each_get_their_own_subscription(square, 
     async with _TestSession() as s:
         for org, paid in ((org_id, mine), (other.id, theirs_paid)):
             row = await billing._lock(org, s)
-            row.record = {**row.record, "paid_at": billing._timestamp(paid["created_at"])}
+            at = billing._timestamp(paid["created_at"])
+            row.record = {**row.record, "paid_at": at, "asked_at": at - 30}
             await s.commit()
     await sweep()
     assert (await _record(org_id))["subscription_id"] == sub_mine["id"]  # not the newer one
@@ -393,7 +404,7 @@ async def test_a_subscription_as_close_to_two_payments_is_not_taken(square, admi
     await sweep()
     assert (await _record(org_id)).get("subscription_id") is None
     assert (await _record(other.id)).get("subscription_id") is None
-    assert "attach it by hand" in caplog.text
+    assert "none attached" in caplog.text
     assert (await tier(org_id), await tier(other.id)) == ("pro", "pro")
 
 

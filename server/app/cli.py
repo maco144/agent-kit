@@ -90,8 +90,8 @@ async def attach_subscription(org_id: str, sub_id: str) -> int:
         except (ValueError, billing.SquareError) as exc:
             print(exc)
             return 2
-    print(f"org {org_id}: subscription {sub_id} attached, {record.get('state')} until {record.get('until')}")
-    return 0
+    print(f"org {org_id}: subscription {sub_id} attached, now {record.get('state')} until {record.get('until')}")
+    return 0 if record.get("state") in billing.LIVE else 1
 
 
 async def create_key(org_id: str, name: str = "default", scope: str = "ingest") -> int:

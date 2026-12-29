@@ -4,6 +4,7 @@ Taken from Etch's tests/fake_square.py; disputes added."""
 import base64
 import hashlib
 import hmac
+import itertools
 import json
 from datetime import UTC, datetime, timedelta
 
@@ -23,14 +24,16 @@ def now():
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
+_ids = itertools.count(1)  # one count for the whole run: ids never repeat across tests, as Square's do not
+
+
 class FakeSquare(httpx.AsyncBaseTransport):
     def __init__(self):
         self.links, self.orders, self.payments, self.subs, self.invoices, self.disputes = {}, {}, {}, {}, {}, {}
-        self.calls, self.down, self.n = [], False, 0
+        self.calls, self.down = [], False
 
     def _id(self, kind):
-        self.n += 1
-        return f"{kind}_{self.n}_{id(self):x}"  # unique across tests, as Square's ids are
+        return f"{kind}_{next(_ids)}"
 
     async def handle_async_request(self, request):
         path, method = request.url.path, request.method

@@ -217,9 +217,9 @@ async def _order_payments(order_id: str, payment_id: str | None) -> list[dict[st
 async def _find_subscription(org_id: str, record: Record, db: AsyncSession) -> str | None:
     """
     The subscription this checkout started. Square links the two only through the customer, and one customer may
-    pay for several orgs: the subscription created closest to this org's payment is taken, unless it is as close to
-    another org's payment still without one. Then nothing is taken, as a wrong one could be cancelled for the
-    other org, and an alarm asks the operator to attach it by hand (agentkit-server attach-subscription).
+    pay for several orgs: the subscription created closest to this org's payment is taken, unless another org of the
+    same customer, paid and still without one, could be its owner too. Then nothing is taken, as a wrong one could
+    be cancelled for the other org, and the "no subscription found" alarm asks the operator to attach it by hand.
     """
     s = settings()
     if s is None or not record.get("customer_id"):
@@ -233,13 +233,13 @@ async def _find_subscription(org_id: str, record: Record, db: AsyncSession) -> s
     if not fits:
         return None
     best = min(fits, key=lambda x: abs(_timestamp(x["created_at"]) - record["paid_at"]))
-    gap = abs(_timestamp(best["created_at"]) - record["paid_at"])
-    rivals = [o for o, r in records.items() if o != org_id and r.get("payment_id") and not r.get("subscription_id")
-              and r.get("customer_id") == record["customer_id"] and r.get("paid_at") is not None
-              and abs(_timestamp(best["created_at"]) - r["paid_at"]) <= gap]
+    created = _timestamp(best["created_at"])
+    rivals = [o for o, r in records.items() if o != org_id and r.get("state") in LIVE and r.get("payment_id")
+              and not r.get("subscription_id") and r.get("customer_id") == record["customer_id"]
+              and created >= r["asked_at"] - 60]
     if rivals:
-        alarm("subscription %s of customer %s may be org %s's or org %s's; none attached, attach it by hand",
-              best["id"], record["customer_id"], org_id, ", ".join(rivals))
+        logger.warning("Billing: subscription %s may be org %s's or org %s's; none attached", best["id"], org_id,
+                       ", ".join(rivals))
         return None
     return best["id"]
 
@@ -308,7 +308,9 @@ async def _sync_locked(org_id: str, row: BillingAccount, db: AsyncSession, payme
                 continue
             if await _claim_payment(org_id, payment["id"], db):
                 # A new purchase: what an earlier, ended one left is not carried over, but disputes stay known
-                record = {"gave": record.get("gave"), "disputes": record.get("disputes"), "payment_id": payment["id"],
+                earlier = [*record.get("earlier_subscriptions", []), *filter(None, [record.get("subscription_id")])]
+                record = {"gave": record.get("gave"), "disputes": record.get("disputes"),
+                          "earlier_subscriptions": earlier, "payment_id": payment["id"],
                           "customer_id": payment.get("customer_id"), "paid_at": _timestamp(payment["created_at"]),
                           "asked_at": pending["asked_at"]}
                 break
@@ -478,7 +480,8 @@ async def summary(org_id: str, db: AsyncSession) -> dict[str, Any]:
     out: dict[str, Any] = {"on_sale": sales_open(), "state": record.get("state", "none"),
                            "until": record.get("until"), "pay_url": record.get("pay_url")}
     if out["on_sale"]:
-        out["price"] = {"tier": PAID_TIER, "amount_cents": PLANS[PAID_TIER].price_cents, "currency": CURRENCY,
+        price = _price()
+        out["price"] = {"tier": PAID_TIER, "amount_cents": price["amount"], "currency": price["currency"],
                         "per": "month"}
         out["statement_note"] = STATEMENT_NOTE
     return out
@@ -498,17 +501,19 @@ async def _org_for_payment(payment_id: str, db: AsyncSession) -> tuple[str | Non
     # decide, as one person can buy from several products on the shared account.
     paid = (await _square("GET", f"/v2/payments/{payment_id}"))["payment"]
     for org_id, record in (await _records(db)).items():
-        if not record.get("subscription_id") or record.get("customer_id") != paid.get("customer_id"):
+        if record.get("customer_id") != paid.get("customer_id") or not paid.get("order_id"):
             continue
-        try:
-            invoice_ids = (await _subscription(record["subscription_id"])).get("invoice_ids") or []
-            orders = [(await _square("GET", f"/v2/invoices/{i}"))["invoice"].get("order_id") for i in invoice_ids]
-        except SquareError as exc:
-            if exc.status != 404:
-                raise
-            continue  # one record Square does not know must not hide the others
-        if paid.get("order_id") and paid["order_id"] in orders:
-            return org_id, True
+        # The current subscription, then those of earlier purchases (a renewal there is an earlier purchase)
+        for sub_id in filter(None, [record.get("subscription_id"), *reversed(record.get("earlier_subscriptions", []))]):
+            try:
+                invoice_ids = (await _subscription(sub_id)).get("invoice_ids") or []
+                orders = [(await _square("GET", f"/v2/invoices/{i}"))["invoice"].get("order_id") for i in invoice_ids]
+            except SquareError as exc:
+                if exc.status != 404:
+                    raise
+                continue  # one subscription Square does not know must not hide the others
+            if paid["order_id"] in orders:
+                return org_id, sub_id == record.get("subscription_id")
     return None, False
 
 
