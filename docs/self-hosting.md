@@ -137,6 +137,7 @@ Without Docker, run the same commands directly: `agentkit-server create-org "My 
 | `ENABLE_ALERT_WORKER` | No | unset | `1` or `true` runs the 60-second worker inside the API process (local development). The compose stack sets `0` and runs `worker` as its own container |
 | `POSTGRES_PASSWORD` | Yes (compose) | unset | Password for the bundled Postgres; compose builds `DATABASE_URL` from it |
 | `API_PORT` | No | `8020` | Host port the API is published on, bound to `127.0.0.1` |
+| `AGENTKIT_CORS_ORIGINS` | No | unset | Comma-separated browser origins allowed to call the API, e.g. `https://app.example.com,https://admin.example.com`. Unset = no cross-origin browser calls; the SDK, `curl` and other non-browser clients are not affected. `*` is refused at startup |
 | `RUN_MIGRATIONS` | No | `1` | `0` skips `alembic upgrade head` in the entrypoint (the worker container sets this) |
 | `AGENTKIT_SIGNING_KEY` | Recommended | unset | Base64 32-byte Ed25519 seed that signs evidence bundles and deletion receipts; never stored. Generate with `python -c "import base64,os;print(base64.b64encode(os.urandom(32)).decode())"`. Unset → a key is generated and its seed stored in the database |
 | `AGENTKIT_SIGNING_KEY_ID` | No | derived | Key ID published for the env key (default `ak-` + 12 hex of its public key hash). Changing the key retires the old one but keeps it published |

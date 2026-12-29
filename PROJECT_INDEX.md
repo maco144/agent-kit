@@ -1,6 +1,6 @@
 # Project Index: agent-kit
 
-Generated: 2026-09-15 (updated for cloud deployment) · SDK `agent-kit` **v0.3.0** (unreleased changes in CHANGELOG) · server `agentkit-cloud-server` v0.1.0 · Apache-2.0 (`server/`: Rising Sun License v1.0) · Python ≥3.11
+Generated: 2026-12-29 · SDK `agent-kit` **v0.6.1** (unreleased changes in CHANGELOG) · server `agentkit-cloud-server` v0.1.0 · Apache-2.0 (`server/`: Rising Sun License v1.0) · Python ≥3.11
 
 ## 📁 Project Structure
 
@@ -32,25 +32,28 @@ agent-kit/
 │   └── integrations/           # recorder.py (RunRecorder), claude_agent_sdk.py (ClaudeAgentObserver), openai_agents.py (AgentKitTraceProcessor, AgentKitRunHooks)
 ├── server/                     # agent-kit Cloud (FastAPI + SQLAlchemy async + Alembic)
 │   ├── app/
-│   │   ├── main.py             # app + lifespan; GET / pointer, /healthz; in-process worker only when ENABLE_ALERT_WORKER=1
+│   │   ├── main.py             # app + lifespan; GET / pointer, /healthz; CORS origins from AGENTKIT_CORS_ORIGINS (none by default); in-process worker only when ENABLE_ALERT_WORKER=1
 │   │   ├── auth.py · database.py · models.py · schemas.py
-│   │   ├── cli.py              # `agentkit-server`: create-org, list-orgs, create-key, list-keys, revoke-key
+│   │   ├── cli.py              # `agentkit-server`: create-org, list-orgs, set-tier, limits, create-key, list-keys, revoke-key
 │   │   ├── worker.py           # `python -m app.worker`: alerts + budgets + retention, 60s cadence
 │   │   ├── audit_chain.py      # server-side chain verify + append_event
 │   │   ├── runs.py             # find_run / find_active_run, always by org + run id; is_active
 │   │   ├── timestamps.py       # naive_utc / parse_utc / parse_utc_or_now: outside timestamps become UTC without a timezone
 │   │   ├── budgets.py          # periods, spend (incl. in-flight), trip/close
-│   │   ├── routers/            # ingest, otlp, metrics, audit, alerts, support, budgets, compliance (9 routers, 39 routes)
+│   │   ├── plans.py            # hosted plans: what each tier may do, monthly run limit, who may change a tier
+│   │   ├── billing.py          # Square hosted checkout for pro; off unless every SQUARE_* setting is there (docs/billing.md)
+│   │   ├── breakers.py · bodies.py   # current circuit breaker states · gzip bodies with a size limit
+│   │   ├── routers/            # ingest, otlp, metrics, audit, alerts, support, budgets, billing, compliance (10 routers, 44 routes)
 │   │   ├── otlp/               # decode.py → normalize.py → assembler.py; pricing.py
 │   │   ├── alerting/           # evaluator.py, dispatch.py
 │   │   └── compliance/         # signing.py (Ed25519 + rotation), bundle.py, retention.py (holds, purge, receipts)
 │   ├── Dockerfile · docker-entrypoint.sh · docker-compose.yml · .env.example   # api + worker + postgres
 │   ├── requirements{,-build,-dev}.txt · lock.sh   # pinned versions and the script that writes them
-│   ├── migrations/versions/    # 001–010
-│   └── tests/                  # 16 test files + conftest + otlp_helpers
-├── tests/                      # 25 SDK test files + conftest + injection_fixtures.py (the only home of injection payloads) + fixtures/mcp_fixture_server.py
+│   ├── migrations/versions/    # 001–015
+│   └── tests/                  # 27 test files + conftest + otlp_helpers + fake_square
+├── tests/                      # 30 SDK test files + conftest + injection_fixtures.py (the only home of injection payloads) + fixtures/mcp_fixture_server.py
 ├── examples/                   # 15 runnable scripts + README
-├── docs/                       # 5 cloud docs + superpowers/plans/ (13 implementation plans)
+├── docs/                       # 6 cloud docs + superpowers/plans/ (13 implementation plans)
 ├── specs/                      # 00–18
 └── .github/workflows/ci.yml
 ```
@@ -62,10 +65,10 @@ agent-kit/
 | SDK public API | `agent_kit/__init__.py` |
 | CLI | `agent-kit` → `agent_kit.cli:main` (`verify` subcommand) |
 | Cloud server | `server/app/main.py` — `uvicorn app.main:app`, or `docker compose up -d --build` in `server/` |
-| Cloud admin CLI | `agentkit-server` → `app.cli:main` (orgs and API keys) |
+| Cloud admin CLI | `agentkit-server` → `app.cli:main` (orgs, tiers, run limits, API keys) |
 | Cloud worker | `python -m app.worker` (alerts, budgets, retention) |
-| SDK tests | `pytest` — 365 tests |
-| Server tests | `cd server && pytest` — 174 tests |
+| SDK tests | `pytest` — 659 tests |
+| Server tests | `cd server && pytest` — 606 tests (95 need Postgres and skip without it) |
 
 ## 📦 SDK Surface
 
@@ -118,6 +121,7 @@ Cloud wire `EventType`: `run_start`, `turn_complete`, `run_complete`, `run_error
 | `audit.py` | `GET /v1/audit/runs[/{id}[/verify\|/export]]`, `GET /v1/audit/events` — cursor-paginated, `jsonl`/`csv` export |
 | `alerts.py` | channels (email/Slack/PagerDuty/webhook) + `/test`; rules (`circuit_breaker_open`, `cost_anomaly`, `error_rate`, `audit_integrity_failure`, `budget_exceeded`, `tool_output_flagged`); firings + ack |
 | `support.py` | `GET /v1/support/{sla,context}`, `PATCH /v1/support/tier` (free/pro/enterprise) |
+| `billing.py` | `GET /v1/billing`, `POST /v1/billing/{checkout,cancel}`, `POST /v1/billing/square` (Square webhook) — off unless configured |
 | `budgets.py` | `GET\|POST /v1/budgets`, `PATCH\|DELETE /v1/budgets/{id}`, `GET /v1/budgets/status` (polled by `BudgetGuard`) |
 | `compliance.py` | `GET /.well-known/agentkit-signing-keys`; `/v1/compliance/{export,retention,holds,holds/{id}/release,deletions}` |
 
@@ -135,13 +139,18 @@ Cloud wire `EventType`: `run_start`, `turn_complete`, `run_complete`, `run_error
 | 008 | Run and event ids unique per org; `api_keys.scope` (`ingest`, `admin`) |
 | 009 | 64-bit token totals in `active_run_cache` and `agent_metric_snapshots` |
 | 010 | 64-bit turn and duration totals in `agent_metric_snapshots` |
+| 011 | Fleet budgets by day: `active_run_cache.booked_cost_usd`, `agent_metric_snapshots.budget_shift_usd` |
+| 012 | `alert_firings.held_event` (message held back while a rule is muted) |
+| 013 | Resolves acknowledged budget alerts whose budget closed before the upgrade (data only) |
+| 014 | Hosted plans: `organizations.limits_on`, `run_usage` |
+| 015 | `run_counts` (runs counted per month), `billing_accounts`, `billing_payments` |
 
 ## 🔧 Configuration
 
 - `pyproject.toml` — hatchling; extras `openai`, `ollama`, `otel`, `claude-agent-sdk`, `openai-agents`, `compliance`, `mcp`, `all`, `dev`; ruff pinned `>=0.15,<0.17` with explicit `select`; mypy strict
 - `server/pyproject.toml` — adds `opentelemetry-proto`, `cryptography`
 - `.github/workflows/ci.yml` — SDK ruff + mypy + pytest; server ruff + pytest + `alembic upgrade head`; examples byte-compile; Py 3.11 & 3.12
-- Env: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `AGENTKIT_API_KEY`, `AGENTKIT_BASE_URL` (required for Cloud reporting), `DATABASE_URL`, `ENABLE_ALERT_WORKER`, `AGENTKIT_SIGNING_KEY`, `SMTP_*`
+- Env: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `AGENTKIT_API_KEY`, `AGENTKIT_BASE_URL` (required for Cloud reporting), `DATABASE_URL`, `ENABLE_ALERT_WORKER`, `AGENTKIT_CORS_ORIGINS`, `AGENTKIT_SIGNING_KEY`, `SMTP_*`, `SQUARE_*` (docs/billing.md)
 
 ## 🔗 Key Dependencies
 
@@ -155,15 +164,15 @@ Cloud wire `EventType`: `run_start`, `turn_complete`, `run_complete`, `run_error
 ## 📚 Docs & Specs
 
 - `README.md` — quick start + a section per feature (hooks, MCP, typed, context, durable); `CHANGELOG.md` — `[Unreleased]` holds everything since 0.2.0; `CONTRIBUTING.md`
-- `docs/` — `cloud-quickstart.md`, `self-hosting.md` (Docker stack, `agentkit-server`, TLS, backups), `deploy-rising.md` (live rising deployment runbook), `api-reference.md` (covers traces, budgets, compliance), `troubleshooting.md`
+- `docs/` — `cloud-quickstart.md`, `self-hosting.md` (Docker stack, `agentkit-server`, env vars, TLS, backups), `billing.md` (Square checkout), `deploy-rising.md` (live rising deployment runbook), `api-reference.md` (covers traces, budgets, compliance), `troubleshooting.md`
 - `docs/superpowers/plans/` — implementation plans for tier-1 fundamentals, harness adapters, OTLP, cost breaker, compliance, hooks, MCP, typed results, context mgmt, durable runs, agents as tools, tool output scanning
 - `specs/` — 00 platform · 01 audit trail · 02 fleet dashboard · 03 alerting · 04 SLA support · **05 dashboard UI (not built)** · 06 harness roadmap (tier status) · 07 harness adapters · 08 OTLP ingest · 09 cost breaker · 10 compliance exports · 11 hooks · 12 MCP client · 13 typed results · 14 context mgmt · 15 durable runs · 16 agents as tools · 17 tool output scanning · 18 cloud deployment
 
 ## 🧪 Tests
 
-**SDK (`tests/`, 365)** — agent, tools, retry, circuit_breaker, audit, pipeline, dag, sqlite_memory, memory_window, cloud_reporter, provider_requests (fake clients record kwargs), context_budget, budgets, compliance, output, typed_results, mcp (real fixture server, stdio + HTTP), hooks, run_store, durable_runs, agent_tool (delegation, bubbling approvals, crash recovery), scanning (findings, policy tiers, pattern rules over `injection_fixtures`, Nullcone via MockTransport, repo payload hygiene), integrations_{recorder,claude,openai_agents}. Loop tests use `MockProvider` from `conftest.py`.
+**SDK (`tests/`, 659)** — agent, tools, retry, circuit_breaker, audit, pipeline, dag, sqlite_memory, memory_window, cloud_reporter, provider_requests (fake clients record kwargs), context_budget, budgets, compliance, output, typed_results, mcp (real fixture server, stdio + HTTP), hooks, run_store, durable_runs, agent_tool (delegation, bubbling approvals, crash recovery), scanning (findings, policy tiers, pattern rules over `injection_fixtures`, Nullcone via MockTransport, repo payload hygiene), integrations_{recorder,claude,openai_agents}. Loop tests use `MockProvider` from `conftest.py`.
 
-**Server (`server/tests/`, 174)** — ingest, metrics, alerts, support, audit_chain_append, otlp_{decode,normalize,ingest}, budgets, compliance, tool_output_flagged, cli, worker. Real in-process aiosqlite; never mock the DB.
+**Server (`server/tests/`, 606)** — ingest, metrics, alerts, support, audit_chain_append, otlp_{decode,normalize,ingest}, budgets, compliance, tool_output_flagged, cli, worker, root, cors, bodies, plans, billing (fake Square), org_isolation, migrations; `*_postgres` files need Postgres. Real in-process aiosqlite; never mock the DB.
 
 Both: `asyncio_mode = "auto"`.
 
