@@ -7,7 +7,7 @@ name = "agent-kit-ai"
 version = "0.6.1"
 description = "Production-ready framework for building AI agents — type-safe, observable, circuit-broken."
 readme = "README.md"
-license = "Apache-2.0"  # server/ is not in this package and has its own licence
+license = "Apache-2.0"  # server/ is not in this package and has its own LICENSE file
 requires-python = ">=3.11"
 keywords = ["ai", "agents", "llm", "anthropic", "openai", "production"]
 classifiers = [

@@ -857,12 +857,8 @@ Runnable versions: [`examples/claude_agent_sdk_monitored.py`](examples/claude_ag
 
 ## License
 
-Two parts, two licenses:
+Everything in this repository is [Apache-2.0](LICENSE): the library (the `agent-kit-ai` package) and the agent-kit
+Cloud backend in `server/` ([its copy of the license](server/LICENSE)).
 
-| Part | License |
-|---|---|
-| The library: the `agent-kit-ai` package and everything else outside `server/` | [Apache-2.0](LICENSE) |
-| The agent-kit Cloud backend in `server/` | [Rising Sun License v1.0](server/LICENSE) |
-
-The library is Apache-2.0 from the first release after 0.5.1. Releases up to and including 0.5.1 stay under the
-license they shipped with. Copyright 2026 Alex Macaluso.
+The library is Apache-2.0 from the first release after 0.5.1, and `server/` from the change that relicensed it (see the CHANGELOG).
+Earlier releases stay under the license they shipped with. Copyright 2026 Alex Macaluso.
