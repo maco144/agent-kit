@@ -1,6 +1,6 @@
 # Project Index: agent-kit
 
-Generated: 2026-12-29 · SDK `agent-kit` **v0.6.1** (unreleased changes in CHANGELOG) · server `agentkit-cloud-server` v0.1.0 · Apache-2.0 (`server/`: Rising Sun License v1.0) · Python ≥3.11
+Generated: 2026-12-29 · SDK `agent-kit` **v0.6.1** (unreleased changes in CHANGELOG) · server `agentkit-cloud-server` v0.1.0 · Apache-2.0, `server/` included · Python ≥3.11
 
 ## 📁 Project Structure
 

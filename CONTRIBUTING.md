@@ -2,7 +2,7 @@
 
 ## License first
 
-The repository has two licenses. `server/` is under the [Rising Sun License v1.0](server/LICENSE); everything else, including the `agent-kit-ai` package, is under [Apache-2.0](LICENSE). By opening a PR you agree that your contribution ships under the license of the part it changes.
+The whole repository, `server/` and the `agent-kit-ai` package included, is under [Apache-2.0](LICENSE). By opening a PR you agree that your contribution ships under Apache-2.0.
 
 ## Repository layout
 
