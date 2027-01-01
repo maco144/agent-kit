@@ -639,6 +639,7 @@
     "README.md",
     "docs/api-reference.md",
     "docs/billing.md",
+    "docs/comparisons/agent-governance-toolkit.md",
     "docs/cloud-quickstart.md",
     "docs/deploy-rising.md",
     "docs/self-hosting.md",

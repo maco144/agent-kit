@@ -53,7 +53,7 @@ agent-kit/
 │   └── tests/                  # 27 test files + conftest + otlp_helpers + fake_square
 ├── tests/                      # 30 SDK test files + conftest + injection_fixtures.py (the only home of injection payloads) + fixtures/mcp_fixture_server.py
 ├── examples/                   # 15 runnable scripts + README
-├── docs/                       # 6 cloud docs + superpowers/plans/ (13 implementation plans)
+├── docs/                       # 6 cloud docs + comparisons/ + superpowers/plans/ (13 implementation plans)
 ├── specs/                      # 00–18
 └── .github/workflows/ci.yml
 ```
@@ -165,6 +165,7 @@ Cloud wire `EventType`: `run_start`, `turn_complete`, `run_complete`, `run_error
 
 - `README.md` — quick start + a section per feature (hooks, MCP, typed, context, durable); `CHANGELOG.md` — `[Unreleased]` holds everything since 0.2.0; `CONTRIBUTING.md`
 - `docs/` — `cloud-quickstart.md`, `self-hosting.md` (Docker stack, `agentkit-server`, env vars, TLS, backups), `billing.md` (Square checkout), `deploy-rising.md` (live rising deployment runbook), `api-reference.md` (covers traces, budgets, compliance), `troubleshooting.md`
+- `docs/comparisons/` — `agent-governance-toolkit.md`: the same agent run offline with agent-kit and with Microsoft's Agent Governance Toolkit; `agt-side-by-side/run.sh` repeats it
 - `docs/superpowers/plans/` — implementation plans for tier-1 fundamentals, harness adapters, OTLP, cost breaker, compliance, hooks, MCP, typed results, context mgmt, durable runs, agents as tools, tool output scanning
 - `specs/` — 00 platform · 01 audit trail · 02 fleet dashboard · 03 alerting · 04 SLA support · **05 dashboard UI (not built)** · 06 harness roadmap (tier status) · 07 harness adapters · 08 OTLP ingest · 09 cost breaker · 10 compliance exports · 11 hooks · 12 MCP client · 13 typed results · 14 context mgmt · 15 durable runs · 16 agents as tools · 17 tool output scanning · 18 cloud deployment
 
