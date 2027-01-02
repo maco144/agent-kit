@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 
@@ -19,8 +20,6 @@ from app.routers import alerts, audit, budgets, compliance, ingest, metrics, otl
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    import os
-
     _log = logging.getLogger("agentkit.cloud")
 
     # On startup: ensure tables exist (dev/test mode; production uses Alembic)
@@ -54,13 +53,28 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],  # Tighten for production
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+
+def cors_origins() -> list[str]:
+    """Browser origins allowed to call the API: AGENTKIT_CORS_ORIGINS, comma-separated, empty by default."""
+    raw = os.environ.get("AGENTKIT_CORS_ORIGINS", "")
+    origins = [o.strip().rstrip("/") for o in raw.split(",") if o.strip()]
+    if "*" in origins:
+        raise ValueError("AGENTKIT_CORS_ORIGINS lists origins such as https://app.example.com, not '*'")
+    return origins
+
+
+def add_cors(target: FastAPI) -> None:
+    target.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins(),
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+
+add_cors(app)
 
 app.include_router(ingest.router)
 app.include_router(audit.router)

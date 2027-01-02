@@ -5,6 +5,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this pr
 
 ## [Unreleased]
 
+### Added
+- **`AGENTKIT_CORS_ORIGINS` sets which browser origins may call the Cloud server**, as a comma-separated list (see [self-hosting](docs/self-hosting.md#environment-variables)). Unset, none may. Clients outside a browser, such as the SDK, are not affected.
+
 ## [0.6.1] — 2026-12-28
 
 ### Fixed
